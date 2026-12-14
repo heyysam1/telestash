@@ -1,0 +1,46 @@
+# Build output
+/app/target/
+target/
+*.exe
+*.dll
+*.msi
+TelegramDriveSetup.exe
+installer/windows/Output/
+
+# Secrets and local state: never commit these
+.env
+*.env
+config.txt
+*.session
+session.sqlite*
+*.sqlite
+*.sqlite-journal
+pending.bin
+*.pem
+*.key
+id_rsa*
+
+# Local design exports and downloads (not part of the repo)
+/design-export/
+/blank-440x640.png
+browser_downloads/
+
+# Internal planning notes
+/PLAN.md
+/REPO-RESEARCH.md
+/README-DRAFT.md
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Internal Bengali working notes (personal references); public docs are
+# README.md and INSTALL.md
+/FEATURE-TESTS.md
+/CROSS-PLATFORM.md
+/SECURITY-CHECKLIST.md
+/app/BUILD.md
+
+# Raw logo variants (final logo lives in assets/)
+/logo/
