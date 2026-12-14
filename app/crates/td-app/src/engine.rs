@@ -96,6 +96,13 @@ pub struct ScannedMessage {
 
 /// Channel এর সাথে কথা বলার চুক্তি। আসল রূপ grammers wrapper,
 /// test এ নকল channel। সব byte encrypted, আসল নাম এখানে আসে না।
+/// নতুন channel এর default নাম। User Telegram থেকে যেকোনো
+/// সময় বদলাতে পারবে, app বাধা দেয় না।
+pub const DEFAULT_CHANNEL_NAME: &str = "Tele Stash Cloud";
+/// App এর logo, channel এর ছবি হিসেবে বসে। Repository র
+/// assets/logo.png থেকে সরাসরি নেওয়া।
+pub const CHANNEL_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/logo.png");
+
 pub trait ChannelTransport {
     fn is_authorized(&mut self) -> Result<bool>;
     fn request_code(&mut self, phone: &str) -> Result<LoginStep>;
@@ -106,6 +113,11 @@ pub trait ChannelTransport {
     }
     fn create_private_channel(&mut self, title: &str) -> Result<ChannelRef>;
     fn list_channels(&mut self) -> Result<Vec<ChannelRef>>;
+    /// Channel এর ছবি বসানো। অধিকার না থাকলে error আসবে,
+    /// engine সেটা channel বাছা আটকাতে ব্যবহার করে না।
+    fn set_channel_photo(&mut self, _channel_id: i64, _photo_png: &[u8]) -> Result<()> {
+        Err(state_err("channel ছবি বসানো এই transport এ নেই"))
+    }
     fn upload_part(
         &mut self,
         channel_id: i64,
@@ -470,6 +482,8 @@ pub struct Engine<T: ChannelTransport> {
     pub channel: Option<ChannelRef>,
     /// Existing channel বাছার আসল তালিকা, UI এখান থেকে দেখায়।
     pub available_channels: Vec<ChannelRef>,
+    /// Logo বসাতে ব্যর্থ হলে কারণ, channel কাজ আটকায় না।
+    pub channel_photo_error: Option<String>,
     pub admins: Vec<AdminRef>,
     pub devices: DeviceRegistry,
     pub selected_device: Option<[u8; 16]>,
@@ -523,6 +537,7 @@ impl<T: ChannelTransport> Engine<T> {
             account_name: None,
             channel: None,
             available_channels: Vec::new(),
+            channel_photo_error: None,
             admins: Vec::new(),
             devices: DeviceRegistry::new(),
             selected_device: None,
@@ -629,6 +644,13 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn create_channel(&mut self, title: &str) -> Result<ChannelRef> {
         let channel = self.transport.create_private_channel(title)?;
+        // নতুন channel এ app এর logo default ছবি। ব্যর্থ হলে
+        // channel তৈরি আটকায় না, কারণটা রেখে দেওয়া হয়।
+        self.channel_photo_error = self
+            .transport
+            .set_channel_photo(channel.id, CHANNEL_LOGO_PNG)
+            .err()
+            .map(|e| e.to_string());
         self.channel = Some(channel.clone());
         self.descriptor = None;
         self.state = SetupState::NeedsPassphrase { existing: false };
@@ -649,6 +671,19 @@ impl<T: ChannelTransport> Engine<T> {
             .cloned()
             .ok_or_else(|| state_err("ওই channel তালিকায় নেই"))?;
         self.choose_existing_channel(channel)
+    }
+
+    /// Existing channel এ user হ্যাঁ বললে logo বসানো। না বললে
+    /// এই method ডাকাই হয় না, channel এর নিজের ছবি থাকে।
+    pub fn apply_channel_logo(&mut self) -> Result<()> {
+        let channel = self
+            .channel
+            .clone()
+            .ok_or_else(|| state_err("channel নেই"))?;
+        self.transport
+            .set_channel_photo(channel.id, CHANNEL_LOGO_PNG)?;
+        self.channel_photo_error = None;
+        Ok(())
     }
 
     // ---- Admin ----
@@ -3020,7 +3055,7 @@ mod tests {
         assert_eq!(engine.state, SetupState::NeedsPassword);
         engine.login_password("hunter2").unwrap();
         assert_eq!(engine.state, SetupState::NeedsChannel);
-        engine.create_channel("Telegram Drive").unwrap();
+        engine.create_channel("Tele Stash").unwrap();
         assert_eq!(
             engine.state,
             SetupState::NeedsPassphrase { existing: false }

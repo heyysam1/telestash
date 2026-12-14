@@ -8,9 +8,9 @@
 
 /// Warning popup এর লেখা। বদলালে নিয়মটা মনে রাখতে হবে:
 /// শুধু কী হারাবেন আর নিশ্চিত কিনা।
-pub const REMOVE_DRIVE_WARNING: &str = "Remove Telegram Drive from this PC?\n\nThe T: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?";
+pub const REMOVE_DRIVE_WARNING: &str = "Remove Tele Stash from this PC?\n\nThe T: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?";
 
-pub const SERVICE_NAME: &str = "TelegramDriveService";
+pub const SERVICE_NAME: &str = "TeleStashService";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriveAction {

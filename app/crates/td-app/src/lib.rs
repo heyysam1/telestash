@@ -1,4 +1,4 @@
-//! Telegram Drive app library: engine, Telegram adapter and
+//! Tele Stash app library: engine, Telegram adapter and
 //! install/remove-drive logic. The binary in `main.rs` is the
 //! Slint UI on top of this.
 

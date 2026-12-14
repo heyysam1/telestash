@@ -103,6 +103,12 @@ pub struct TelegramConfig {
     pub api_hash: String,
     pub session_path: PathBuf,
     pub limits: RateLimits,
+    /// Proxy URL, None মানে সরাসরি connection (সাধারণ user এর
+    /// ক্ষেত্রে এটাই)। socks5:// সরাসরি grammers এ যায়,
+    /// http:// হলে ভিতরে ছোট SOCKS5-to-CONNECT tunnel বসে,
+    /// কারণ grammers শুধু SOCKS5 বোঝে। Credential থাকতে
+    /// পারে, তাই এটা কখনো print বা log হবে না।
+    pub proxy_url: Option<String>,
 }
 
 impl TelegramConfig {
@@ -117,6 +123,16 @@ impl TelegramConfig {
         }
         if self.session_path.as_os_str().is_empty() {
             return Err(TelegramError::Config("session path নেই".into()));
+        }
+        if let Some(proxy) = &self.proxy_url {
+            // Credential error message এ যাবে না, শুধু scheme।
+            let scheme = proxy.split("://").next().unwrap_or("");
+            if !matches!(scheme, "socks5" | "http" | "https") {
+                return Err(TelegramError::Config(format!(
+                    "proxy scheme চলবে না: {scheme} (socks5 বা http লাগবে)"
+                )));
+            }
+            parse_proxy_url(proxy)?;
         }
         Ok(())
     }
@@ -135,9 +151,31 @@ impl TelegramConfig {
             api_hash,
             session_path,
             limits: RateLimits::default(),
+            proxy_url: Self::proxy_from_env(),
         };
         config.validate()?;
         Ok(config)
+    }
+    /// Environment থেকে proxy: TD_PROXY_URL আগে, তারপর
+    /// ALL_PROXY/all_proxy, শেষে HTTPS_PROXY/https_proxy।
+    /// কিছু না থাকলে None, মানে সরাসরি connection, সাধারণ
+    /// user এর PC তে যেমন হয়।
+    pub fn proxy_from_env() -> Option<String> {
+        for key in [
+            "TD_PROXY_URL",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                let value = value.trim().to_string();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -259,6 +297,8 @@ pub enum AdminPreset {
 pub struct TelegramAdapter {
     client: Client,
     pool_task: JoinHandle<()>,
+    /// HTTP proxy র জন্য বসানো স্থানীয় tunnel, থাকলে।
+    proxy_task: Option<JoinHandle<()>>,
     config: TelegramConfig,
     limiter: Mutex<RateLimiter>,
 }
@@ -274,10 +314,23 @@ impl TelegramAdapter {
                 .await
                 .map_err(|e| TelegramError::Config(format!("session খোলা যায়নি: {e}")))?,
         );
+        // Proxy: socks5 হলে grammers সরাসরি নেয়। http হলে
+        // grammers বোঝে না, তাই স্থানীয় SOCKS5 tunnel বসিয়ে
+        // সেটা HTTP CONNECT দিয়ে upstream proxy তে পাঠায়।
+        let (proxy_url, proxy_task) = match &config.proxy_url {
+            None => (None, None),
+            Some(url) if url.starts_with("socks5://") => (Some(url.clone()), None),
+            Some(url) => {
+                let upstream = parse_proxy_url(url)?;
+                let (local_url, task) = spawn_connect_bridge(upstream).await?;
+                (Some(local_url), Some(task))
+            }
+        };
         let params = ConnectionParams {
-            device_model: "Telegram Drive".into(),
+            device_model: "Tele Stash".into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             retry_policy: Box::new(FloodWaitPolicy::default()),
+            proxy_url,
             ..Default::default()
         };
         let pool = SenderPool::with_configuration(session, config.api_id, params);
@@ -289,6 +342,7 @@ impl TelegramAdapter {
         Ok(Self {
             client,
             pool_task,
+            proxy_task,
             config,
             limiter: Mutex::new(RateLimiter::new()),
         })
@@ -299,6 +353,9 @@ impl TelegramAdapter {
     pub async fn disconnect(self) {
         self.client.disconnect();
         self.pool_task.abort();
+        if let Some(task) = self.proxy_task {
+            task.abort();
+        }
     }
 
     // ---- Login ধাপ ----
@@ -396,6 +453,29 @@ impl TelegramAdapter {
             }
         }
         Err(TelegramError::ChannelNotFound)
+    }
+
+    /// Channel এর ছবি বসানো, logo PNG upload করে raw TL
+    /// channels.editPhoto দিয়ে। Change-info অধিকার লাগে।
+    pub async fn set_channel_photo(&self, channel: &ChannelInfo, photo_png: &[u8]) -> Result<()> {
+        let mut stream = Cursor::new(photo_png);
+        let uploaded = self
+            .client
+            .upload_stream(&mut stream, photo_png.len(), "logo.png".to_string())
+            .await?;
+        self.client
+            .invoke(&tl::functions::channels::EditPhoto {
+                channel: channel.peer.into(),
+                photo: tl::types::InputChatUploadedPhoto {
+                    file: Some(uploaded.raw),
+                    video: None,
+                    video_start_ts: None,
+                    video_emoji_markup: None,
+                }
+                .into(),
+            })
+            .await?;
+        Ok(())
     }
 
     /// Account এর broadcast channel গুলোর তালিকা, বেছে নেওয়ার
@@ -832,6 +912,18 @@ impl ChannelTransport for GrammersTransport {
         Ok(infos.into_iter().map(|info| self.remember(info)).collect())
     }
 
+    fn set_channel_photo(
+        &mut self,
+        channel_id: i64,
+        photo_png: &[u8],
+    ) -> std::result::Result<(), EngineError> {
+        let info = self.channel(channel_id)?;
+        map_err(
+            self.runtime
+                .block_on(self.adapter.set_channel_photo(&info, photo_png)),
+        )
+    }
+
     fn upload_part(
         &mut self,
         channel_id: i64,
@@ -964,6 +1056,221 @@ impl ChannelTransport for GrammersTransport {
     }
 }
 
+/// Proxy URL ভাঙা অংশ। Credential এখানে থাকে, বাইরে যায় না।
+struct ProxyParts {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `scheme://[user[:pass]@]host:port` আকারের proxy URL parse।
+/// Error এ পুরো URL দেওয়া হয় না, credential ফাঁস ঠেকাতে।
+fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
+    let bad = || TelegramError::Config("proxy URL ঠিকমতো পড়া যায়নি".into());
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    let rest = rest.split('/').next().unwrap_or("");
+    let (authority, host_port) = match rest.rsplit_once('@') {
+        Some((auth, hp)) => (Some(auth), hp),
+        None => (None, rest),
+    };
+    let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']').ok_or_else(bad)?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(bad)?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
+        (host.to_string(), port.parse().map_err(|_| bad())?)
+    };
+    if host.is_empty() {
+        return Err(bad());
+    }
+    let (username, password) = match authority {
+        Some(auth) => match auth.split_once(':') {
+            Some((user, pass)) => (Some(percent_decode(user)), Some(percent_decode(pass))),
+            None => (Some(percent_decode(auth)), None),
+        },
+        None => (None, None),
+    };
+    let _ = scheme;
+    Ok(ProxyParts {
+        host,
+        port,
+        username,
+        password,
+    })
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// স্থানীয় SOCKS5 server, যেটা প্রতিটা connection HTTP CONNECT
+/// দিয়ে upstream proxy তে পাঠায়। Grammers শুধু SOCKS5 বোঝে,
+/// কিন্তু অনেক network এ (এই পরীক্ষার VM সহ) শুধু HTTP proxy
+/// থাকে, সরাসরি TCP আটকে যায়। শুধু 127.0.0.1 এ শোনে।
+async fn spawn_connect_bridge(upstream: ProxyParts) -> Result<(String, JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let local_port = listener.local_addr()?.port();
+    let upstream = Arc::new(upstream);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let _ = bridge_one(stream, &upstream).await;
+            });
+        }
+    });
+    Ok((format!("socks5://127.0.0.1:{local_port}"), task))
+}
+
+async fn bridge_one(
+    mut client: tokio::net::TcpStream,
+    upstream: &ProxyParts,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // SOCKS5 greeting: version, method count, methods।
+    let mut head = [0u8; 2];
+    client.read_exact(&mut head).await?;
+    if head[0] != 5 {
+        return Ok(());
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    client.read_exact(&mut methods).await?;
+    // No-auth বেছে নেওয়া, স্থানীয় loopback বলে যথেষ্ট।
+    client.write_all(&[5, 0]).await?;
+
+    // Request: version, command(connect=1), reserved, addr type।
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req).await?;
+    if req[0] != 5 || req[1] != 1 {
+        client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Ok(());
+    }
+    let host = match req[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            client.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            client.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        4 => {
+            let mut ip = [0u8; 16];
+            client.read_exact(&mut ip).await?;
+            format!("[{}]", std::net::Ipv6Addr::from(ip))
+        }
+        _ => {
+            client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            return Ok(());
+        }
+    };
+    let mut port_bytes = [0u8; 2];
+    client.read_exact(&mut port_bytes).await?;
+    let port = u16::from_be_bytes(port_bytes);
+
+    // Upstream HTTP proxy তে CONNECT tunnel।
+    let mut tunnel =
+        tokio::net::TcpStream::connect((upstream.host.as_str(), upstream.port)).await?;
+    let mut request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if let Some(user) = &upstream.username {
+        let pass = upstream.password.as_deref().unwrap_or("");
+        let cred = base64_encode(format!("{user}:{pass}").as_bytes());
+        request.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
+    }
+    request.push_str("\r\n");
+    tunnel.write_all(request.as_bytes()).await?;
+
+    // Proxy র উত্তর header শেষ পর্যন্ত পড়া, বাড়তি byte থাকলে
+    // সেটা tunnel এর data, ফেলে দেওয়া যাবে না।
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
+        if tunnel.read(&mut byte).await? == 0 {
+            break;
+        }
+        response.push(byte[0]);
+    }
+    let status_ok = response
+        .split(|b| *b == b'\n')
+        .next()
+        .map(|line| line.windows(3).any(|w| w == b"200"))
+        .unwrap_or(false);
+    if !status_ok {
+        client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Ok(());
+    }
+    client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+
+    // দুই দিকেই data চালাচালি, একদিক বন্ধ হলে শেষ।
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut tunnel_read, mut tunnel_write) = tunnel.into_split();
+    let up = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut client_read, &mut tunnel_write).await;
+        let _ = tunnel_write.shutdown().await;
+    });
+    let down = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut tunnel_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    });
+    let _ = tokio::join!(up, down);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,6 +1282,7 @@ mod tests {
             api_hash: String::new(),
             session_path: PathBuf::from("s.session"),
             limits: RateLimits::default(),
+            proxy_url: None,
         };
         assert!(bad.validate().is_err());
         let good = TelegramConfig {
@@ -982,8 +1290,38 @@ mod tests {
             api_hash: "dummy".into(),
             session_path: PathBuf::from("s.session"),
             limits: RateLimits::default(),
+            proxy_url: None,
         };
         assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_url_parsing() {
+        let parts = parse_proxy_url("http://user:p%40ss@proxy.example:3128").unwrap();
+        assert_eq!(parts.host, "proxy.example");
+        assert_eq!(parts.port, 3128);
+        assert_eq!(parts.username.as_deref(), Some("user"));
+        assert_eq!(parts.password.as_deref(), Some("p@ss"));
+        let plain = parse_proxy_url("socks5://127.0.0.1:1080").unwrap();
+        assert!(plain.username.is_none());
+        assert!(parse_proxy_url("proxy.example:3128").is_err());
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    #[test]
+    fn proxy_scheme_validation() {
+        let mut config = TelegramConfig {
+            api_id: 12345,
+            api_hash: "dummy".into(),
+            session_path: PathBuf::from("s.session"),
+            limits: RateLimits::default(),
+            proxy_url: Some("ftp://127.0.0.1:21".into()),
+        };
+        assert!(config.validate().is_err());
+        config.proxy_url = Some("http://127.0.0.1:3128".into());
+        assert!(config.validate().is_ok());
+        config.proxy_url = None;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

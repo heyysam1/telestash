@@ -1,4 +1,4 @@
-//! Telegram Drive মূল app।
+//! Tele Stash মূল app।
 //!
 //! UI (Slint, 440x640, dark/light, software renderer) engine এর
 //! সাথে জোড়া: বোতাম engine এর আসল কাজে যায়, পর্দার সংখ্যা
@@ -114,6 +114,7 @@ fn load_transport(dir: &std::path::Path) -> AppTransport {
         api_hash,
         session_path: dir.join("session.sqlite"),
         limits: RateLimits::default(),
+        proxy_url: TelegramConfig::proxy_from_env(),
     };
     match GrammersTransport::connect(config) {
         Ok(transport) => AppTransport::Real(Box::new(transport)),
@@ -539,6 +540,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let dir2 = dir.clone();
     let worker = worker_running.clone();
     let mut purge_armed = false;
+    let mut logo_pending_existing: Option<bool> = None;
     window.on_action(move |action| {
         let Some(window) = weak.upgrade() else { return };
         let mut engine = eng.lock().unwrap();
@@ -546,7 +548,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let result: std::result::Result<(), EngineError> = (|| {
             match action.as_str() {
                 "create-channel" => {
-                    engine.create_channel("Telegram Drive")?;
+                    engine.create_channel(td_app::engine::DEFAULT_CHANNEL_NAME)?;
                     window.set_page("setup-login".into());
                 }
                 "existing-channel" => {
@@ -566,7 +568,19 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         .parse()
                         .map_err(|_| EngineError::State("channel বাছা যায়নি".into()))?;
                     let existing = engine.choose_channel_at(index)?;
-                    if existing {
+                    // Existing channel এ logo বসাবেন কিনা আগে
+                    // জিজ্ঞেস করা হয়, উত্তর এলে এগোনো হবে।
+                    logo_pending_existing = Some(existing);
+                    window.set_show_logo_prompt(true);
+                }
+                "logo-yes" | "logo-no" => {
+                    if action.as_str() == "logo-yes" {
+                        if let Err(e) = engine.apply_channel_logo() {
+                            status = format!("Logo could not be set: {e}");
+                        }
+                    }
+                    window.set_show_logo_prompt(false);
+                    if logo_pending_existing.take() == Some(true) {
                         let _ = engine.restore_session();
                     }
                     window.set_page(page_for_state(&engine.state).into());
