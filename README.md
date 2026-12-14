@@ -49,16 +49,20 @@ Copy a file into the drive and it is encrypted on your PC first, then uploaded t
 | --- | --- | --- | --- |
 | <img src="docs/screenshots/account-dark.png" width="200" alt="Account page"> | <img src="docs/screenshots/devices-dark.png" width="200" alt="Devices page"> | <img src="docs/screenshots/lock-screen-dark.png" width="200" alt="Lock screen"> | <img src="docs/screenshots/setup-login-dark.png" width="200" alt="Setup, sign in"> |
 
-## What you can do
+## Features
 
-- Copy, paste, open, rename and delete files and folders from Explorer, like a normal drive.
-- Files, file names and folder names are encrypted on your PC before upload.
-- Large files are split into parts, checked, and joined again on download.
-- Upload queue with pause, resume and automatic retry.
-- Duplicate detection, previous file versions, and a 30-day trash.
-- Use the same drive on more than one device, with per-device controls (revoke, block, read-only, limits).
-- Recover the drive on a new PC with only your Telegram login and your passphrase or a recovery code.
-- Small tray app with a compact window, dark and light themes.
+- **Works like a normal drive:** copy, cut, paste, create, delete, rename and move files and folders, all from your file manager.
+- **Encrypted before upload:** files are encrypted on your PC, and file and folder names are hidden too. Telegram only ever sees encrypted data.
+- **Simple sign-in:** your phone number and the code Telegram sends you, then create a private channel or choose one you already have, and set a passphrase.
+- **Recovery codes:** if you forget your passphrase, a recovery code gets you back in. You get a list of codes to write down on paper, so losing one still leaves you the others.
+- **Back on a new PC:** nothing needs to survive from the old computer. Sign in to Telegram, enter your passphrase, and your whole drive comes back.
+- **Light on your PC:** built in Rust as a small tray app, so it uses very little memory. Sitting idle in the background, you will barely notice it is there.
+- **Large files handled for you:** big files are split into parts automatically, checked, and joined back together on download.
+- **Trash and versions:** deleted files stay in the trash for 30 days, so an accidental delete can be undone. Previous versions of a file can be restored too.
+- **Upload queue:** pause and resume uploads whenever you like. If your internet drops, uploads pick up again on their own.
+- **More than one device:** use the same drive on several devices, and remove a device's access at any time.
+- **Storage and activity:** the app shows how much you have stored and your upload and download activity over time.
+- **Auto sync (upcoming, not released yet):** choose one folder on your PC and Tele Stash will keep it synced to your drive by itself. New and changed files in that folder will upload automatically, so you will not need to copy them by hand.
 
 ## Install and use
 
