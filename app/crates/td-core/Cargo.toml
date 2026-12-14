@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Telegram Drive core: encryption, file parts, recovery codes, index types"
+description = "Tele Stash core: encryption, file parts, recovery codes, index types"
 
 [dependencies]
 blake3.workspace = true
