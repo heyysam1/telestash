@@ -17,7 +17,8 @@ use std::rc::Rc;
 
 use td_app::engine::{
     AdminPreset, AdminRef, ChannelRef, ChannelTransport, Engine, EngineError, LoginStep, Result,
-    ScannedMessage, Settings, SetupState, RECORD_CAPTION_PREFIX,
+    ScannedMessage, Settings, SetupState, CHANNEL_LOGO_PNG, DEFAULT_CHANNEL_NAME,
+    RECORD_CAPTION_PREFIX,
 };
 use td_core::index::ROOT_FOLDER_ID;
 use td_core::queue::JobState;
@@ -79,6 +80,7 @@ struct MockChannel {
     id: i64,
     title: String,
     private: bool,
+    photo: Option<Vec<u8>>,
     /// phone -> অধিকার
     admins: HashMap<String, Rights>,
 }
@@ -323,12 +325,32 @@ impl ChannelTransport for MockTransport {
             id,
             title: title.to_string(),
             private: true,
+            photo: None,
             admins,
         });
         Ok(ChannelRef {
             id,
             title: title.to_string(),
         })
+    }
+
+    fn set_channel_photo(&mut self, channel_id: i64, photo_png: &[u8]) -> Result<()> {
+        let phone = self.require_account()?;
+        let mut server = self.server.borrow_mut();
+        server.gate()?;
+        let rights = server.rights(channel_id, &phone)?;
+        if !rights.creator && !rights.can_add_admins {
+            return Err(EngineError::Transport(
+                "channel ছবি বদলানোর অধিকার নেই".into(),
+            ));
+        }
+        let channel = server
+            .channels
+            .iter_mut()
+            .find(|c| c.id == channel_id)
+            .ok_or_else(|| EngineError::Transport("channel নেই".into()))?;
+        channel.photo = Some(photo_png.to_vec());
+        Ok(())
     }
 
     fn list_channels(&mut self) -> Result<Vec<ChannelRef>> {
@@ -516,7 +538,7 @@ fn setup_owner() -> (
 ) {
     let server = MockServer::new();
     let mut engine = login(&server, "+8801000000001", "12345", Some("hunter2"));
-    let channel = engine.create_channel("Telegram Drive").unwrap();
+    let channel = engine.create_channel("Tele Stash").unwrap();
     let codes = engine.set_passphrase(PASSPHRASE).unwrap();
     engine.confirm_codes_written(&codes[0]).unwrap();
     assert_eq!(engine.state, SetupState::Ready);
@@ -1338,4 +1360,46 @@ fn health_check_cache_and_auto_sync() {
     assert!(decoded.sync_enabled);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&sync_dir);
+}
+
+// ------------------------------------------------------------------
+// Channel logo আর default নাম
+// ------------------------------------------------------------------
+
+#[test]
+fn new_channel_gets_default_name_and_logo() {
+    let server = MockServer::new();
+    let mut engine = login(&server, "+8801000000001", "12345", Some("hunter2"));
+    let channel = engine.create_channel(DEFAULT_CHANNEL_NAME).unwrap();
+    assert_eq!(channel.title, "Tele Stash Cloud");
+    assert!(engine.channel_photo_error.is_none());
+    let server = server.borrow();
+    let stored = server.channels.iter().find(|c| c.id == channel.id).unwrap();
+    assert_eq!(stored.title, "Tele Stash Cloud");
+    assert_eq!(stored.photo.as_deref(), Some(CHANNEL_LOGO_PNG));
+    assert!(CHANNEL_LOGO_PNG.starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn existing_channel_logo_only_when_user_says_yes() {
+    let (server, _owner, _codes, channel) = setup_owner();
+    // No পথ: existing বেছে logo না বসালে নিজের ছবিই থাকে।
+    // setup_owner নতুন channel বানিয়েছিল বলে logo আছে, সেটা
+    // সরিয়ে পুরনো ছবির অবস্থা বানানো হলো।
+    server.borrow_mut().channels[0].photo = Some(b"old-photo".to_vec());
+    let mut engine = login(&server, "+8801000000001", "12345", Some("hunter2"));
+    let channels = engine.list_channels().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert!(engine.choose_channel_at(0).unwrap());
+    assert_eq!(
+        server.borrow().channels[0].photo.as_deref(),
+        Some(b"old-photo".as_slice())
+    );
+    // Yes পথ: apply করলেই logo বসে।
+    engine.apply_channel_logo().unwrap();
+    assert_eq!(
+        server.borrow().channels[0].photo.as_deref(),
+        Some(CHANNEL_LOGO_PNG)
+    );
+    assert_eq!(engine.channel.as_ref().unwrap().id, channel.id);
 }
