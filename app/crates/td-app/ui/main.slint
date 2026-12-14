@@ -5,7 +5,7 @@
 // light background #F4F2EE, card সাদা, লেখা #171615।
 // কোনো dummy data নেই: আসল data না থাকলে শূন্য আর খালি অবস্থা দেখায়।
 
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export global Theme {
     in-out property <bool> dark: true;
@@ -49,6 +49,7 @@ component Headline inherits Text {
 }
 
 component Card inherits Rectangle {
+    vertical-stretch: 0;
     border-radius: 24px;
     background: Theme.card;
     border-width: 1px;
@@ -118,10 +119,11 @@ component Toggle inherits Rectangle {
 }
 
 component NavPill inherits Rectangle {
+    vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 46px;
-    border-radius: 23px;
+    height: 44px;
+    border-radius: 22px;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.border;
@@ -141,10 +143,11 @@ component NavPill inherits Rectangle {
 }
 
 component PrimaryButton inherits Rectangle {
+    vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 46px;
-    border-radius: 23px;
+    height: 44px;
+    border-radius: 22px;
     background: Theme.accent;
     Text {
         text: root.label;
@@ -158,10 +161,11 @@ component PrimaryButton inherits Rectangle {
 }
 
 component SecondaryButton inherits Rectangle {
+    vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 46px;
-    border-radius: 23px;
+    height: 44px;
+    border-radius: 22px;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.border;
@@ -177,10 +181,11 @@ component SecondaryButton inherits Rectangle {
 }
 
 component DangerButton inherits Rectangle {
+    vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 46px;
-    border-radius: 23px;
+    height: 44px;
+    border-radius: 22px;
     background: transparent;
     border-width: 1px;
     border-color: Theme.accent;
@@ -303,20 +308,29 @@ component PillInput inherits Rectangle {
     in property <bool> dots: false;
     in-out property <string> text <=> edit.text;
     callback accepted(string);
-    height: 46px;
-    border-radius: 23px;
+    height: 44px;
+    vertical-stretch: 0;
+    border-radius: 22px;
     background: Theme.high;
-    border-width: 1px;
-    border-color: Theme.border;
-    edit := LineEdit {
-        x: 8px;
-        width: parent.width - 16px;
-        height: parent.height;
-        placeholder-text: root.placeholder;
-        input-type: root.dots ? InputType.password : InputType.text;
+    if edit.text == "": Text {
+        x: 18px;
+        width: parent.width - 36px;
+        text: root.placeholder;
+        color: Theme.muted;
         font-size: 14px;
+        vertical-alignment: center;
+    }
+    edit := TextInput {
+        x: 18px;
+        width: parent.width - 36px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: 14px;
+        vertical-alignment: center;
+        input-type: root.dots ? InputType.password : InputType.text;
         accepted => { root.accepted(self.text); }
     }
+    TouchArea { clicked => { edit.focus(); } }
 }
 
 // ---- Main window, uploading আর recent দুই অবস্থা ----
@@ -331,7 +345,7 @@ component MainPage inherits VerticalLayout {
     in property <bool> drive-present: true;
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 12px;
 
     HorizontalLayout {
@@ -480,7 +494,7 @@ component StoragePage inherits VerticalLayout {
     in property <string> trash-text: "0 B";
     in property <string> last-sync-text: "Never";
     callback navigate(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Storage details";
@@ -548,7 +562,7 @@ component ActivityPage inherits VerticalLayout {
     in property <int> filter: 0;
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Activity";
@@ -661,7 +675,7 @@ component QueuePage inherits VerticalLayout {
     in property <float> progress: 0;
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Upload queue";
@@ -706,7 +720,7 @@ component AccountPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     property <bool> show-pass: false;
-    padding: 16px;
+    padding: 20px;
     spacing: 12px;
     BackHeader {
         title: "Account";
@@ -817,7 +831,7 @@ component DevicesPage inherits VerticalLayout {
     in property <[string]> devices;
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 24px;
     BackHeader {
         title: "Devices";
@@ -851,7 +865,7 @@ component DevicePage inherits VerticalLayout {
     in property <bool> paused: false;
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 12px;
     BackHeader {
         title: "Device";
@@ -952,7 +966,7 @@ component ChannelPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Manage channel";
@@ -1003,7 +1017,7 @@ component CodesPage inherits VerticalLayout {
     in property <string> status-text: "Codes are locked";
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Recovery codes";
@@ -1042,7 +1056,7 @@ component SettingsPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Settings";
@@ -1170,7 +1184,7 @@ component HealthPage inherits VerticalLayout {
     in property <string> health-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Health check";
@@ -1242,7 +1256,7 @@ component TrashPage inherits VerticalLayout {
     in property <string> status-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Trash";
@@ -1291,7 +1305,7 @@ component VersionsPage inherits VerticalLayout {
     in property <string> status-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     BackHeader {
         title: "Versions";
@@ -1327,8 +1341,8 @@ component LockPage inherits VerticalLayout {
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
-    padding: 24px;
-    spacing: 24px;
+    padding: 20px;
+    spacing: 20px;
     alignment: center;
     HorizontalLayout {
         alignment: center;
@@ -1401,11 +1415,12 @@ component SetupLoginPage inherits VerticalLayout {
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
-    padding: 28px;
-    spacing: 16px;
+    padding: 20px;
+    padding-top: 28px;
+    spacing: 14px;
     VerticalLayout {
         spacing: 4px;
-        Headline { text: root.heading; }
+        Headline { text: root.heading; font-size: 24px; }
         Text {
             text: root.subheading;
             color: Theme.muted;
@@ -1428,13 +1443,13 @@ component SetupLoginPage inherits VerticalLayout {
                 label: root.button-label;
                 clicked => { root.submit("setup", root.input-text); }
             }
-            Text {
-                text: root.hint;
-                color: Theme.muted;
-                font-size: 12px;
-                horizontal-alignment: center;
-            }
         }
+    }
+    Text {
+        text: root.hint;
+        color: Theme.muted;
+        font-size: 12px;
+        horizontal-alignment: center;
     }
     Rectangle { }
 }
@@ -1447,7 +1462,7 @@ component SetupChannelPage inherits VerticalLayout {
     in property <bool> show-logo-prompt: false;
     callback navigate(string);
     callback action(string);
-    padding: 28px;
+    padding: 20px;
     spacing: 16px;
     VerticalLayout {
         spacing: 4px;
@@ -1515,7 +1530,7 @@ component SetupCodesPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 16px;
+    padding: 20px;
     spacing: 16px;
     VerticalLayout {
         spacing: 4px;
