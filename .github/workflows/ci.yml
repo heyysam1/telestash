@@ -69,19 +69,78 @@ jobs:
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
+          # Fail early if any installer input is missing, so a broken
+          # wizard image or agreement can never slip through silently.
+          $inputs = @(
+            "installer\windows\telestash.iss",
+            "installer\windows\agreement.txt",
+            "installer\windows\wizard-large-164.bmp",
+            "installer\windows\wizard-large-205.bmp",
+            "installer\windows\wizard-large-246.bmp",
+            "installer\windows\wizard-large-287.bmp",
+            "installer\windows\wizard-large-328.bmp",
+            "installer\windows\wizard-small-55.bmp",
+            "installer\windows\wizard-small-69.bmp",
+            "installer\windows\wizard-small-83.bmp",
+            "installer\windows\wizard-small-96.bmp",
+            "installer\windows\wizard-small-110.bmp",
+            "installer\windows\winfsp-x64.dll",
+            "installer\windows\winfsp-installer.msi",
+            "assets\logo.ico",
+            "app\target\release\td-app.exe",
+            "app\target\release\td-service.exe"
+          )
+          foreach ($f in $inputs) {
+            if (-not (Test-Path $f)) { throw "Installer input missing: $f" }
+          }
+          # The agreement is a hard gate; check its key warnings are
+          # present before building, not just that the file exists.
+          $agreement = Get-Content installer\windows\agreement.txt -Raw
+          foreach ($phrase in @(
+            "affiliated with, endorsed by, or approved by Telegram",
+            "Telegram does not permit using its service as a drive",
+            "entirely of your own free will",
+            "NEVER YOUR ONLY BACKUP",
+            "cannot be recovered by anyone",
+            "without warranty of any kind"
+          )) {
+            if ($agreement -notmatch [regex]::Escape($phrase)) {
+              throw "Agreement is missing required text: $phrase"
+            }
+          }
+          # The agreement gate must be a checkbox, not radio buttons:
+          # Next stays greyed out until "I agree" is ticked.
+          $script = Get-Content installer\windows\telestash.iss -Raw
+          foreach ($phrase in @(
+            "TNewCheckBox",
+            "I agree to this agreement",
+            "LicenseAcceptedRadio.Visible := False",
+            "LicenseNotAcceptedRadio.Visible := False",
+            "NextButton.Enabled := AgreeCheckBox.Checked"
+          )) {
+            if ($script -notmatch [regex]::Escape($phrase)) {
+              throw "Installer agreement checkbox code missing: $phrase"
+            }
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc installer\windows\telegram-drive.iss
+          & $iscc installer\windows\telestash.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          $setup = "installer\windows\Output\TeleStashSetup.exe"
+          if (-not (Test-Path $setup)) { throw "Installer was not produced: $setup" }
+          $size = (Get-Item $setup).Length
+          if ($size -le 0) { throw "Installer is empty: $setup" }
+          Write-Host "Installer built: $setup ($size bytes)"
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TelegramDriveSetup
-          path: installer/windows/Output/TelegramDriveSetup.exe
+          name: TeleStashSetup
+          path: installer/windows/Output/TeleStashSetup.exe
           if-no-files-found: error
       - name: Upload binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-drive-windows-binaries
+          name: telestash-windows-binaries
           path: |
             app/target/release/td-app.exe
             app/target/release/td-service.exe
