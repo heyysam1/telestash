@@ -624,9 +624,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 "remove-drive" => {
                     // Warning popup UI তে দেখানো হয়েছে, হ্যাঁ এখানে
                     // এসেছে। Service বন্ধ, drive সরে যাবে, app থাকবে।
-                    use td_app::install::ServiceControl;
+                    // Explorer এর logo icon ও সাথে সরে যাবে।
                     let mut svc = td_app::install::SystemServiceControl;
-                    match svc.stop_service() {
+                    let mut icon = td_app::install::SystemDriveIconControl;
+                    match td_app::install::remove_drive(
+                        &mut svc,
+                        &mut icon,
+                        engine.settings.drive_letter,
+                    ) {
                         Ok(()) => {}
                         Err(e) => status = e,
                     }
@@ -636,9 +641,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     }
                 }
                 "add-drive" => {
-                    use td_app::install::ServiceControl;
+                    // Service চালু, Explorer এ logo icon ও ফিরবে।
                     let mut svc = td_app::install::SystemServiceControl;
-                    match svc.start_service() {
+                    let mut icon = td_app::install::SystemDriveIconControl;
+                    match td_app::install::add_drive(
+                        &mut svc,
+                        &mut icon,
+                        engine.settings.drive_letter,
+                    ) {
                         Ok(()) => status = "Drive added".into(),
                         Err(e) => status = e,
                     }
