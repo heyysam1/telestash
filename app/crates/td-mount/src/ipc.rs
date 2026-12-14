@@ -522,25 +522,25 @@ pub struct AppOffBackend {
 impl AppOffBackend {
     pub fn file_name(&self) -> &'static str {
         if self.locked {
-            "Telegram Drive lock করা আছে.txt"
+            "Tele Stash lock করা আছে.txt"
         } else {
-            "Telegram Drive app বন্ধ আছে.txt"
+            "Tele Stash app বন্ধ আছে.txt"
         }
     }
 
     pub fn content(&self) -> Vec<u8> {
         let text = if self.locked {
-            "Telegram Drive lock করা আছে।\n\n\
-             File দেখতে Telegram Drive app খুলে unlock করুন।\n\
+            "Tele Stash lock করা আছে।\n\n\
+             File দেখতে Tele Stash app খুলে unlock করুন।\n\
              আপনার file Telegram channel এই নিরাপদ আছে, কিছু হারায়নি।\n\n\
-             Telegram Drive is locked.\n\
-             Open the Telegram Drive app and unlock it to see your files.\n"
+             Tele Stash is locked.\n\
+             Open the Tele Stash app and unlock it to see your files.\n"
         } else {
-            "Telegram Drive app বন্ধ আছে।\n\n\
-             File দেখতে Telegram Drive app চালু করুন।\n\
+            "Tele Stash app বন্ধ আছে।\n\n\
+             File দেখতে Tele Stash app চালু করুন।\n\
              আপনার file Telegram channel এই নিরাপদ আছে, কিছু হারায়নি।\n\n\
-             The Telegram Drive app is not running.\n\
-             Start the Telegram Drive app to see your files.\n"
+             The Tele Stash app is not running.\n\
+             Start the Tele Stash app to see your files.\n"
         };
         text.as_bytes().to_vec()
     }

@@ -428,7 +428,7 @@ impl FileSystemContext for WinFs {
         // ফাঁকা দুটোই বড় সংখ্যা নয়, Explorer যাতে ভুল হিসাব
         // না দেখায় সেজন্য আসল ব্যবহার মূল app এর storage
         // হিসাব থেকে পরে বসবে। আপাতত label টাই আসল তথ্য।
-        out_volume_info.set_volume_label("Telegram Drive");
+        out_volume_info.set_volume_label("Tele Stash");
         out_volume_info.total_size = 0;
         out_volume_info.free_size = 0;
         Ok(())
@@ -441,7 +441,7 @@ impl FileSystemContext for WinFs {
 pub fn mount_drive(mount_point: &str) -> Result<winfsp::host::FileSystemHost<WinFs>> {
     let _init = winfsp::winfsp_init()?;
     let mut params = winfsp::host::VolumeParams::new();
-    params.filesystem_name("TelegramDrive");
+    params.filesystem_name("TeleStash");
     params.sector_size(512);
     params.sectors_per_allocation_unit(8);
     params.max_component_length(255);
