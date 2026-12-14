@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-test:
+    name: Linux test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev cmake nasm \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Format and clippy
+        working-directory: app
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        working-directory: app
+        run: cargo test --workspace --locked
+
+  windows-build:
+    name: Windows build, test and installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      # This is the first real Windows compile: it catches WinFsp,
+      # tray, DPAPI/keyring and Slint-on-Windows errors without
+      # needing a Windows PC.
+      - name: Test workspace
+        working-directory: app
+        run: cargo test --workspace --locked
+      - name: Build release binaries
+        working-directory: app
+        run: cargo build --release --locked -p td-app -p td-service
+      - name: Fetch WinFsp (driver installer and DLL)
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest
+          $msi = $rel.assets | Where-Object { $_.name -match '^winfsp-.*\.msi$' } | Select-Object -First 1
+          if (-not $msi) { throw "No WinFsp MSI in latest release" }
+          Invoke-WebRequest $msi.browser_download_url -OutFile installer/windows/winfsp-installer.msi
+          # Administrative install only extracts files; it does not
+          # install the driver on the runner.
+          $extract = Join-Path $PWD "winfsp-extract"
+          Start-Process msiexec.exe -ArgumentList "/a `"$PWD\installer\windows\winfsp-installer.msi`" /qn TARGETDIR=`"$extract`"" -Wait
+          $dll = Get-ChildItem -Recurse $extract -Filter winfsp-x64.dll | Select-Object -First 1
+          if (-not $dll) { throw "winfsp-x64.dll not found in WinFsp MSI" }
+          Copy-Item $dll.FullName installer/windows/winfsp-x64.dll
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer\windows\telegram-drive.iss
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramDriveSetup
+          path: installer/windows/Output/TelegramDriveSetup.exe
+          if-no-files-found: error
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-drive-windows-binaries
+          path: |
+            app/target/release/td-app.exe
+            app/target/release/td-service.exe
+          if-no-files-found: error
