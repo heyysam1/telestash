@@ -5522,6 +5522,7 @@ version = "0.1.0"
 dependencies = [
  "td-core",
  "td-mount",
+ "windows-sys 0.59.0",
  "winfsp",
 ]
 
