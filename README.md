@@ -51,18 +51,14 @@ Copy a file into the drive and it is encrypted on your PC first, then uploaded t
 
 ## Features
 
-- **Works like a normal drive:** copy, cut, paste, create, delete, rename and move files and folders, all from your file manager.
-- **Encrypted before upload:** files are encrypted on your PC, and file and folder names are hidden too. Telegram only ever sees encrypted data.
-- **Simple sign-in:** your phone number and the code Telegram sends you, then create a private channel or choose one you already have, and set a passphrase.
-- **Recovery codes:** if you forget your passphrase, a recovery code gets you back in. You get a list of codes to write down on paper, so losing one still leaves you the others.
-- **Back on a new PC:** nothing needs to survive from the old computer. Sign in to Telegram, enter your passphrase, and your whole drive comes back.
-- **Light on your PC:** built in Rust as a small tray app, so it uses very little memory. Sitting idle in the background, you will barely notice it is there.
-- **Large files handled for you:** big files are split into parts automatically, checked, and joined back together on download.
-- **Trash and versions:** deleted files stay in the trash for 30 days, so an accidental delete can be undone. Previous versions of a file can be restored too.
-- **Upload queue:** pause and resume uploads whenever you like. If your internet drops, uploads pick up again on their own.
-- **More than one device:** use the same drive on several devices, and remove a device's access at any time.
-- **Storage and activity:** the app shows how much you have stored and your upload and download activity over time.
-- **Auto sync (upcoming, not released yet):** choose one folder on your PC and Tele Stash will keep it synced to your drive by itself. New and changed files in that folder will upload automatically, so you will not need to copy them by hand.
+- **Works like a normal drive:** copy, cut, paste, create, delete, rename and move, all from your file manager.
+- **Encrypted before upload:** files are encrypted on your PC and names are hidden too, so Telegram only ever sees encrypted data.
+- **Simple sign-in, back on any PC:** phone number and code, create or choose a private channel, set a passphrase. On a new PC, sign in and enter your passphrase and the whole drive comes back.
+- **Recovery codes:** forget your passphrase and a recovery code gets you back in. You get a list to write on paper, so losing one still leaves the others.
+- **Light and automatic:** built in Rust as a small tray app using very little memory, and large files are split, checked and rejoined for you.
+- **Trash, versions and queue:** deleted files stay recoverable for 30 days, previous versions can be restored, and uploads can be paused, resumed, and restart on their own if your internet drops.
+- **Devices and limits:** use the same drive on several devices, revoke or block any device, set per-device upload, download and speed limits, and see storage and activity in the app.
+- **Auto sync (upcoming, not released yet):** choose one folder and new or changed files in it will upload to your drive by themselves.
 
 ## Install and use
 
