@@ -2,7 +2,7 @@
 
 <h1 align="center">Tele Stash</h1>
 
-<p align="center">A drive in your file manager, backed by your private Telegram channel.<br>Files are encrypted on your PC before upload, so Telegram only ever sees ciphertext.</p>
+<p align="center">A new drive in your file manager, right beside your SSD and HDD drives, backed by your private Telegram channel.<br>Files are encrypted on your PC before upload, so Telegram only ever sees ciphertext.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.1-F23A1D" alt="Version 0.1">
@@ -35,7 +35,7 @@ Start now: explain the project briefly, then ask my operating system.
 ```
 
 
-Tele Stash shows your private Telegram channel as a drive in your file manager: **Tele Stash (T:)** in Windows File Explorer, and a mounted folder on Linux.
+Tele Stash adds a new drive to your file manager, beside your SSD and HDD drives: **Tele Stash (T:)** in Windows File Explorer, and a mounted folder on Linux. Your files live in your own private Telegram channel.
 
 Copy a file into the drive and it is encrypted on your PC first, then uploaded to your own private channel. Telegram only ever receives encrypted data. Open the file again and it is downloaded and decrypted on your PC.
 
