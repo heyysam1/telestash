@@ -118,6 +118,11 @@ pub trait ChannelTransport {
     fn set_channel_photo(&mut self, _channel_id: i64, _photo_png: &[u8]) -> Result<()> {
         Err(state_err("channel ছবি বসানো এই transport এ নেই"))
     }
+    /// Channel পুরোপুরি মোছা, শুধু cleanup এর জন্য। Owner
+    /// অধিকার লাগে, ভুল channel এ ডাকা যাবে না।
+    fn delete_channel(&mut self, _channel_id: i64) -> Result<()> {
+        Err(state_err("channel মোছা এই transport এ নেই"))
+    }
     fn upload_part(
         &mut self,
         channel_id: i64,

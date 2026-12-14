@@ -478,6 +478,17 @@ impl TelegramAdapter {
         Ok(())
     }
 
+    /// Channel পুরোপুরি মোছা, raw TL channels.deleteChannel
+    /// দিয়ে। শুধু cleanup এ, owner অধিকার লাগে।
+    pub async fn delete_channel(&self, channel: &ChannelInfo) -> Result<()> {
+        self.client
+            .invoke(&tl::functions::channels::DeleteChannel {
+                channel: channel.peer.into(),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Account এর broadcast channel গুলোর তালিকা, বেছে নেওয়ার
     /// জন্য। Private কিনা username না থাকা দিয়ে বোঝা যায়,
     /// তবে সেটা নিশ্চিত প্রমাণ নয়, UI তে সেভাবেই দেখাতে হবে।
@@ -922,6 +933,11 @@ impl ChannelTransport for GrammersTransport {
             self.runtime
                 .block_on(self.adapter.set_channel_photo(&info, photo_png)),
         )
+    }
+
+    fn delete_channel(&mut self, channel_id: i64) -> std::result::Result<(), EngineError> {
+        let info = self.channel(channel_id)?;
+        map_err(self.runtime.block_on(self.adapter.delete_channel(&info)))
     }
 
     fn upload_part(
