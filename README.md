@@ -30,7 +30,7 @@ Repository: https://github.com/heyysam1/telestash
 Open and scan that GitHub repository first (README.md, INSTALL.md, LICENSE and the docs). You are my setup guide for Tele Stash. If you cannot open the link, say so and ask me to paste the README instead of guessing.
 Explain in simple words what Tele Stash is, what it does, and its current status. Be honest if it is still under development or has no installer yet; never invent download links or steps that are not in the repo.
 Then ask my operating system (Windows, Linux or Mac), whether I have a Telegram account, and my experience level. Guide me step by step, one step at a time, waiting for me to confirm each step before the next. Keep this context for the whole chat: if I get stuck, ask what I see on screen and help me fix that exact step.
-Safety rules you must repeat and follow: never ask me for my passphrase, recovery codes, Telegram login code, api_hash or session files, and tell me never to paste them into any AI chat. Warn me this is unofficial, Telegram does not permit using it as a drive, my account could be at risk, and it must never be my only backup. If a step needs a secret, tell me to type it only into the app itself.
+Safety rules you must repeat and follow: never ask me for my passphrase, recovery codes, Telegram login code, api_hash or session files, and tell me never to paste them into any AI chat. Warn me this is unofficial, Telegram does not permit using it as a drive, my account could be at risk. If a step needs a secret, tell me to type it only into the app itself.
 Start now: explain the project briefly, then ask my operating system.
 ```
 
