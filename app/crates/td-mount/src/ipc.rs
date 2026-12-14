@@ -1,0 +1,847 @@
+//! Service আর মূল app এর মধ্যে IPC।
+//!
+//! Windows এ ছোট service T: drive ধরে রাখে, আসল file থাকে মূল
+//! app এর কাছে (index, Telegram, encryption সব ওখানে)। Service
+//! প্রতিটা file ডাক এই protocol এ মূল app কে পাঠায়, উত্তর নিয়ে
+//! Explorer কে দেয়। মূল app না চললে pipe এ কেউ থাকে না, service
+//! তখন [`AppOffBackend`] দেখায়: ভিতরে একটাই লেখা file, app বন্ধ
+//! আছে বলে। File আছে বলে ভান করা হয় না (PLAN.md র শর্ত)।
+//!
+//! বহন: Windows named pipe `\\.\pipe\telegram-drive-app`, মূল app
+//! server, service client। Protocol নিজে বহন-নিরপেক্ষ, frame =
+//! u32 LE দৈর্ঘ্য + payload, তাই Linux এ Unix socket দিয়েও একই
+//! code test হয়। বাইরের library লাগে না, service হালকা থাকে।
+//!
+//! নিরাপত্তা: pipe টা একই Windows user এর জন্য বাঁধতে হবে, অন্য
+//! user যেন ভুয়া app সেজে file এর উত্তর দিতে বা পড়তে না পারে।
+//! Pipe বানানো মূল app এর কাজ, ACL সেখানে বসবে; service দিক থেকে
+//! handshake এ protocol version মেলানো হয়। Windows এ যাচাই বাকি।
+
+use std::io::{self, Read, Write};
+
+use crate::{ContentStore, Node, NodeKind, Vfs, VfsError, ROOT_INO};
+
+/// Named pipe এর নাম, মূল app আর service দুজনেই এটা জানে।
+pub const PIPE_NAME: &str = r"\\.\pipe\telegram-drive-app";
+pub const PROTOCOL_VERSION: u16 = 1;
+/// এক frame এর সর্বোচ্চ মাপ। Read/write টুকরো এর চেয়ে ছোট রাখতে
+/// হবে, বড় file অনেক ডাকে আসবে।
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// মূল app কোন অবস্থায় আছে, handshake এ জানায়।
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppState {
+    /// Unlock করা, file দেওয়া যাবে।
+    Ready,
+    /// App চলছে কিন্তু lock করা, file দেওয়া যাবে না।
+    Locked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Hello {
+        version: u16,
+    },
+    Lookup {
+        path: String,
+    },
+    ReadDir {
+        path: String,
+    },
+    Read {
+        path: String,
+        offset: u64,
+        size: u32,
+    },
+    Write {
+        path: String,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Create {
+        path: String,
+        directory: bool,
+    },
+    Remove {
+        path: String,
+        directory: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+        replace: bool,
+    },
+    Truncate {
+        path: String,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Response {
+    Hello { version: u16, state: AppState },
+    Node(Node),
+    Entries(Vec<Node>),
+    Data(Vec<u8>),
+    Written(u32),
+    Ok,
+    Error(VfsError),
+}
+
+// ---- frame লেখা-পড়া ----
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(bad_frame)?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(bad_frame)?;
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > MAX_FRAME {
+            return Err(bad_frame());
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+    fn string(&mut self) -> io::Result<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| bad_frame())
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+}
+
+fn bad_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "bad IPC frame")
+}
+
+fn error_code(err: VfsError) -> u8 {
+    match err {
+        VfsError::NotFound => 1,
+        VfsError::NotDirectory => 2,
+        VfsError::IsDirectory => 3,
+        VfsError::AlreadyExists => 4,
+        VfsError::InvalidName => 5,
+        VfsError::DirectoryNotEmpty => 6,
+        VfsError::ReadOnly => 7,
+        VfsError::Io => 8,
+    }
+}
+
+fn error_from_code(code: u8) -> VfsError {
+    match code {
+        1 => VfsError::NotFound,
+        2 => VfsError::NotDirectory,
+        3 => VfsError::IsDirectory,
+        4 => VfsError::AlreadyExists,
+        5 => VfsError::InvalidName,
+        6 => VfsError::DirectoryNotEmpty,
+        7 => VfsError::ReadOnly,
+        _ => VfsError::Io,
+    }
+}
+
+pub fn encode_request(req: &Request) -> Vec<u8> {
+    let mut out = Vec::new();
+    match req {
+        Request::Hello { version } => {
+            out.push(1);
+            out.extend_from_slice(&version.to_le_bytes());
+        }
+        Request::Lookup { path } => {
+            out.push(2);
+            put_str(&mut out, path);
+        }
+        Request::ReadDir { path } => {
+            out.push(3);
+            put_str(&mut out, path);
+        }
+        Request::Read { path, offset, size } => {
+            out.push(4);
+            put_str(&mut out, path);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+        Request::Write { path, offset, data } => {
+            out.push(5);
+            put_str(&mut out, path);
+            out.extend_from_slice(&offset.to_le_bytes());
+            put_bytes(&mut out, data);
+        }
+        Request::Create { path, directory } => {
+            out.push(6);
+            put_str(&mut out, path);
+            out.push(*directory as u8);
+        }
+        Request::Remove { path, directory } => {
+            out.push(7);
+            put_str(&mut out, path);
+            out.push(*directory as u8);
+        }
+        Request::Rename { from, to, replace } => {
+            out.push(8);
+            put_str(&mut out, from);
+            put_str(&mut out, to);
+            out.push(*replace as u8);
+        }
+        Request::Truncate { path, size } => {
+            out.push(9);
+            put_str(&mut out, path);
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+    }
+    out
+}
+
+pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
+    let mut r = Reader {
+        buf: payload,
+        pos: 0,
+    };
+    Ok(match r.u8()? {
+        1 => Request::Hello { version: r.u16()? },
+        2 => Request::Lookup { path: r.string()? },
+        3 => Request::ReadDir { path: r.string()? },
+        4 => Request::Read {
+            path: r.string()?,
+            offset: r.u64()?,
+            size: r.u32()?,
+        },
+        5 => Request::Write {
+            path: r.string()?,
+            offset: r.u64()?,
+            data: r.bytes()?,
+        },
+        6 => Request::Create {
+            path: r.string()?,
+            directory: r.bool()?,
+        },
+        7 => Request::Remove {
+            path: r.string()?,
+            directory: r.bool()?,
+        },
+        8 => Request::Rename {
+            from: r.string()?,
+            to: r.string()?,
+            replace: r.bool()?,
+        },
+        9 => Request::Truncate {
+            path: r.string()?,
+            size: r.u64()?,
+        },
+        _ => return Err(bad_frame()),
+    })
+}
+
+fn put_node(out: &mut Vec<u8>, node: &Node) {
+    out.push(match node.kind {
+        NodeKind::Directory => 1,
+        NodeKind::RegularFile => 2,
+    });
+    out.extend_from_slice(&node.size.to_le_bytes());
+    put_str(out, &node.name);
+}
+
+fn get_node(r: &mut Reader) -> io::Result<Node> {
+    let kind = match r.u8()? {
+        1 => NodeKind::Directory,
+        2 => NodeKind::RegularFile,
+        _ => return Err(bad_frame()),
+    };
+    let size = r.u64()?;
+    let name = r.string()?;
+    // Ino pipe এর ওপারে অর্থহীন, Windows path দিয়েই চেনে।
+    Ok(Node {
+        ino: 0,
+        kind,
+        size,
+        name,
+    })
+}
+
+pub fn encode_response(resp: &Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    match resp {
+        Response::Error(err) => {
+            out.push(0);
+            out.push(error_code(*err));
+        }
+        Response::Hello { version, state } => {
+            out.push(1);
+            out.extend_from_slice(&version.to_le_bytes());
+            out.push(match state {
+                AppState::Ready => 1,
+                AppState::Locked => 2,
+            });
+        }
+        Response::Node(node) => {
+            out.push(2);
+            put_node(&mut out, node);
+        }
+        Response::Entries(entries) => {
+            out.push(3);
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for entry in entries {
+                put_node(&mut out, entry);
+            }
+        }
+        Response::Data(data) => {
+            out.push(4);
+            put_bytes(&mut out, data);
+        }
+        Response::Written(n) => {
+            out.push(5);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        Response::Ok => out.push(6),
+    }
+    out
+}
+
+pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
+    let mut r = Reader {
+        buf: payload,
+        pos: 0,
+    };
+    Ok(match r.u8()? {
+        0 => Response::Error(error_from_code(r.u8()?)),
+        1 => Response::Hello {
+            version: r.u16()?,
+            state: match r.u8()? {
+                1 => AppState::Ready,
+                _ => AppState::Locked,
+            },
+        },
+        2 => Response::Node(get_node(&mut r)?),
+        3 => {
+            let count = r.u32()? as usize;
+            if count > 1_000_000 {
+                return Err(bad_frame());
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                entries.push(get_node(&mut r)?);
+            }
+            Response::Entries(entries)
+        }
+        4 => Response::Data(r.bytes()?),
+        5 => Response::Written(r.u32()?),
+        6 => Response::Ok,
+        _ => return Err(bad_frame()),
+    })
+}
+
+/// এক frame লেখা। Payload MAX_FRAME এর বড় হলে error, চুপচাপ
+/// কেটে পাঠানো নয়।
+pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC frame too large",
+        ));
+    }
+    w.write_all(&(payload.len() as u32).to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+/// এক frame পড়া। ওপাশ বন্ধ হয়ে গেলে UnexpectedEof, service
+/// তখন বুঝবে মূল app বন্ধ।
+pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME {
+        return Err(bad_frame());
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+// ---- path দিয়ে drive এর মুখ ----
+
+/// Windows adapter আর IPC দুটোই path দিয়ে কথা বলে। আসল file
+/// মূল app এ থাকলে [`IpcClient`], না থাকলে [`AppOffBackend`]।
+pub trait DriveBackend {
+    fn lookup(&mut self, path: &str) -> Result<Node, VfsError>;
+    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError>;
+    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
+    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError>;
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError>;
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError>;
+}
+
+/// মূল app এর দিকে client। একবারে একটা ডাক, উত্তর না এলে
+/// পরেরটা নয়, single writer নিয়মের সাথে মেলে।
+pub struct IpcClient<T: Read + Write> {
+    stream: T,
+    pub state: AppState,
+}
+
+impl<T: Read + Write> IpcClient<T> {
+    /// Handshake করে client বানানো। Version না মিললে error,
+    /// পুরনো app এর সাথে ভুল বোঝাবুঝি নয়।
+    pub fn connect(mut stream: T) -> io::Result<Self> {
+        write_frame(
+            &mut stream,
+            &encode_request(&Request::Hello {
+                version: PROTOCOL_VERSION,
+            }),
+        )?;
+        let payload = read_frame(&mut stream)?;
+        match decode_response(&payload)? {
+            Response::Hello { version, state } if version == PROTOCOL_VERSION => {
+                Ok(Self { stream, state })
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC version mismatch",
+            )),
+        }
+    }
+
+    fn call(&mut self, req: &Request) -> Result<Response, VfsError> {
+        write_frame(&mut self.stream, &encode_request(req)).map_err(|_| VfsError::Io)?;
+        let payload = read_frame(&mut self.stream).map_err(|_| VfsError::Io)?;
+        match decode_response(&payload).map_err(|_| VfsError::Io)? {
+            Response::Error(err) => Err(err),
+            other => Ok(other),
+        }
+    }
+}
+
+impl<T: Read + Write> DriveBackend for IpcClient<T> {
+    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+        match self.call(&Request::Lookup { path: path.into() })? {
+            Response::Node(node) => Ok(node),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+        match self.call(&Request::ReadDir { path: path.into() })? {
+            Response::Entries(entries) => Ok(entries),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        match self.call(&Request::Read {
+            path: path.into(),
+            offset,
+            size,
+        })? {
+            Response::Data(data) => Ok(data),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        match self.call(&Request::Write {
+            path: path.into(),
+            offset,
+            data: data.to_vec(),
+        })? {
+            Response::Written(n) => Ok(n),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        match self.call(&Request::Create {
+            path: path.into(),
+            directory,
+        })? {
+            Response::Node(node) => Ok(node),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        match self.call(&Request::Remove {
+            path: path.into(),
+            directory,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        match self.call(&Request::Rename {
+            from: from.into(),
+            to: to.into(),
+            replace,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+        match self.call(&Request::Truncate {
+            path: path.into(),
+            size,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+}
+
+/// মূল app না চললে বা lock থাকলে drive এর ভিতরটা। একটাই
+/// পড়ার file, তাতে কী করতে হবে লেখা। লেখা যায় না।
+pub struct AppOffBackend {
+    pub locked: bool,
+}
+
+impl AppOffBackend {
+    pub fn file_name(&self) -> &'static str {
+        if self.locked {
+            "Telegram Drive lock করা আছে.txt"
+        } else {
+            "Telegram Drive app বন্ধ আছে.txt"
+        }
+    }
+
+    pub fn content(&self) -> Vec<u8> {
+        let text = if self.locked {
+            "Telegram Drive lock করা আছে।\n\n\
+             File দেখতে Telegram Drive app খুলে unlock করুন।\n\
+             আপনার file Telegram channel এই নিরাপদ আছে, কিছু হারায়নি।\n\n\
+             Telegram Drive is locked.\n\
+             Open the Telegram Drive app and unlock it to see your files.\n"
+        } else {
+            "Telegram Drive app বন্ধ আছে।\n\n\
+             File দেখতে Telegram Drive app চালু করুন।\n\
+             আপনার file Telegram channel এই নিরাপদ আছে, কিছু হারায়নি।\n\n\
+             The Telegram Drive app is not running.\n\
+             Start the Telegram Drive app to see your files.\n"
+        };
+        text.as_bytes().to_vec()
+    }
+
+    fn readme_node(&self) -> Node {
+        Node {
+            ino: 0,
+            kind: NodeKind::RegularFile,
+            size: self.content().len() as u64,
+            name: self.file_name().to_string(),
+        }
+    }
+}
+
+impl DriveBackend for AppOffBackend {
+    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+        let path = normalize_path(path);
+        if path == "/" {
+            return Ok(Node {
+                ino: ROOT_INO,
+                kind: NodeKind::Directory,
+                size: 0,
+                name: String::new(),
+            });
+        }
+        if path == format!("/{}", self.file_name()) {
+            return Ok(self.readme_node());
+        }
+        Err(VfsError::NotFound)
+    }
+    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+        if normalize_path(path) == "/" {
+            Ok(vec![self.readme_node()])
+        } else {
+            Err(VfsError::NotFound)
+        }
+    }
+    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        if normalize_path(path) != format!("/{}", self.file_name()) {
+            return Err(VfsError::NotFound);
+        }
+        let content = self.content();
+        let start = (offset as usize).min(content.len());
+        let end = content.len().min(start + size as usize);
+        Ok(content[start..end].to_vec())
+    }
+    fn write(&mut self, _path: &str, _offset: u64, _data: &[u8]) -> Result<u32, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    fn create(&mut self, _path: &str, _directory: bool) -> Result<Node, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    fn remove(&mut self, _path: &str, _directory: bool) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    fn rename(&mut self, _from: &str, _to: &str, _replace: bool) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+}
+
+/// `\Docs\note.txt` বা `Docs/note.txt` সব এক রূপে: `/Docs/note.txt`,
+/// root শুধু `/`।
+pub fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+// ---- মূল app এর দিক: Vfs দিয়ে উত্তর ----
+
+/// একটা request এর উত্তর Vfs থেকে। মূল app pipe server এ এটা
+/// ডাকবে, test এও এটাই চলে, যাতে দুই দিক একই নিয়মে থাকে।
+pub fn handle_request<S: ContentStore>(
+    vfs: &mut Vfs<S>,
+    req: &Request,
+    state: AppState,
+    now_unix: i64,
+) -> Response {
+    if let Request::Hello { version } = req {
+        return Response::Hello {
+            version: *version,
+            state,
+        };
+    }
+    if state == AppState::Locked {
+        return Response::Error(VfsError::ReadOnly);
+    }
+    let result: Result<Response, VfsError> = (|| {
+        Ok(match req {
+            Request::Hello { .. } => unreachable!(),
+            Request::Lookup { path } => Response::Node(vfs.resolve_path(path)?),
+            Request::ReadDir { path } => {
+                let node = vfs.resolve_path(path)?;
+                Response::Entries(vfs.readdir(node.ino)?)
+            }
+            Request::Read { path, offset, size } => {
+                let node = vfs.resolve_path(path)?;
+                Response::Data(vfs.read(node.ino, *offset, *size)?)
+            }
+            Request::Write { path, offset, data } => {
+                let node = vfs.resolve_path(path)?;
+                Response::Written(vfs.write(node.ino, *offset, data)?)
+            }
+            Request::Create { path, directory } => {
+                let (parent, name) = vfs.parent_of(path)?;
+                if *directory {
+                    Response::Node(vfs.mkdir(parent, &name)?)
+                } else {
+                    Response::Node(vfs.create_file(parent, &name)?)
+                }
+            }
+            Request::Remove { path, directory } => {
+                let (parent, name) = vfs.parent_of(path)?;
+                if *directory {
+                    vfs.rmdir(parent, &name, now_unix)?;
+                } else {
+                    vfs.unlink(parent, &name, now_unix)?;
+                }
+                Response::Ok
+            }
+            Request::Rename { from, to, replace } => {
+                let (from_parent, from_name) = vfs.parent_of(from)?;
+                let (to_parent, to_name) = vfs.parent_of(to)?;
+                if *replace {
+                    if let Ok(existing) = vfs.lookup(to_parent, &to_name) {
+                        match existing.kind {
+                            NodeKind::RegularFile => {
+                                vfs.unlink(to_parent, &to_name, now_unix)?;
+                            }
+                            NodeKind::Directory => {
+                                return Err(VfsError::AlreadyExists);
+                            }
+                        }
+                    }
+                }
+                vfs.rename(from_parent, &from_name, to_parent, &to_name)?;
+                Response::Ok
+            }
+            Request::Truncate { path, size } => {
+                let node = vfs.resolve_path(path)?;
+                vfs.truncate(node.ino, *size)?;
+                Response::Ok
+            }
+        })
+    })();
+    match result {
+        Ok(resp) => resp,
+        Err(err) => Response::Error(err),
+    }
+}
+
+/// Pipe এর ওপাশে বসে উত্তর দেওয়া, মূল app এর server loop এর
+/// ভিতরটা। ওপাশ বন্ধ হলে Ok ফেরত, ভুল frame এ error।
+pub fn serve<S: ContentStore, T: Read + Write>(
+    vfs: &mut Vfs<S>,
+    stream: &mut T,
+    state: AppState,
+    now_unix: impl Fn() -> i64,
+) -> io::Result<()> {
+    loop {
+        let payload = match read_frame(stream) {
+            Ok(payload) => payload,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let req = decode_request(&payload)?;
+        let resp = handle_request(vfs, &req, state, now_unix());
+        write_frame(stream, &encode_response(&resp))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+    use td_core::index::DriveIndex;
+
+    #[test]
+    fn request_response_roundtrip() {
+        let reqs = vec![
+            Request::Hello { version: 1 },
+            Request::Lookup {
+                path: "/Docs/a.txt".into(),
+            },
+            Request::Read {
+                path: "/a".into(),
+                offset: 5,
+                size: 9,
+            },
+            Request::Write {
+                path: "/a".into(),
+                offset: 0,
+                data: vec![1, 2, 3],
+            },
+            Request::Create {
+                path: "/D".into(),
+                directory: true,
+            },
+            Request::Remove {
+                path: "/D".into(),
+                directory: false,
+            },
+            Request::Rename {
+                from: "/a".into(),
+                to: "/b".into(),
+                replace: true,
+            },
+            Request::Truncate {
+                path: "/a".into(),
+                size: 42,
+            },
+        ];
+        for req in reqs {
+            assert_eq!(decode_request(&encode_request(&req)).unwrap(), req);
+        }
+        let resps = vec![
+            Response::Hello {
+                version: 1,
+                state: AppState::Locked,
+            },
+            Response::Node(Node {
+                ino: 0,
+                kind: NodeKind::RegularFile,
+                size: 7,
+                name: "a.txt".into(),
+            }),
+            Response::Entries(vec![]),
+            Response::Data(vec![9, 9]),
+            Response::Written(3),
+            Response::Ok,
+            Response::Error(VfsError::DirectoryNotEmpty),
+        ];
+        for resp in resps {
+            assert_eq!(decode_response(&encode_response(&resp)).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn normalize_windows_paths() {
+        assert_eq!(normalize_path("\\"), "/");
+        assert_eq!(normalize_path("\\Docs\\a.txt"), "/Docs/a.txt");
+        assert_eq!(normalize_path("/Docs//./a.txt"), "/Docs/a.txt");
+        assert_eq!(normalize_path("/Docs/../a.txt"), "/a.txt");
+    }
+
+    #[test]
+    fn app_off_shows_only_the_notice() {
+        let mut off = AppOffBackend { locked: false };
+        let entries = off.readdir("/").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].name.contains("বন্ধ"));
+        let text = off.read(&format!("/{}", entries[0].name), 0, 4096).unwrap();
+        assert!(String::from_utf8(text).unwrap().contains("app চালু করুন"));
+        assert_eq!(off.create("/x.txt", false), Err(VfsError::ReadOnly));
+        assert_eq!(off.lookup("/nope.txt"), Err(VfsError::NotFound));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_and_server_over_socket() {
+        use std::os::unix::net::UnixStream;
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut vfs = Vfs::new(DriveIndex::new(), MemoryStore::default());
+            serve(&mut vfs, &mut server_stream, AppState::Ready, || {
+                1_700_000_000
+            })
+        });
+        let mut client = IpcClient::connect(client_stream).unwrap();
+        assert_eq!(client.state, AppState::Ready);
+
+        client.create("/Docs", true).unwrap();
+        client.create("/Docs/note.txt", false).unwrap();
+        client.write("/Docs/note.txt", 0, b"hello").unwrap();
+        assert_eq!(client.read("/Docs/note.txt", 0, 100).unwrap(), b"hello");
+        let entries = client.readdir("/Docs").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].size, 5);
+        client
+            .rename("/Docs/note.txt", "/Docs/b.txt", false)
+            .unwrap();
+        assert_eq!(client.lookup("/Docs/note.txt"), Err(VfsError::NotFound));
+        client.remove("/Docs/b.txt", false).unwrap();
+        assert!(client.readdir("/Docs").unwrap().is_empty());
+
+        drop(client);
+        server.join().unwrap().unwrap();
+    }
+}
