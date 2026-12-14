@@ -61,11 +61,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 english.WelcomeLabel1=Welcome to Tele Stash
-english.WelcomeLabel2=This will install Tele Stash on your computer.%n%nA drive named Tele Stash (T:) will be added to File Explorer, with a small background service that keeps the drive visible. Files you copy into the drive are encrypted on this PC before they are uploaded to your own private Telegram channel.%n%nPlease read the agreement on the next page carefully. It explains the risks, including that Tele Stash is unofficial and that your Telegram account could be at risk.%n%nClick Next to continue, or Cancel to exit Setup.
+english.WelcomeLabel2=Tele Stash adds an encrypted T: drive to File Explorer, backed by your own private Telegram channel.%n%nPlease read the agreement on the next page carefully before continuing.
 english.LicenseLabel=Please read the following agreement carefully. Tick the box below to accept it and continue.
 english.FinishedHeadingLabel=Tele Stash is installed
-english.FinishedLabelNoIcons=Setup has finished installing Tele Stash on your computer.%n%nOpen Tele Stash, sign in with your Telegram account, create or choose a private channel, set a passphrase, and write your recovery codes down on paper. The Tele Stash (T:) drive will then be ready in File Explorer.
-english.FinishedLabel=Setup has finished installing Tele Stash on your computer. The application may be launched by selecting the installed shortcuts.%n%nSign in with your Telegram account, create or choose a private channel, set a passphrase, and write your recovery codes down on paper. The Tele Stash (T:) drive will then be ready in File Explorer.
+english.FinishedLabelNoIcons=Open Tele Stash to sign in and set up your T: drive.
+english.FinishedLabel=Open Tele Stash to sign in and set up your T: drive.
 
 [Files]
 Source: "..\..\app\target\release\td-app.exe"; DestDir: "{app}"; DestName: "TeleStash.exe"; Flags: ignoreversion
@@ -84,13 +84,22 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; too (see CurUninstallStepChanged).
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\TeleStash.ico"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T\DefaultLabel"; ValueType: string; ValueName: ""; ValueData: "Tele Stash"; Flags: uninsdeletevalue
+; "Start with Windows" task: per-machine Run key (Setup runs as
+; admin and installs per-machine). uninsdeletevalue removes it on
+; uninstall; CurStepChanged removes it on reinstall if unticked.
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TeleStash"; ValueData: """{app}\TeleStash.exe"""; Flags: uninsdeletevalue; Tasks: startup
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"
+Name: "{group}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"; Tasks: startmenuicon
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"; Tasks: desktopicon
 
 [Tasks]
-Name: "desktopicon"; Description: "Desktop icon"; Flags: unchecked
+; Pinning to the taskbar or Start menu cannot be done reliably by
+; a program on current Windows, so no such checkbox is offered;
+; the Start menu shortcut below is what Setup can really create.
+Name: "desktopicon"; Description: "Create desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
+Name: "startmenuicon"; Description: "Create Start menu shortcut"; GroupDescription: "Shortcuts:"
+Name: "startup"; Description: "Start with Windows"; GroupDescription: "Startup:"
 
 [Run]
 ; Install WinFsp if missing, then the service, then open the app.
@@ -98,14 +107,16 @@ Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\winfsp-installer.msi"" /quiet /
 Filename: "sc.exe"; Parameters: "create {#ServiceName} binPath= ""{app}\TeleStashService.exe --mount T:"" start= auto DisplayName= ""Tele Stash Service"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden waituntilterminated
 ; Refresh Explorer's icon cache so the drive logo shows at once.
-Filename: "ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated
+; ie4uinit.exe lives in SysWOW64, not System32; the Check keeps a
+; missing file from ever raising an error dialog.
+Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait; Check: Ie4uinitExists
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Drive and service both go; nothing is left behind.
 Filename: "sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
 Filename: "sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteService"
-Filename: "ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated; RunOnceId: "RefreshIcons"
+Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait; Check: Ie4uinitExists; RunOnceId: "RefreshIcons"
 
 [Code]
 var
@@ -142,6 +153,23 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpLicense then
     WizardForm.NextButton.Enabled := AgreeCheckBox.Checked;
+end;
+
+function Ie4uinitExists: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{syswow64}\ie4uinit.exe'));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    { Reinstall with "Start with Windows" unticked must turn the
+      old Run entry off, not leave it behind. }
+    if not WizardIsTaskSelected('startup') then
+      RegDeleteValue(HKLM,
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
+  end;
 end;
 
 function WinFspMissing: Boolean;
