@@ -1,0 +1,23 @@
+[package]
+name = "td-mount"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Telegram Drive mount layer: shared VFS over td-core index, FUSE adapter on Linux/macOS"
+
+[dependencies]
+td-core = { path = "../td-core" }
+
+[target.'cfg(windows)'.dependencies]
+# GPL-3.0, same as the app. The `system` feature is not used:
+# it breaks cross-compiling and needs the WinFsp SDK at build
+# time. The default path builds against the crate's import
+# library; winfsp-x64.dll must sit next to the exe at runtime,
+# the installer places it with the WinFsp driver.
+winfsp = "0.12"
+
+[target.'cfg(unix)'.dependencies]
+# MIT, compatible with GPL-3.0. No libfuse feature: talks to
+# /dev/fuse directly, no libfuse3-dev needed to build.
+fuser = "0.18"
