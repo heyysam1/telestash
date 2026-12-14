@@ -1,0 +1,18 @@
+Telegram Drive
+
+By continuing, a drive named "Telegram Drive (T:)" will be added to
+File Explorer on this PC, along with a small background service that
+keeps the drive visible.
+
+Your files are encrypted on this PC before they are uploaded to your
+private Telegram channel. Telegram only ever sees encrypted data.
+
+Telegram Drive is not affiliated with Telegram. Telegram does not
+approve using its service as a drive. Use it at your own risk, and
+never keep your only copy of important files here.
+
+You can remove the drive any time from Settings inside the app, and
+uninstalling removes the drive and the service completely.
+
+This program is free software under the GNU General Public License
+version 3. There is no warranty.
