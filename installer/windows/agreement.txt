@@ -1,18 +1,102 @@
-Telegram Drive
+TELE STASH — TERMS OF USE AND IMPORTANT WARNINGS
 
-By continuing, a drive named "Telegram Drive (T:)" will be added to
-File Explorer on this PC, along with a small background service that
-keeps the drive visible.
+Please read this agreement carefully before installing Tele Stash.
+If you do not agree with everything below, do not install or use
+this software. Installation will not continue unless you accept.
 
-Your files are encrypted on this PC before they are uploaded to your
-private Telegram channel. Telegram only ever sees encrypted data.
 
-Telegram Drive is not affiliated with Telegram. Telegram does not
-approve using its service as a drive. Use it at your own risk, and
-never keep your only copy of important files here.
+1. WHAT THIS SOFTWARE DOES
 
-You can remove the drive any time from Settings inside the app, and
-uninstalling removes the drive and the service completely.
+Tele Stash adds a drive named "Tele Stash (T:)" to File Explorer
+on this PC, together with a small background service that keeps
+the drive visible. Files you copy into the drive are encrypted on
+this PC first, then uploaded to a private Telegram channel that
+you choose or create with your own Telegram account. Telegram
+only ever receives encrypted data; your file contents, file names
+and folder names are not readable by Telegram. Telegram can still
+see encrypted file sizes, file counts and timing.
 
-This program is free software under the GNU General Public License
-version 3. There is no warranty.
+You can remove the drive at any time from Settings inside the app.
+Uninstalling removes the drive and the background service
+completely. Removing or uninstalling never deletes the files in
+your Telegram channel.
+
+
+2. NOT AFFILIATED WITH TELEGRAM. NO PERMISSION.
+
+Tele Stash is an independent, unofficial project. It is not made
+by, affiliated with, endorsed by, or approved by Telegram.
+
+Telegram does not permit using its service as a drive or as file
+storage. The developers of Tele Stash do not ask, encourage, or
+advise anyone to use Telegram in this way, and they make no claim
+that doing so is allowed under Telegram's terms.
+
+If you choose to install and use this software, you do so
+entirely of your own free will, on your own decision, and at your
+own risk.
+
+
+3. YOUR ACCOUNT IS AT RISK
+
+Because Telegram does not permit this use, your Telegram account
+and your channel could be restricted, suspended, or closed by
+Telegram at any time, with or without warning. If that happens,
+you may lose access to everything stored through this software.
+
+This risk is yours alone. The developers are not responsible for
+any action Telegram takes against your account or channel, and
+they cannot restore a closed account or channel for you.
+
+
+4. NEVER YOUR ONLY BACKUP
+
+Never keep your only copy of important files in Tele Stash.
+
+Telegram is a messaging service, not a backup or storage service.
+It offers no guarantee that your data will remain available.
+Accounts and channels can be closed, and data can be lost.
+
+Always keep important files in at least one other place as well.
+
+
+5. YOUR PASSPHRASE AND RECOVERY CODES
+
+Your files are protected by a passphrase and recovery codes that
+only you hold. The developers do not have them and cannot recover
+them for you. There is no backdoor and no password reset.
+
+If you lose both your passphrase and all of your recovery codes,
+your files cannot be recovered by anyone, including the
+developers. Keep your recovery codes written down on paper,
+outside this drive, in a safe place.
+
+Never share your passphrase, recovery codes, or Telegram login
+codes with anyone, and never paste them into any website or AI
+chat. Type them only into the Tele Stash app itself.
+
+
+6. NO WARRANTY. LIMITATION OF LIABILITY.
+
+Tele Stash is free software, licensed under the GNU General
+Public License version 3 (GPL-3.0). It is provided "as is",
+without warranty of any kind, express or implied, including but
+not limited to the warranties of merchantability, fitness for a
+particular purpose, and non-infringement.
+
+To the maximum extent permitted by law, the developers are not
+liable for any loss or damage arising from the use of this
+software, including loss of data, loss of access to your Telegram
+account or channel, or any other loss, even if advised of the
+possibility of such loss.
+
+
+7. YOUR ACCEPTANCE
+
+By selecting "I accept the agreement" and continuing, you confirm
+that you have read and understood this agreement, that you are
+using Tele Stash voluntarily and at your own risk, and that you
+accept everything stated above.
+
+If you do not accept, select "I do not accept the agreement" and
+the installation will stop. Nothing will be installed.
