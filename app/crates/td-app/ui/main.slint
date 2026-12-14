@@ -1,4 +1,4 @@
-// Telegram Drive UI, Stitch design export এর 36 screen ধরে বানানো।
+// Tele Stash UI, Stitch design export এর 36 screen ধরে বানানো।
 // Window 440x640 fixed, dark আর light, software renderer।
 // রঙ/মাপ telegram_drive_design_system.md থেকে: কালো #0A0A0A,
 // card #171717, লেখা #F2EFE9, accent #F23A1D থেকে #FF6A2B,
@@ -380,7 +380,7 @@ component MainPage inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                     MutedText {
-                        text: "Click here to add the Telegram Drive (T:) to File Explorer.";
+                        text: "Click here to add the Tele Stash (T:) to File Explorer.";
                         wrap: word-wrap;
                     }
                     PrimaryButton {
@@ -1348,7 +1348,7 @@ component LockPage inherits VerticalLayout {
         }
     }
     Text {
-        text: "Telegram Drive is locked";
+        text: "Tele Stash is locked";
         color: Theme.text;
         font-size: 20px;
         font-weight: 700;
@@ -1444,6 +1444,7 @@ component SetupLoginPage inherits VerticalLayout {
 component SetupChannelPage inherits VerticalLayout {
     in property <string> status-text: "";
     in property <[string]> channels;
+    in property <bool> show-logo-prompt: false;
     callback navigate(string);
     callback action(string);
     padding: 28px;
@@ -1452,7 +1453,7 @@ component SetupChannelPage inherits VerticalLayout {
         spacing: 4px;
         Headline { text: "Choose a channel"; }
         Text {
-            text: "Your files will live in a private channel.";
+            text: "Your files will live in a private channel. A new channel is named Tele Stash Cloud and carries the Tele Stash logo; you can rename it or change its photo anytime in Telegram.";
             color: Theme.muted;
             font-size: 14px;
         }
@@ -1477,6 +1478,29 @@ component SetupChannelPage inherits VerticalLayout {
             text: root.status-text;
             horizontal-alignment: center;
             wrap: word-wrap;
+        }
+        if root.show-logo-prompt: VerticalLayout {
+            spacing: 10px;
+            BodyText {
+                text: "Use the Tele Stash logo for this channel?";
+                font-size: 16px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            MutedText {
+                text: "It will replace the channel's current photo, so the channel is easy to recognise in Telegram. You can change it back anytime.";
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            PrimaryButton {
+                label: "Use logo";
+                clicked => { root.action("logo-yes"); }
+            }
+            SecondaryButton {
+                label: "Keep current photo";
+                clicked => { root.action("logo-no"); }
+            }
         }
     }
     Rectangle { }
@@ -1537,7 +1561,7 @@ component SetupCodesPage inherits VerticalLayout {
 
 export component TrayIcon inherits SystemTrayIcon {
     icon: @image-url("tray.png");
-    tooltip: "Telegram Drive";
+    tooltip: "Tele Stash";
     callback open-app;
     callback toggle-drive;
     callback pause-uploads;
@@ -1547,7 +1571,7 @@ export component TrayIcon inherits SystemTrayIcon {
     clicked => { root.open-app(); }
     Menu {
         MenuItem {
-            title: "Open Telegram Drive";
+            title: "Open Tele Stash";
             activated => { root.open-app(); }
         }
         MenuItem {
@@ -1579,7 +1603,7 @@ export component TrayIcon inherits SystemTrayIcon {
 export component MainWindow inherits Window {
     width: 440px;
     height: 640px;
-    title: "Telegram Drive";
+    title: "Tele Stash";
     icon: @image-url("icon.png");
     background: Theme.bg;
     default-font-family: "Inter";
@@ -1594,6 +1618,7 @@ export component MainWindow inherits Window {
     in property <bool> drive-on: false;
     in property <bool> drive-present: true;
     in-out property <bool> show-remove-warning: false;
+    in-out property <bool> show-logo-prompt: false;
     in property <string> uploaded-text: "0 B";
     in property <string> downloaded-text: "0 B";
     in property <string> folders-text: "0";
@@ -1769,6 +1794,7 @@ export component MainWindow inherits Window {
     if root.page == "setup-channel": SetupChannelPage {
         status-text: root.status-text;
         channels: root.channels;
+        show-logo-prompt: root.show-logo-prompt;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
     }
@@ -1796,7 +1822,7 @@ export component MainWindow inherits Window {
                 padding: 20px;
                 spacing: 16px;
                 BodyText {
-                    text: "Remove Telegram Drive from this PC?";
+                    text: "Remove Tele Stash from this PC?";
                     font-weight: 700;
                     wrap: word-wrap;
                 }
