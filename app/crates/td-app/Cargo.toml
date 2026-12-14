@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Telegram Drive desktop app (Slint UI, tray, upload/download engine)"
+description = "Tele Stash desktop app (Slint UI, tray, upload/download engine)"
 
 [dependencies]
 td-core = { path = "../td-core" }
@@ -21,9 +21,9 @@ slint = { version = "1", default-features = false, features = [
 
 # Telegram MTProto, MIT OR Apache-2.0, compatible with GPL-3.0.
 # api_id/api_hash are never in code; they come from config.
-grammers-client = "0.12"
+grammers-client = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs", "net", "io-util"] }
 getrandom.workspace = true
 blake3.workspace = true
 zeroize.workspace = true
