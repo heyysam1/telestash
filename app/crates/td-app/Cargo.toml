@@ -1,0 +1,48 @@
+[package]
+name = "td-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Telegram Drive desktop app (Slint UI, tray, upload/download engine)"
+
+[dependencies]
+td-core = { path = "../td-core" }
+thiserror.workspace = true
+# Software renderer on purpose: no GPU stack, lower idle RAM.
+# Default features off, otherwise FemtoVG (GPU) comes in.
+slint = { version = "1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "system-tray",
+] }
+
+# Telegram MTProto, MIT OR Apache-2.0, compatible with GPL-3.0.
+# api_id/api_hash are never in code; they come from config.
+grammers-client = "0.12"
+grammers-session = { version = "0.12", features = ["sqlite-storage"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs"] }
+getrandom.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+
+# Session secret in the OS store: Windows Credential Manager
+# (DPAPI), Mac Keychain, Linux Secret Service। MIT OR Apache-2.0।
+keyring = { version = "3", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "async-secret-service",
+    "crypto-rust",
+    "tokio",
+] }
+
+[build-dependencies]
+slint-build = "1"
+
+
+
+# Embed the app icon into the Windows .exe (taskbar / shortcut).
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
