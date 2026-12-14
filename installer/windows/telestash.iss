@@ -74,6 +74,17 @@ Source: "..\..\assets\logo.ico"; DestDir: "{app}"; DestName: "TeleStash.ico"; Fl
 Source: "winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
+[Registry]
+; Explorer drive icon: the Tele Stash logo on the T: drive,
+; the way the Windows logo sits on the C: drive. Per Microsoft's
+; "Assign a Custom Icon and Label to a Drive Letter", Explorer
+; reads DriveIcons\<letter>\DefaultIcon from HKLM. The app
+; re-adds this when the drive is added back from Settings and
+; removes it when the drive is removed; uninstall removes it
+; too (see CurUninstallStepChanged).
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\TeleStash.ico"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T\DefaultLabel"; ValueType: string; ValueName: ""; ValueData: "Tele Stash"; Flags: uninsdeletevalue
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"; Tasks: desktopicon
@@ -86,12 +97,15 @@ Name: "desktopicon"; Description: "Desktop icon"; Flags: unchecked
 Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\winfsp-installer.msi"" /quiet /norestart"; StatusMsg: "Installing drive support..."; Flags: runhidden waituntilterminated; Check: WinFspMissing
 Filename: "sc.exe"; Parameters: "create {#ServiceName} binPath= ""{app}\TeleStashService.exe --mount T:"" start= auto DisplayName= ""Tele Stash Service"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden waituntilterminated
+; Refresh Explorer's icon cache so the drive logo shows at once.
+Filename: "ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Drive and service both go; nothing is left behind.
 Filename: "sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
 Filename: "sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteService"
+Filename: "ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated; RunOnceId: "RefreshIcons"
 
 [Code]
 var
@@ -141,6 +155,10 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    { Remove the Explorer drive icon key entirely, so no empty
+      DriveIcons\T shell is left behind. }
+    RegDeleteKeyIncludingSubkeys(HKLM,
+      'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T');
     { Ask before deleting the cache, never silently.
       Channel data is never touched. }
     CacheDir := ExpandConstant('{localappdata}\Tele Stash\cache');
