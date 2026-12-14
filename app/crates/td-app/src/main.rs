@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Tele Stash মূল app।
 //!
 //! UI (Slint, 440x640, dark/light, software renderer) engine এর
@@ -906,9 +908,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
 
 fn open_external(path: &PathBuf) {
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &path.to_string_lossy()])
-        .spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]

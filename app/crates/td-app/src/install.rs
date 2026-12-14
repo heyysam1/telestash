@@ -88,8 +88,10 @@ impl DriveIconControl for SystemDriveIconControl {
 
 #[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("reg.exe")
         .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -112,9 +114,22 @@ fn run_reg(_args: &[&str]) -> Result<String, String> {
 /// Explorer আবার খুললে দেখা যাবে।
 #[cfg(windows)]
 fn refresh_explorer_icons() {
-    let _ = std::process::Command::new("ie4uinit.exe")
-        .arg("-show")
-        .output();
+    use std::os::windows::process::CommandExt;
+    // ie4uinit.exe lives in SysWOW64, not System32, so a bare
+    // name fails with "file not found". Full path, hidden, no
+    // wait, and every failure is silent: the icon is already set.
+    let windir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(std::path::PathBuf::from);
+    if let Some(exe) = windir.map(|d| d.join("SysWOW64").join("ie4uinit.exe")) {
+        if exe.exists() {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new(exe)
+                .arg("-show")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -186,8 +201,10 @@ impl ServiceControl for SystemServiceControl {
 
 #[cfg(windows)]
 fn run_sc(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("sc.exe")
         .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
