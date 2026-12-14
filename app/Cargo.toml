@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/td-core", "crates/td-app", "crates/td-service", "crates/td-mount"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+blake3 = "1"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+getrandom = "0.3"
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+# Small binary and one codegen unit for the idle-RAM target.
+# Compiles slower; use -j 1 on small machines.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
