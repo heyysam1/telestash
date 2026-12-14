@@ -1,4 +1,4 @@
-//! Telegram Drive ছোট service।
+//! Tele Stash ছোট service।
 //!
 //! দায়িত্ব একটাই: T: drive টা Explorer এ সবসময় ধরে রাখা, খুব কম
 //! RAM এ। মূল app চললে named pipe IPC দিয়ে আসল file দেখায়,
@@ -25,7 +25,7 @@ fn main() {
             },
             "--help" | "-h" => {
                 println!("td-service [--mount T:]");
-                println!("Telegram Drive এর T: drive ধরে রাখে। মূল app না চললে ভিতরে বন্ধের লেখা দেখায়।");
+                println!("Tele Stash এর T: drive ধরে রাখে। মূল app না চললে ভিতরে বন্ধের লেখা দেখায়।");
                 return;
             }
             other => {
@@ -45,7 +45,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("td-service: {mount_point} mount হয়েছে, Telegram Drive ধরে রাখা আছে");
+    println!("td-service: {mount_point} mount হয়েছে, Tele Stash ধরে রাখা আছে");
 
     // Dispatcher নিজের thread এ চলে, মূল thread শুধু অপেক্ষা করে।
     // Windows service হিসেবে চললে stop signal এ এখান থেকে বের
