@@ -1,0 +1,15 @@
+[package]
+name = "td-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Telegram Drive tiny always-on service holding the T: drive (Windows)"
+
+[dependencies]
+td-core = { path = "../td-core" }
+td-mount = { path = "../td-mount" }
+
+# WinFsp delay-load build flag, Windows only.
+[target.'cfg(windows)'.build-dependencies]
+winfsp = "0.12"
