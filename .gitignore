@@ -4,7 +4,7 @@ target/
 *.exe
 *.dll
 *.msi
-TelegramDriveSetup.exe
+TeleStashSetup.exe
 installer/windows/Output/
 
 # Secrets and local state: never commit these
@@ -44,3 +44,6 @@ Thumbs.db
 
 # Raw logo variants (final logo lives in assets/)
 /logo/
+
+# Real-account test harness (local only, holds session/config)
+/real-test/
