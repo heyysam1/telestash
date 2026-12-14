@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Telegram Drive tiny always-on service holding the T: drive (Windows)"
+description = "Tele Stash tiny always-on service holding the T: drive (Windows)"
 
 [dependencies]
 td-core = { path = "../td-core" }
