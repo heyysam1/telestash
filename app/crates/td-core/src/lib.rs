@@ -1,4 +1,4 @@
-//! Telegram Drive core library.
+//! Tele Stash core library.
 //!
 //! এখানে থাকে platform-নিরপেক্ষ আসল কাজ: encryption, file টুকরো করা
 //! আর জোড়া লাগানো, checksum যাচাই, recovery code, index এর ধরন,
