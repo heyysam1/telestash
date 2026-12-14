@@ -122,6 +122,20 @@ jobs:
               throw "Installer agreement checkbox code missing: $phrase"
             }
           }
+          # The T: drive must carry the Tele Stash logo in Explorer:
+          # installer writes DriveIcons\T\DefaultIcon pointing at
+          # the installed .ico, and uninstall removes the key.
+          foreach ($phrase in @(
+            "Explorer\DriveIcons\T\DefaultIcon",
+            "Explorer\DriveIcons\T\DefaultLabel",
+            "{app}\TeleStash.ico",
+            "RegDeleteKeyIncludingSubkeys(HKLM,",
+            "DriveIcons\T'"
+          )) {
+            if ($script -notmatch [regex]::Escape($phrase)) {
+              throw "Installer drive icon code missing: $phrase"
+            }
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc installer\windows\telestash.iss
