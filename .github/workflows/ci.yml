@@ -136,6 +136,55 @@ jobs:
               throw "Installer drive icon code missing: $phrase"
             }
           }
+          # Short welcome/finished text, real task checkboxes only
+          # (no pin-to-taskbar/Start promises Windows blocks), the
+          # Start with Windows Run key, and ie4uinit via its real
+          # SysWOW64 path so finishing never errors on Code 2.
+          foreach ($phrase in @(
+            "english.WelcomeLabel2=Tele Stash adds an encrypted T: drive",
+            "english.FinishedLabel=Open Tele Stash to sign in and set up your T: drive.",
+            'Description: "Create desktop shortcut"; GroupDescription: "Shortcuts:"',
+            'Description: "Create Start menu shortcut"; GroupDescription: "Shortcuts:"',
+            'Description: "Start with Windows"; GroupDescription: "Startup:"',
+            "CurrentVersion\Run",
+            "Flags: uninsdeletevalue; Tasks: startup",
+            "{syswow64}\ie4uinit.exe",
+            "Flags: runhidden nowait; Check: Ie4uinitExists"
+          )) {
+            if ($script -notmatch [regex]::Escape($phrase)) {
+              throw "Installer text/task code missing: $phrase"
+            }
+          }
+          foreach ($phrase in @(
+            'Description: "Desktop icon"',
+            "Pin to taskbar",
+            "Pin to Start menu",
+            'Filename: "ie4uinit.exe"',
+            "Setup has finished installing Tele Stash on your computer"
+          )) {
+            if ($script -match [regex]::Escape($phrase)) {
+              throw "Installer still contains removed text: $phrase"
+            }
+          }
+          # No terminal window when the app (or shipped service) opens.
+          $appMain = Get-Content app\crates\td-app\src\main.rs -Raw
+          if ($appMain -notmatch [regex]::Escape('#![cfg_attr(windows, windows_subsystem = "windows")]')) {
+            throw "td-app main.rs is missing windows_subsystem"
+          }
+          $svcMain = Get-Content app\crates\td-service\src\main.rs -Raw
+          if ($svcMain -notmatch 'windows_subsystem = "windows"') {
+            throw "td-service main.rs is missing windows_subsystem"
+          }
+          if ($svcMain -notmatch 'StartServiceCtrlDispatcherW') {
+            throw "td-service is not a real SCM service; sc start would hang the installer"
+          }
+          if ($svcMain -notmatch 'SERVICE_RUNNING') {
+            throw "td-service never reports SERVICE_RUNNING"
+          }
+          $installRs = Get-Content app\crates\td-app\src\install.rs -Raw
+          if ($installRs -match 'Command::new\("ie4uinit\.exe"\)') {
+            throw "install.rs still calls bare ie4uinit.exe"
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc installer\windows\telestash.iss
