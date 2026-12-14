@@ -13,3 +13,6 @@ td-mount = { path = "../td-mount" }
 # WinFsp delay-load build flag, Windows only.
 [target.'cfg(windows)'.build-dependencies]
 winfsp = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_Threading"] }
