@@ -8,6 +8,7 @@ description = "Tele Stash mount layer: shared VFS over td-core index, FUSE adapt
 
 [dependencies]
 td-core = { path = "../td-core" }
+getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # GPL-3.0, same as the app. The `system` feature is not used:
@@ -16,6 +17,12 @@ td-core = { path = "../td-core" }
 # library; winfsp-x64.dll must sit next to the exe at runtime,
 # the installer places it with the WinFsp driver.
 winfsp = "0.12"
+# Security descriptor বানাতে (get_security_by_name এর ACL)।
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
 
 [target.'cfg(unix)'.dependencies]
 # MIT, compatible with GPL-3.0. No libfuse feature: talks to
