@@ -240,14 +240,11 @@ pub fn encode_log(entries: &[LogEntry]) -> Vec<u8> {
             }
             None => out.push(0),
         }
-        match &e.name {
-            Some(name) => {
-                out.push(1);
-                out.extend_from_slice(&(name.len() as u32).to_be_bytes());
-                out.extend_from_slice(name.as_bytes());
-            }
-            None => out.push(0),
-        }
+        // নাম disk এ plaintext নয় (log.bin lock অবস্থাতেও
+        // থাকে)। file_id থাকে, নাম দরকার হলে index থেকে।
+        // পুরনো format এর নাম decode এ পড়া হয়, পরের save
+        // এই মুছে যায়।
+        out.push(0);
         out.extend_from_slice(&e.bytes.to_be_bytes());
         out.push(e.success as u8);
     }
@@ -713,7 +710,13 @@ mod tests {
             },
         ];
         let encoded = encode_log(&entries);
-        assert_eq!(decode_log(&encoded), Some(entries));
+        // নাম disk এ যায় না, বাকি সব ফেরে।
+        let mut expected = entries.clone();
+        for e in &mut expected {
+            e.name = None;
+        }
+        assert_eq!(decode_log(&encoded), Some(expected));
+        assert!(!encoded.windows("নাম".len()).any(|w| w == "নাম".as_bytes()));
         assert_eq!(decode_log(&encoded[..encoded.len() - 1]), None);
         assert_eq!(decode_log(&[]), None);
         assert_eq!(decode_log(&[9, 0, 0, 0, 0]), None);

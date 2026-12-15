@@ -1045,7 +1045,23 @@ impl DriveIndex {
                 }
                 if let Some(parent) = &entry.parent {
                     match self.folders.get(parent) {
-                        None => return Err(conflict(ConflictKind::MissingFolder)),
+                        // Parent এর record হারিয়ে থাকলে অস্থায়ী
+                        // folder বসে, child টা হারায় না। Parent
+                        // এর আসল record পরে এলে সেটা এই অস্থায়ী
+                        // রূপটা বদলে দেবে (revision 0 চিহ্ন)।
+                        None => {
+                            self.folders.insert(
+                                *parent,
+                                FolderEntry {
+                                    id: *parent,
+                                    parent: Some(ROOT_FOLDER_ID),
+                                    name: format!("Recovered folder {}", short_hex(parent)),
+                                    revision: 0,
+                                    trashed: false,
+                                    trashed_unix: None,
+                                },
+                            );
+                        }
                         Some(p) if p.trashed && !entry.trashed => {
                             return Err(conflict(ConflictKind::InvalidRecord));
                         }
@@ -1057,6 +1073,15 @@ impl DriveIndex {
                 }
                 match self.folders.get(&entry.id) {
                     Some(existing) if existing == entry => Ok(()), // আবার এলে ক্ষতি নেই
+                    // Caption rebuild এর অস্থায়ী folder (revision
+                    // 0, root এর নিচে, বানানো নাম): আসল record
+                    // এলে নাম, parent, revision সব আসলটাই বসবে।
+                    // নইলে hierarchy চিরদিন ভুল থাকত আর পরের
+                    // rename/move revision মিলত না।
+                    Some(existing) if existing.revision == 0 => {
+                        self.folders.insert(entry.id, entry.clone());
+                        Ok(())
+                    }
                     Some(_) => Err(conflict(ConflictKind::DuplicateId)),
                     None => {
                         self.folders.insert(entry.id, entry.clone());
@@ -1071,6 +1096,13 @@ impl DriveIndex {
             } => {
                 if *id == ROOT_FOLDER_ID || validate_name(name).is_err() {
                     return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                // Lost-response duplicate: একই rename আগেই
+                // প্রয়োগ হয়ে থাকলে আবার conflict নয়।
+                if self.folders.get(id).is_some_and(|f| {
+                    f.name == *name && f.revision == base_revision.saturating_add(1)
+                }) {
+                    return Ok(());
                 }
                 let parent = self
                     .folders
@@ -1101,6 +1133,11 @@ impl DriveIndex {
                 parent,
                 base_revision,
             } => {
+                if self.folders.get(id).is_some_and(|f| {
+                    f.parent == Some(*parent) && f.revision == base_revision.saturating_add(1)
+                }) {
+                    return Ok(());
+                }
                 match self.folders.get(parent) {
                     None => return Err(conflict(ConflictKind::MissingFolder)),
                     Some(p) if p.trashed => {
@@ -1142,6 +1179,13 @@ impl DriveIndex {
                 if *id == ROOT_FOLDER_ID {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                if self
+                    .folders
+                    .get(id)
+                    .is_some_and(|f| f.trashed && f.revision == base_revision.saturating_add(1))
+                {
+                    return Ok(());
+                }
                 let folder = self
                     .folders
                     .get_mut(id)
@@ -1163,6 +1207,13 @@ impl DriveIndex {
                 Ok(())
             }
             JournalRecord::FolderRestored { id, base_revision } => {
+                if self
+                    .folders
+                    .get(id)
+                    .is_some_and(|f| !f.trashed && f.revision == base_revision.saturating_add(1))
+                {
+                    return Ok(());
+                }
                 let (parent, name, was_trashed) = {
                     let folder = self
                         .folders
@@ -1226,6 +1277,9 @@ impl DriveIndex {
                     .files
                     .get(&entry.id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
+                if current == entry.as_ref() {
+                    return Ok(());
+                }
                 if current.revision != *base_revision
                     || base_revision.checked_add(1) != Some(entry.revision)
                 {
@@ -1244,6 +1298,11 @@ impl DriveIndex {
             } => {
                 if validate_name(name).is_err() {
                     return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                if self.files.get(id).is_some_and(|f| {
+                    f.name == *name && f.revision == base_revision.saturating_add(1)
+                }) {
+                    return Ok(());
                 }
                 let folder = self
                     .files
@@ -1272,6 +1331,11 @@ impl DriveIndex {
                 folder,
                 base_revision,
             } => {
+                if self.files.get(id).is_some_and(|f| {
+                    f.folder == *folder && f.revision == base_revision.saturating_add(1)
+                }) {
+                    return Ok(());
+                }
                 match self.folders.get(folder) {
                     None => return Err(conflict(ConflictKind::MissingFolder)),
                     Some(f) if f.trashed => {
@@ -1307,6 +1371,13 @@ impl DriveIndex {
                 at_unix,
                 base_revision,
             } => {
+                if self
+                    .files
+                    .get(id)
+                    .is_some_and(|f| f.trashed && f.revision == base_revision.saturating_add(1))
+                {
+                    return Ok(());
+                }
                 let file = self
                     .files
                     .get_mut(id)
@@ -1326,6 +1397,13 @@ impl DriveIndex {
                 Ok(())
             }
             JournalRecord::FileRestored { id, base_revision } => {
+                if self
+                    .files
+                    .get(id)
+                    .is_some_and(|f| !f.trashed && f.revision == base_revision.saturating_add(1))
+                {
+                    return Ok(());
+                }
                 let (folder, name, was_trashed) = {
                     let file = self
                         .files
@@ -1381,6 +1459,13 @@ impl DriveIndex {
             }
             JournalRecord::FilePurged { id, base_revision } => match self.files.get(id) {
                 None => {
+                    self.purging.remove(id);
+                    Ok(())
+                }
+                // Purge শুরু হয়ে থাকলে completion ই শেষ কথা,
+                // resumed purge এর base_revision পুরনো/0 হলেও।
+                Some(file) if self.purging.contains(id) && file.trashed => {
+                    self.files.remove(id);
                     self.purging.remove(id);
                     Ok(())
                 }
@@ -2121,11 +2206,26 @@ pub fn choose_latest_valid_snapshot_for(
         .iter()
         .filter(|snap| snap.meta.version == best_version)
         .collect();
+    // Hash chain যাচাই: একই sequence এ দুটো fork থাকলে যেটার
+    // previous_hash pool এর আসল snapshot কে ধরে (বা প্রথম
+    // snapshot হিসেবে শূন্য) সেটাই জিতবে, শুধু hash এর ক্রমে
+    // অজানা fork জিতবে না। বেশি sequence এর orphan তবু জেতে:
+    // পুরনো snapshot মোছা (cleanup) হলে আসল নতুনটার আগেরটা
+    // pool এ থাকে না, আর AEAD ছাড়া বেশি sequence বানানোও
+    // যায় না। নতুনটা channel থেকে মুছে ফেললে পুরনোটা ফেরা
+    // chain দিয়ে ঠেকানো যায় না, সেটা engine স্থানীয়ভাবে
+    // মনে রাখা sequence দিয়ে ধরে।
+    let hashes: std::collections::BTreeSet<[u8; 32]> =
+        pool.iter().map(|snap| snap.meta.hash).collect();
+    let chain_linked = |snap: &Snapshot| {
+        snap.meta.previous_hash == [0u8; 32] || hashes.contains(&snap.meta.previous_hash)
+    };
     pool.into_iter()
         .max_by(|a, b| {
             a.meta
                 .sequence
                 .cmp(&b.meta.sequence)
+                .then_with(|| chain_linked(a).cmp(&chain_linked(b)))
                 .then_with(|| a.meta.hash.cmp(&b.meta.hash))
         })
         .cloned()
@@ -3244,6 +3344,67 @@ mod tests {
     }
 
     #[test]
+    fn caption_temp_folder_replaced_by_journal_record() {
+        // Caption rebuild এর অস্থায়ী folder (revision 0, root এ)
+        // journal এর আসল record এলে নাম/parent/revision আসলটা
+        // হবে, তারপর rename ও revision মিলে চলবে।
+        let dmk = MasterKey::generate();
+        let parent = test_folder(3, "Photos");
+        let mut child = test_folder(2, "2026");
+        child.parent = Some(parent.id);
+        let file = test_file(1, child.id, "a.jpg", 1);
+        let scanned: Vec<ScannedCaption> = file
+            .manifest
+            .parts
+            .iter()
+            .map(|part| ScannedCaption {
+                text: make_caption(&dmk, &PartCaption::from_entry([8u8; 16], &file, part)).unwrap(),
+                message_id: 100 + part.index as i64,
+            })
+            .collect();
+        let mut index = rebuild_from_captions(&dmk, &[8u8; 16], &scanned).index;
+        assert_eq!(index.folders[&child.id].revision, 0);
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FolderCreated {
+                    entry: parent.clone(),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FolderCreated {
+                    entry: child.clone(),
+                },
+            ),
+            envelope(
+                3,
+                JournalRecord::FolderRenamed {
+                    id: child.id,
+                    name: "2027".into(),
+                    base_revision: 1,
+                },
+            ),
+        ]);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(index.folders[&child.id].name, "2027");
+        assert_eq!(index.folders[&child.id].parent, Some(parent.id));
+        assert_eq!(index.folders[&child.id].revision, 2);
+    }
+
+    #[test]
+    fn snapshot_fork_same_sequence_prefers_chain_linked() {
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let (meta1, blob1) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 100, b"d");
+        let (meta2, blob2) = make_snapshot(&index, [8u8; 16], &dmk, 2, meta1.hash, 200, b"d");
+        // একই sequence 2, কিন্তু previous_hash অজানা fork।
+        let (_fork_meta, fork) = make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d");
+        let chosen = choose_latest_valid_snapshot(&[blob1, fork, blob2], &dmk).unwrap();
+        assert_eq!(chosen.meta.hash, meta2.hash);
+    }
+
+    #[test]
     fn snapshot_then_journal_replay_restores_latest_state() {
         // শূন্য PC র পথ: snapshot বসানো, তারপরের journal replay।
         let dmk = MasterKey::generate();
@@ -3310,17 +3471,17 @@ mod tests {
             index.apply_journal(&zero).unwrap_err().kind,
             ConflictKind::InvalidRecord
         );
-        // Parent নেই এমন folder ঢুকবে না।
+        // Parent এর record হারিয়ে থাকলে অস্থায়ী parent বসে,
+        // child হারায় না; আসল parent record এলে বদলে যাবে।
         let mut orphan = test_folder(6, "Orphan");
         orphan.parent = Some([99; 16]);
         let env = envelope(1, JournalRecord::FolderCreated { entry: orphan });
-        assert_eq!(
-            index.apply_journal(&env).unwrap_err().kind,
-            ConflictKind::MissingFolder
-        );
+        index.apply_journal(&env).unwrap();
+        assert_eq!(index.folders[&[99; 16]].revision, 0);
+        assert_eq!(index.folders[&[6; 16]].parent, Some([99; 16]));
         // Root rename/trash যাবে না।
         let env = envelope(
-            1,
+            2,
             JournalRecord::FolderRenamed {
                 id: ROOT_FOLDER_ID,
                 name: "Root".into(),
@@ -3330,16 +3491,16 @@ mod tests {
         assert!(index.apply_journal(&env).is_err());
         // একই folder এ case মিলিয়ে duplicate নাম যাবে না।
         let env = envelope(
-            1,
+            2,
             JournalRecord::FolderCreated {
                 entry: test_folder(5, "Docs"),
             },
         );
         index.apply_journal(&env).unwrap();
         let env = envelope(
-            2,
+            3,
             JournalRecord::FolderCreated {
-                entry: test_folder(6, "docs"),
+                entry: test_folder(7, "docs"),
             },
         );
         assert_eq!(

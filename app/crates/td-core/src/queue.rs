@@ -321,8 +321,10 @@ impl UploadQueue {
         for job in &self.jobs {
             out.extend_from_slice(&job.id.to_be_bytes());
             out.extend_from_slice(&job.file_id);
-            out.extend_from_slice(&(job.name.len() as u32).to_be_bytes());
-            out.extend_from_slice(job.name.as_bytes());
+            // File এর নাম disk এ plaintext নয়: queue.bin
+            // lock অবস্থাতেও পড়ে থাকে। নাম unlock এর পর
+            // pending/index থেকে ফেরে, file_id ই পরিচয়।
+            out.extend_from_slice(&0u32.to_be_bytes());
             out.extend_from_slice(&job.total_bytes.to_be_bytes());
             out.extend_from_slice(&job.parts_total.to_be_bytes());
             out.extend_from_slice(&(job.parts_done.len() as u32).to_be_bytes());
