@@ -51,11 +51,55 @@ impl Backend {
     fn is_off(&self) -> bool {
         matches!(self, Backend::Off(_))
     }
+    fn disconnected(&self) -> bool {
+        matches!(self, Backend::App(client) if client.disconnected())
+    }
 }
 
 /// T: drive এর filesystem। Service এটা mount করে ধরে রাখে।
 pub struct WinFs {
     backend: Mutex<Backend>,
+    last_connect_try: Mutex<Option<std::time::Instant>>,
+    /// Cleanup এ remove ব্যর্থ হলে এখানে জমে, পরের ডাকে
+    /// আবার চেষ্টা হয়। Cleanup এর error ফেরত দেওয়ার পথ
+    /// WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয় (M7)।
+    pending_deletes: Mutex<Vec<(String, bool)>>,
+}
+
+/// Drive এর security descriptor: SYSTEM আর Authenticated
+/// Users full, Everyone নয়। WinFsp এর default descriptor
+/// এর ওপর ভরসা না করে নিজেরটা দেওয়া হয় (M7)। Persistent
+/// ACL নেই, প্রতিটা file এই একই descriptor পায়; আসল
+/// অনুমতি মূল app এর lock/device হিসাবেই।
+fn security_descriptor() -> &'static [u8] {
+    use std::sync::OnceLock;
+    static SD: OnceLock<Vec<u8>> = OnceLock::new();
+    SD.get_or_init(|| {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::GetSecurityDescriptorLength;
+        let sddl: Vec<u16> = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;AU)\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let mut descriptor: *mut c_void = std::ptr::null_mut();
+            let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 || descriptor.is_null() {
+                return Vec::new();
+            }
+            let len = GetSecurityDescriptorLength(descriptor) as usize;
+            let bytes = std::slice::from_raw_parts(descriptor as *const u8, len).to_vec();
+            LocalFree(descriptor as _);
+            bytes
+        }
+    })
 }
 
 impl Default for WinFs {
@@ -68,39 +112,69 @@ impl WinFs {
     pub fn new() -> Self {
         Self {
             backend: Mutex::new(Backend::Off(AppOffBackend { locked: false })),
+            last_connect_try: Mutex::new(None),
+            pending_deletes: Mutex::new(Vec::new()),
         }
     }
 
     /// মূল app এসেছে কিনা দেখা। App বন্ধ থাকলে প্রতিবার pipe
     /// খোলার চেষ্টা হয়, খরচ নামমাত্র, app চালু হলেই ধরা পড়ে।
     fn ensure_backend(&self) -> std::sync::MutexGuard<'_, Backend> {
-        let mut backend = self.backend.lock().unwrap();
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
         if backend.is_off() {
-            if let Ok(file) = OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
-                if let Ok(client) = IpcClient::connect(file) {
-                    *backend = match client.state {
-                        AppState::Ready => Backend::App(client),
-                        AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
-                    };
+            // প্রতি ডাকে pipe খোলার চেষ্টা নয়, দুই second পরপর।
+            // Explorer এক folder খুললেই অনেক ডাক আসে।
+            let mut last = self
+                .last_connect_try
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let due = last
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+                .unwrap_or(true);
+            if due {
+                *last = Some(std::time::Instant::now());
+                drop(last);
+                if let Ok(file) = OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+                    if let Ok(client) = IpcClient::connect(file) {
+                        *backend = match client.state {
+                            AppState::Ready => Backend::App(client),
+                            AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
+                        };
+                    }
                 }
             }
         }
         backend
     }
 
-    /// পড়ার ডাক: app মাঝপথে বন্ধ হলে app-off রূপে আবার চেষ্টা।
+    /// পড়ার ডাক। Pipe ভেঙে গেলে backend app-off হয়ে যায়,
+    /// কিন্তু এই ডাকের error টাই ফেরত যায়, notice file দিয়ে
+    /// আবার চেষ্টা নয়, নইলে আসল file হঠাৎ নেই বলে দেখাত।
+    /// Backend এর নিজের Io error এ backend বদলায় না।
+    /// জমে থাকা delete আবার চেষ্টা। সফল হলে তালিকা থেকে
+    /// সরে, ব্যর্থ হলে থাকে।
+    fn retry_pending_deletes(&self, backend: &mut Backend) {
+        let mut pending = self
+            .pending_deletes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() || backend.is_off() {
+            return;
+        }
+        pending.retain(|(path, directory)| backend.as_mut().remove(path, *directory).is_err());
+    }
+
     fn read_op<T>(
         &self,
         op: impl Fn(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         let mut backend = self.ensure_backend();
-        match op(backend.as_mut()) {
-            Err(VfsError::Io) if !backend.is_off() => {
-                *backend = Backend::Off(AppOffBackend { locked: false });
-                op(backend.as_mut())
-            }
-            other => other,
+        self.retry_pending_deletes(&mut backend);
+        let result = op(backend.as_mut());
+        if result.is_err() && backend.disconnected() {
+            *backend = Backend::Off(AppOffBackend { locked: false });
         }
+        result
     }
 
     /// লেখার ডাক: app বন্ধ হলে error ই ফেরত, ভান নয়।
@@ -109,8 +183,9 @@ impl WinFs {
         op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         let mut backend = self.ensure_backend();
+        self.retry_pending_deletes(&mut backend);
         let result = op(backend.as_mut());
-        if matches!(result, Err(VfsError::Io)) && !backend.is_off() {
+        if result.is_err() && backend.disconnected() {
             *backend = Backend::Off(AppOffBackend { locked: false });
         }
         result
@@ -118,10 +193,18 @@ impl WinFs {
 }
 
 pub struct WinFileContext {
-    path: String,
+    /// Rename হলে বদলে যায়, তাই Mutex এ। নইলে একই handle এ
+    /// পরের write পুরনো path এ যেত।
+    path: Mutex<String>,
     directory: bool,
     dir_buffer: DirBuffer,
     delete_pending: Mutex<bool>,
+}
+
+impl WinFileContext {
+    fn path(&self) -> String {
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 fn to_path(file_name: &U16CStr) -> String {
@@ -174,16 +257,30 @@ impl FileSystemContext for WinFs {
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: Option<&mut [c_void]>,
+        security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
         let path = to_path(file_name);
         let node = self
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
+        let sd = security_descriptor();
+        if let Some(buffer) = security_descriptor {
+            if buffer.len() >= sd.len() && !sd.is_empty() {
+                // c_void এর আকার 1 byte, buffer এর দৈর্ঘ্যই
+                // byte ধারণক্ষমতা।
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        sd.as_ptr(),
+                        buffer.as_mut_ptr() as *mut u8,
+                        sd.len(),
+                    );
+                }
+            }
+        }
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: 0,
+            sz_security_descriptor: sd.len() as u64,
             attributes: attributes(&node, false),
         })
     }
@@ -202,7 +299,7 @@ impl FileSystemContext for WinFs {
         fill_info(file_info.as_mut(), &node, false);
         Ok(WinFileContext {
             directory: node.kind == NodeKind::Directory,
-            path,
+            path: Mutex::new(path),
             dir_buffer: DirBuffer::new(),
             delete_pending: Mutex::new(false),
         })
@@ -230,24 +327,45 @@ impl FileSystemContext for WinFs {
         fill_info(file_info.as_mut(), &node, false);
         Ok(WinFileContext {
             directory,
-            path,
+            path: Mutex::new(path),
             dir_buffer: DirBuffer::new(),
             delete_pending: Mutex::new(false),
         })
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        let pending = *context.delete_pending.lock().unwrap();
+        let pending = *context
+            .delete_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if pending && FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             // মোছা মানে trash, মূল app এর index এ tombstone হবে।
-            let _ = self.write_op(|backend| backend.remove(&context.path, context.directory));
+            // ব্যর্থ হলে পরের ডাকে আবার চেষ্টার জন্য জমা থাকে,
+            // cleanup error ফেরত দেওয়ার পথ নেই বলে চুপচাপ
+            // হারানো নয়।
+            let path = context.path();
+            if self
+                .write_op(|backend| backend.remove(&path, context.directory))
+                .is_err()
+            {
+                self.pending_deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((path, context.directory));
+            }
         }
     }
 
     fn flush(&self, context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> Result<()> {
         if let Some(context) = context {
+            // লেখা শেষের সংকেত মূল app কে, upload queue তে
+            // যাওয়ার এটাই মুহূর্ত।
+            if !context.directory {
+                self.write_op(|backend| backend.flush(&context.path()))
+                    .map_err(fsp_error)?;
+            }
             let node = self
-                .read_op(|backend| backend.lookup(&context.path))
+                .read_op(|backend| backend.lookup(&context.path()))
                 .map_err(fsp_error)?;
             fill_info(file_info, &node, false);
         }
@@ -256,7 +374,7 @@ impl FileSystemContext for WinFs {
 
     fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> Result<()> {
         let node = self
-            .read_op(|backend| backend.lookup(&context.path))
+            .read_op(|backend| backend.lookup(&context.path()))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -271,10 +389,14 @@ impl FileSystemContext for WinFs {
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> Result<()> {
-        self.write_op(|backend| backend.truncate(&context.path, allocation_size))
+        // Overwrite মানে file শূন্য থেকে আবার লেখা।
+        // allocation_size শুধু জায়গার ইঙ্গিত, ওই মাপে
+        // truncate করলে শূন্য byte ভরা file দাঁড়াত (M7)।
+        let _ = allocation_size;
+        self.write_op(|backend| backend.truncate(&context.path(), 0))
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path))
+            .read_op(|backend| backend.lookup(&context.path()))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -289,11 +411,11 @@ impl FileSystemContext for WinFs {
     ) -> Result<u32> {
         if marker.is_none() {
             let entries = self
-                .read_op(|backend| backend.readdir(&context.path))
+                .read_op(|backend| backend.readdir(&context.path()))
                 .map_err(fsp_error)?;
             let lock = context.dir_buffer.acquire(true, None)?;
             // "." আর ".." Explorer আশা করে, root ছাড়া।
-            if context.path != "/" {
+            if context.path() != "/" {
                 for name in [".", ".."] {
                     let mut info = DirInfo::<255>::new();
                     info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -304,7 +426,10 @@ impl FileSystemContext for WinFs {
             for entry in &entries {
                 let mut info = DirInfo::<255>::new();
                 fill_info(info.file_info_mut(), entry, false);
-                info.set_name(&entry.name)?;
+                // একটা লম্বা নামের জন্য পুরো folder ব্যর্থ নয়।
+                if info.set_name(&entry.name).is_err() {
+                    continue;
+                }
                 lock.write(&mut info)?;
             }
         }
@@ -322,7 +447,7 @@ impl FileSystemContext for WinFs {
         let to = to_path(new_file_name);
         self.write_op(|backend| backend.rename(&from, &to, replace_if_exists))
             .map_err(fsp_error)?;
-        let _ = context;
+        *context.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
         Ok(())
     }
 
@@ -339,7 +464,7 @@ impl FileSystemContext for WinFs {
         // Attribute/সময় বদল এখন রাখা হয় না, Explorer এর ডাক
         // ফিরিয়ে না দিয়ে বর্তমান তথ্য জানিয়ে দেওয়া হয়।
         let node = self
-            .read_op(|backend| backend.lookup(&context.path))
+            .read_op(|backend| backend.lookup(&context.path()))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -351,12 +476,15 @@ impl FileSystemContext for WinFs {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> Result<()> {
+        if delete_file && context.path() == "/" {
+            return Err(fsp_error(VfsError::InvalidName));
+        }
         if delete_file {
             // আগেই যাচাই: folder খালি না হলে Explorer কে এখনই
             // জানাতে হবে, cleanup এ চুপচাপ ব্যর্থ নয়।
             if context.directory {
                 let entries = self
-                    .read_op(|backend| backend.readdir(&context.path))
+                    .read_op(|backend| backend.readdir(&context.path()))
                     .map_err(fsp_error)?;
                 if !entries.is_empty() {
                     return Err(fsp_error(VfsError::DirectoryNotEmpty));
@@ -366,7 +494,10 @@ impl FileSystemContext for WinFs {
                 return Err(fsp_error(VfsError::ReadOnly));
             }
         }
-        *context.delete_pending.lock().unwrap() = delete_file;
+        *context
+            .delete_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delete_file;
         Ok(())
     }
 
@@ -374,13 +505,24 @@ impl FileSystemContext for WinFs {
         &self,
         context: &Self::FileContext,
         new_size: u64,
-        _set_allocation_size: bool,
+        set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> Result<()> {
-        self.write_op(|backend| backend.truncate(&context.path, new_size))
+        // Allocation size বসানো EOF বদলানো নয়: allocation
+        // বর্তমান মাপের বেশি হলে file শূন্য দিয়ে বড় হয়ে যাবে
+        // না, কম হলেই EOF ওই মাপে নামবে।
+        let target = if set_allocation_size {
+            let node = self
+                .read_op(|backend| backend.lookup(&context.path()))
+                .map_err(fsp_error)?;
+            new_size.min(node.size)
+        } else {
+            new_size
+        };
+        self.write_op(|backend| backend.truncate(&context.path(), target))
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path))
+            .read_op(|backend| backend.lookup(&context.path()))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -389,7 +531,7 @@ impl FileSystemContext for WinFs {
     fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<u32> {
         let size = buffer.len().min(u32::MAX as usize) as u32;
         let data = self
-            .read_op(|backend| backend.read(&context.path, offset, size))
+            .read_op(|backend| backend.read(&context.path(), offset, size))
             .map_err(fsp_error)?;
         let n = data.len().min(buffer.len());
         buffer[..n].copy_from_slice(&data[..n]);
@@ -407,17 +549,17 @@ impl FileSystemContext for WinFs {
     ) -> Result<u32> {
         let offset = if write_to_eof {
             let node = self
-                .read_op(|backend| backend.lookup(&context.path))
+                .read_op(|backend| backend.lookup(&context.path()))
                 .map_err(fsp_error)?;
             node.size
         } else {
             offset
         };
         let written = self
-            .write_op(|backend| backend.write(&context.path, offset, buffer))
+            .write_op(|backend| backend.write(&context.path(), offset, buffer))
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path))
+            .read_op(|backend| backend.lookup(&context.path()))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(written)
@@ -429,8 +571,11 @@ impl FileSystemContext for WinFs {
         // না দেখায় সেজন্য আসল ব্যবহার মূল app এর storage
         // হিসাব থেকে পরে বসবে। আপাতত label টাই আসল তথ্য।
         out_volume_info.set_volume_label("Tele Stash");
-        out_volume_info.total_size = 0;
-        out_volume_info.free_size = 0;
+        // ফাঁকা 0 দেখালে Explorer copy শুরুতেই আটকে দেয়।
+        // Telegram এর আসল সীমা অনেক বড়, তাই বড় ধারণক্ষমতা
+        // দেখানো হয়, আসল ব্যবহার মূল app এর storage পাতায়।
+        out_volume_info.total_size = 1024 * 1024 * 1024 * 1024;
+        out_volume_info.free_size = 1024 * 1024 * 1024 * 1024;
         Ok(())
     }
 }
@@ -445,6 +590,12 @@ pub fn mount_drive(mount_point: &str) -> Result<winfsp::host::FileSystemHost<Win
     params.sector_size(512);
     params.sectors_per_allocation_unit(8);
     params.max_component_length(255);
+    // ACL file অনুযায়ী জমে না, get_security_by_name এর
+    // একই descriptor সবাই পায়। Case-insensitive নাম,
+    // Windows এর নিয়মে।
+    params.persistent_acls(false);
+    params.case_sensitive_search(false);
+    params.case_preserved_names(true);
     let mut host = winfsp::host::FileSystemHost::new(params, WinFs::new())?;
     host.mount(mount_point)?;
     host.start()?;

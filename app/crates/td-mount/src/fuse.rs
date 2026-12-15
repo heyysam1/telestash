@@ -39,6 +39,33 @@ fn errno(err: VfsError) -> Errno {
     }
 }
 
+/// Mount করা user এর uid/gid, hardcoded 1000 নয়। Linux এ
+/// /proc থেকে, না পেলে 1000।
+fn owner_ids() -> (u32, u32) {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let mut uid = 1000;
+        let mut gid = 1000;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                uid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(uid);
+            }
+            if let Some(rest) = line.strip_prefix("Gid:") {
+                gid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(gid);
+            }
+        }
+        return (uid, gid);
+    }
+    (1000, 1000)
+}
+
 fn attr(node: &Node) -> FileAttr {
     let (kind, perm, nlink) = match node.kind {
         NodeKind::Directory => (FileType::Directory, 0o755, 2),
@@ -55,8 +82,8 @@ fn attr(node: &Node) -> FileAttr {
         kind,
         perm,
         nlink,
-        uid: 1000,
-        gid: 1000,
+        uid: owner_ids().0,
+        gid: owner_ids().1,
         rdev: 0,
         flags: 0,
         blksize: 512,
@@ -90,7 +117,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.lookup(u64::from(parent), name) {
             Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
             Err(e) => reply.error(errno(e)),
@@ -98,7 +125,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.getattr(u64::from(ino)) {
             Ok(node) => reply.attr(&TTL, &attr(&node)),
             Err(e) => reply.error(errno(e)),
@@ -123,7 +150,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(size) = size {
             if let Err(e) = vfs.truncate(u64::from(ino), size) {
                 reply.error(errno(e));
@@ -149,7 +176,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.mkdir(u64::from(parent), name) {
             Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
             Err(e) => reply.error(errno(e)),
@@ -161,7 +188,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.unlink(u64::from(parent), name, now_unix()) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(e)),
@@ -173,7 +200,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.rmdir(u64::from(parent), name, now_unix()) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(e)),
@@ -187,22 +214,75 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: fuser::RenameFlags,
+        flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
-        match vfs.rename(u64::from(parent), name, u64::from(newparent), newname) {
+        // RENAME_EXCHANGE/WHITEOUT সমর্থন নেই, চুপচাপ সাধারণ
+        // rename করে দেওয়া যাবে না। NOREPLACE মানে গন্তব্য
+        // থাকলে ব্যর্থ, replace নয়।
+        #[cfg(target_os = "linux")]
+        if flags
+            .intersects(fuser::RenameFlags::RENAME_EXCHANGE | fuser::RenameFlags::RENAME_WHITEOUT)
+        {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        let replace = {
+            #[cfg(target_os = "linux")]
+            {
+                !flags.contains(fuser::RenameFlags::RENAME_NOREPLACE)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                true
+            }
+        };
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        match vfs.rename(
+            u64::from(parent),
+            name,
+            u64::from(newparent),
+            newname,
+            replace,
+            now_unix(),
+        ) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(e)),
         }
     }
 
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        reply.opened(FileHandle(0), FopenFlags::empty());
+    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        match vfs.getattr(u64::from(ino)) {
+            Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
     }
 
     fn read(
@@ -216,7 +296,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.read(u64::from(ino), offset, size) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(errno(e)),
@@ -235,7 +315,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.write(u64::from(ino), offset, data) {
             Ok(written) => reply.written(written),
             Err(e) => reply.error(errno(e)),
@@ -256,7 +336,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
             reply.error(Errno::EINVAL);
             return;
         };
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         match vfs.create_file(u64::from(parent), name) {
             Ok(node) => reply.created(
                 &TTL,
@@ -277,7 +357,7 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let mut vfs = self.vfs.lock().unwrap();
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         let ino = u64::from(ino);
         let entries = match vfs.readdir(ino) {
             Ok(entries) => entries,
@@ -286,9 +366,13 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
                 return;
             }
         };
+        let parent_ino = vfs
+            .lookup(ino, "..")
+            .map(|node| node.ino)
+            .unwrap_or(ROOT_INO);
         let mut all = vec![
             (ino, FileType::Directory, ".".to_string()),
-            (ROOT_INO, FileType::Directory, "..".to_string()),
+            (parent_ino, FileType::Directory, "..".to_string()),
         ];
         for node in entries {
             let kind = match node.kind {

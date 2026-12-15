@@ -15,7 +15,9 @@
 
 use std::collections::HashMap;
 
-use td_core::index::{DriveIndex, FileEntry, FolderEntry, ROOT_FOLDER_ID};
+use td_core::index::{
+    names_collide, validate_name, DriveIndex, FileEntry, FolderEntry, ROOT_FOLDER_ID,
+};
 use td_core::parts::Manifest;
 
 #[cfg(unix)]
@@ -72,22 +74,32 @@ pub struct MemoryStore {
 impl ContentStore for MemoryStore {
     fn read(&mut self, file_id: &[u8; 16], offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         let data = self.files.get(file_id).ok_or(VfsError::NotFound)?;
-        let start = (offset as usize).min(data.len());
-        let end = data.len().min(start + size as usize);
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let end = data.len().min(start.saturating_add(size as usize));
         Ok(data[start..end].to_vec())
     }
 
     fn write(&mut self, file_id: &[u8; 16], offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        // Memory store শুধু পরীক্ষার, বিশাল offset এ RAM ভরবে না।
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end <= 1024 * 1024 * 1024)
+            .ok_or(VfsError::Io)?;
         let buf = self.files.entry(*file_id).or_default();
         let start = offset as usize;
-        if buf.len() < start + data.len() {
-            buf.resize(start + data.len(), 0);
+        if buf.len() < end as usize {
+            buf.resize(end as usize, 0);
         }
-        buf[start..start + data.len()].copy_from_slice(data);
+        buf[start..end as usize].copy_from_slice(data);
         Ok(data.len() as u32)
     }
 
     fn truncate(&mut self, file_id: &[u8; 16], size: u64) -> Result<(), VfsError> {
+        if size > 1024 * 1024 * 1024 {
+            return Err(VfsError::Io);
+        }
         let buf = self.files.entry(*file_id).or_default();
         buf.resize(size as usize, 0);
         Ok(())
@@ -110,7 +122,6 @@ pub struct Vfs<S: ContentStore> {
     ino_of: HashMap<[u8; 16], Ino>,
     ref_of: HashMap<Ino, Ref>,
     next_ino: Ino,
-    next_id: u64,
     /// যেসব file বদলেছে, upload queue কে জানাতে হবে।
     pub dirty: Vec<[u8; 16]>,
 }
@@ -123,7 +134,6 @@ impl<S: ContentStore> Vfs<S> {
             ino_of: HashMap::new(),
             ref_of: HashMap::new(),
             next_ino: ROOT_INO + 1,
-            next_id: 1,
             dirty: Vec::new(),
         };
         vfs.ino_of.insert(ROOT_FOLDER_ID, ROOT_INO);
@@ -160,12 +170,19 @@ impl<S: ContentStore> Vfs<S> {
     }
 
     fn fresh_id(&mut self) -> [u8; 16] {
-        // আসল app এ OS random id বসবে, এখানে ক্রমিক id যথেষ্ট
-        // কারণ পরিচয় শুধু এই mount এর ভিতরে মিলতে হয়।
-        let mut id = [0u8; 16];
-        id[8..].copy_from_slice(&self.next_id.to_be_bytes());
-        self.next_id += 1;
-        id
+        // OS random id। ক্রমিক id হলে restart এর পর আগের
+        // session এ বানানো file এর id আবার এসে সেটা overwrite
+        // করে ফেলত। সংঘর্ষ হলে আবার।
+        loop {
+            let mut id = [0u8; 16];
+            getrandom::fill(&mut id).expect("OS random source unavailable");
+            if id != ROOT_FOLDER_ID
+                && !self.index.files.contains_key(&id)
+                && !self.index.folders.contains_key(&id)
+            {
+                return id;
+            }
+        }
     }
 
     fn folder_id(&self, ino: Ino) -> Result<[u8; 16], VfsError> {
@@ -234,6 +251,11 @@ impl<S: ContentStore> Vfs<S> {
 
     pub fn lookup(&mut self, parent: Ino, name: &str) -> Result<Node, VfsError> {
         let parent_id = self.folder_id(parent)?;
+        if parent_id != ROOT_FOLDER_ID
+            && self.index.folders.get(&parent_id).is_none_or(|f| f.trashed)
+        {
+            return Err(VfsError::NotFound);
+        }
         if name == "." {
             return self.node_of_folder(parent_id);
         }
@@ -247,13 +269,16 @@ impl<S: ContentStore> Vfs<S> {
             return self.node_of_folder(up);
         }
         for folder in self.index.folders.values() {
-            if folder.parent == Some(parent_id) && folder.name == name && !folder.trashed {
+            if folder.parent == Some(parent_id)
+                && names_collide(&folder.name, name)
+                && !folder.trashed
+            {
                 let id = folder.id;
                 return self.node_of_folder(id);
             }
         }
         for file in self.index.files.values() {
-            if file.folder == parent_id && file.name == name && !file.trashed {
+            if file.folder == parent_id && names_collide(&file.name, name) && !file.trashed {
                 let id = file.id;
                 return self.node_of_file(id);
             }
@@ -265,6 +290,11 @@ impl<S: ContentStore> Vfs<S> {
     /// ও দুটো নিজে যোগ করে।
     pub fn readdir(&mut self, ino: Ino) -> Result<Vec<Node>, VfsError> {
         let parent_id = self.folder_id(ino)?;
+        if parent_id != ROOT_FOLDER_ID
+            && self.index.folders.get(&parent_id).is_none_or(|f| f.trashed)
+        {
+            return Err(VfsError::NotFound);
+        }
         let mut out = Vec::new();
         let folder_ids: Vec<_> = self
             .index
@@ -325,7 +355,7 @@ impl<S: ContentStore> Vfs<S> {
 
     pub fn read(&mut self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         let id = self.file_id(ino)?;
-        if !self.index.files.contains_key(&id) {
+        if self.index.files.get(&id).is_none_or(|f| f.trashed) {
             return Err(VfsError::NotFound);
         }
         self.store.read(&id, offset, size)
@@ -333,6 +363,9 @@ impl<S: ContentStore> Vfs<S> {
 
     pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         let id = self.file_id(ino)?;
+        if self.index.files.get(&id).is_none_or(|f| f.trashed) {
+            return Err(VfsError::NotFound);
+        }
         let written = self.store.write(&id, offset, data)?;
         self.mark_dirty(id);
         Ok(written)
@@ -340,28 +373,42 @@ impl<S: ContentStore> Vfs<S> {
 
     pub fn truncate(&mut self, ino: Ino, size: u64) -> Result<(), VfsError> {
         let id = self.file_id(ino)?;
+        if self.index.files.get(&id).is_none_or(|f| f.trashed) {
+            return Err(VfsError::NotFound);
+        }
         self.store.truncate(&id, size)?;
         self.mark_dirty(id);
         Ok(())
     }
 
     fn mark_dirty(&mut self, id: [u8; 16]) {
+        // Revision একবারই বাড়বে যতক্ষণ dirty তালিকায় আছে,
+        // প্রতিটা write chunk এ নয়। নইলে journal এর
+        // base_revision হিসাব গুলিয়ে যেত।
+        let first = !self.dirty.contains(&id);
         if let Some(file) = self.index.files.get_mut(&id) {
             if let Some(size) = self.store.size(&id) {
                 file.manifest.total_plaintext_len = size;
             }
-            file.revision += 1;
+            if first {
+                file.revision = file.revision.saturating_add(1);
+            }
         }
-        if !self.dirty.contains(&id) {
+        if first {
             self.dirty.push(id);
         }
     }
 
     fn check_name(&mut self, parent: Ino, name: &str) -> Result<[u8; 16], VfsError> {
-        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        if validate_name(name).is_err() {
             return Err(VfsError::InvalidName);
         }
         let parent_id = self.folder_id(parent)?;
+        if parent_id != ROOT_FOLDER_ID
+            && self.index.folders.get(&parent_id).is_none_or(|f| f.trashed)
+        {
+            return Err(VfsError::NotFound);
+        }
         if self.lookup(parent, name).is_ok() {
             return Err(VfsError::AlreadyExists);
         }
@@ -404,14 +451,19 @@ impl<S: ContentStore> Vfs<S> {
                     parts: Vec::new(),
                 },
                 wrapped_file_key: ([0u8; 24], Vec::new()),
-                revision: 1,
+                revision: 0,
                 trashed: false,
                 trashed_unix: None,
                 part_addresses: Vec::new(),
                 missing_parts: Vec::new(),
             },
         );
-        self.store.truncate(&id, 0)?;
+        if let Err(e) = self.store.truncate(&id, 0) {
+            // Store ব্যর্থ হলে index এ ভুয়া খালি file থাকবে না,
+            // নামটাও আটকে থাকবে না।
+            self.index.files.remove(&id);
+            return Err(e);
+        }
         self.mark_dirty(id);
         self.node_of_file(id)
     }
@@ -437,38 +489,131 @@ impl<S: ContentStore> Vfs<S> {
             return Err(VfsError::DirectoryNotEmpty);
         }
         let id = self.folder_id(node.ino)?;
+        if id == ROOT_FOLDER_ID {
+            return Err(VfsError::InvalidName);
+        }
         if let Some(folder) = self.index.folders.get_mut(&id) {
             folder.trashed = true;
             folder.trashed_unix = Some(now_unix);
-            folder.revision += 1;
+            folder.revision = folder.revision.saturating_add(1);
         }
         Ok(())
     }
 
+    /// নাম বদল/সরানো। `replace` হলে গন্তব্যে থাকা file trash এ
+    /// যাবে (atomic save এর ধরন: temp file rename করে আসলটার
+    /// ওপর বসানো), folder এর ওপর file বা উল্টোটা বসবে না।
+    /// একই জায়গায় একই নামে rename কিছুই করে না, সফল।
     pub fn rename(
         &mut self,
         parent: Ino,
         name: &str,
         new_parent: Ino,
         new_name: &str,
+        replace: bool,
+        now_unix: i64,
     ) -> Result<(), VfsError> {
+        if validate_name(new_name).is_err() {
+            return Err(VfsError::InvalidName);
+        }
         let node = self.lookup(parent, name)?;
-        let new_parent_id = self.check_name(new_parent, new_name)?;
+        let new_parent_id = self.folder_id(new_parent)?;
+        if new_parent_id != ROOT_FOLDER_ID
+            && self
+                .index
+                .folders
+                .get(&new_parent_id)
+                .is_none_or(|f| f.trashed)
+        {
+            return Err(VfsError::NotFound);
+        }
+        if parent == new_parent && names_collide(name, new_name) {
+            // শুধু case বদল হলেও নামটা হালনাগাদ হবে।
+            match node.kind {
+                NodeKind::Directory => {
+                    let id = self.folder_id(node.ino)?;
+                    if id == ROOT_FOLDER_ID {
+                        return Err(VfsError::InvalidName);
+                    }
+                    if let Some(folder) = self.index.folders.get_mut(&id) {
+                        if folder.name != new_name {
+                            folder.name = new_name.to_string();
+                            folder.revision = folder.revision.saturating_add(1);
+                        }
+                    }
+                }
+                NodeKind::RegularFile => {
+                    let id = self.file_id(node.ino)?;
+                    if let Some(file) = self.index.files.get_mut(&id) {
+                        if file.name != new_name {
+                            file.name = new_name.to_string();
+                            file.revision = file.revision.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // গন্তব্য যাচাই আগে, কিছু বদলানোর আগেই। ব্যর্থ rename এ
+        // গন্তব্যের file trash এ যাবে না।
+        let existing = self.lookup(new_parent, new_name).ok();
+        if let Some(existing) = &existing {
+            if !replace {
+                return Err(VfsError::AlreadyExists);
+            }
+            match (node.kind, existing.kind) {
+                (NodeKind::RegularFile, NodeKind::RegularFile) => {}
+                (NodeKind::Directory, NodeKind::Directory) => {
+                    if !self.readdir(existing.ino)?.is_empty() {
+                        return Err(VfsError::DirectoryNotEmpty);
+                    }
+                }
+                (NodeKind::Directory, NodeKind::RegularFile) => return Err(VfsError::NotDirectory),
+                (NodeKind::RegularFile, NodeKind::Directory) => return Err(VfsError::IsDirectory),
+            }
+        }
+        if node.kind == NodeKind::Directory {
+            let id = self.folder_id(node.ino)?;
+            if id == ROOT_FOLDER_ID {
+                return Err(VfsError::InvalidName);
+            }
+            // Folder নিজের ভিতরে সরানো যাবে না।
+            let mut cursor = Some(new_parent_id);
+            let mut hops = 0usize;
+            while let Some(current) = cursor {
+                if current == id {
+                    return Err(VfsError::InvalidName);
+                }
+                hops += 1;
+                if hops > self.index.folders.len() + 1 {
+                    return Err(VfsError::InvalidName);
+                }
+                cursor = self.index.folders.get(&current).and_then(|f| f.parent);
+            }
+        }
+        if let Some(existing) = existing {
+            match existing.kind {
+                NodeKind::RegularFile => {
+                    let id = self.file_id(existing.ino)?;
+                    self.index.trash_file(&id, now_unix);
+                }
+                NodeKind::Directory => {
+                    let id = self.folder_id(existing.ino)?;
+                    if let Some(folder) = self.index.folders.get_mut(&id) {
+                        folder.trashed = true;
+                        folder.trashed_unix = Some(now_unix);
+                        folder.revision = folder.revision.saturating_add(1);
+                    }
+                }
+            }
+        }
         match node.kind {
             NodeKind::Directory => {
                 let id = self.folder_id(node.ino)?;
-                // Folder নিজের ভিতরে সরানো যাবে না।
-                let mut cursor = Some(new_parent_id);
-                while let Some(current) = cursor {
-                    if current == id {
-                        return Err(VfsError::InvalidName);
-                    }
-                    cursor = self.index.folders.get(&current).and_then(|f| f.parent);
-                }
                 if let Some(folder) = self.index.folders.get_mut(&id) {
                     folder.parent = Some(new_parent_id);
                     folder.name = new_name.to_string();
-                    folder.revision += 1;
+                    folder.revision = folder.revision.saturating_add(1);
                 }
             }
             NodeKind::RegularFile => {
@@ -476,7 +621,7 @@ impl<S: ContentStore> Vfs<S> {
                 if let Some(file) = self.index.files.get_mut(&id) {
                     file.folder = new_parent_id;
                     file.name = new_name.to_string();
-                    file.revision += 1;
+                    file.revision = file.revision.saturating_add(1);
                 }
             }
         }
@@ -550,13 +695,14 @@ mod tests {
         let a = vfs.mkdir(ROOT_INO, "A").unwrap();
         let b = vfs.mkdir(ROOT_INO, "B").unwrap();
         vfs.create_file(a.ino, "f.txt").unwrap();
-        vfs.rename(a.ino, "f.txt", b.ino, "g.txt").unwrap();
+        vfs.rename(a.ino, "f.txt", b.ino, "g.txt", false, 0)
+            .unwrap();
         assert!(vfs.readdir(a.ino).unwrap().is_empty());
         assert_eq!(vfs.lookup(b.ino, "g.txt").unwrap().name, "g.txt");
         // Folder নিজের ভিতরে নয়।
         let inner = vfs.mkdir(a.ino, "inner").unwrap();
         assert_eq!(
-            vfs.rename(ROOT_INO, "A", inner.ino, "A2"),
+            vfs.rename(ROOT_INO, "A", inner.ino, "A2", false, 0),
             Err(VfsError::InvalidName)
         );
     }
@@ -573,6 +719,42 @@ mod tests {
         vfs.unlink(dir.ino, "f", 0).unwrap();
         vfs.rmdir(ROOT_INO, "D", 0).unwrap();
         assert!(vfs.readdir(ROOT_INO).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_replace_and_same_name() {
+        let mut vfs = empty_vfs();
+        let old = vfs.create_file(ROOT_INO, "doc.txt").unwrap();
+        vfs.write(old.ino, 0, b"old").unwrap();
+        let tmp = vfs.create_file(ROOT_INO, ".doc.txt.tmp").unwrap();
+        vfs.write(tmp.ino, 0, b"new content").unwrap();
+        // Replace ছাড়া হবে না, replace হলে পুরনোটা trash এ।
+        assert_eq!(
+            vfs.rename(ROOT_INO, ".doc.txt.tmp", ROOT_INO, "doc.txt", false, 10),
+            Err(VfsError::AlreadyExists)
+        );
+        vfs.rename(ROOT_INO, ".doc.txt.tmp", ROOT_INO, "doc.txt", true, 10)
+            .unwrap();
+        let found = vfs.lookup(ROOT_INO, "DOC.TXT").unwrap();
+        assert_eq!(vfs.read(found.ino, 0, 100).unwrap(), b"new content");
+        assert_eq!(vfs.readdir(ROOT_INO).unwrap().len(), 1);
+        // একই নামে rename নিজেকেই trash করবে না।
+        vfs.rename(ROOT_INO, "doc.txt", ROOT_INO, "doc.txt", true, 11)
+            .unwrap();
+        assert_eq!(vfs.readdir(ROOT_INO).unwrap().len(), 1);
+        // Case বদল চলবে।
+        vfs.rename(ROOT_INO, "doc.txt", ROOT_INO, "Doc.txt", true, 12)
+            .unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, "doc.txt").unwrap().name, "Doc.txt");
+        // Windows এ চলবে না এমন নাম বাতিল।
+        assert_eq!(
+            vfs.create_file(ROOT_INO, "CON.txt"),
+            Err(VfsError::InvalidName)
+        );
+        assert_eq!(
+            vfs.create_file(ROOT_INO, "doc.txt"),
+            Err(VfsError::AlreadyExists)
+        );
     }
 
     #[test]

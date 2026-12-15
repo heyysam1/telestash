@@ -75,6 +75,12 @@ pub enum Request {
         path: String,
         size: u64,
     },
+    /// লেখা শেষ, এখন upload এর জন্য তৈরি করো। Explorer file
+    /// বন্ধ করলে service এটা পাঠায়, নইলে কখন upload হবে তা
+    /// মূল app জানত না।
+    Flush {
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +223,10 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
             put_str(&mut out, path);
             out.extend_from_slice(&size.to_le_bytes());
         }
+        Request::Flush { path } => {
+            out.push(10);
+            put_str(&mut out, path);
+        }
     }
     out
 }
@@ -226,7 +236,7 @@ pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
         buf: payload,
         pos: 0,
     };
-    Ok(match r.u8()? {
+    let req = match r.u8()? {
         1 => Request::Hello { version: r.u16()? },
         2 => Request::Lookup { path: r.string()? },
         3 => Request::ReadDir { path: r.string()? },
@@ -257,8 +267,13 @@ pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
             path: r.string()?,
             size: r.u64()?,
         },
+        10 => Request::Flush { path: r.string()? },
         _ => return Err(bad_frame()),
-    })
+    };
+    if r.pos != payload.len() {
+        return Err(bad_frame());
+    }
+    Ok(req)
 }
 
 fn put_node(out: &mut Vec<u8>, node: &Node) {
@@ -331,7 +346,7 @@ pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
         buf: payload,
         pos: 0,
     };
-    Ok(match r.u8()? {
+    let resp = match r.u8()? {
         0 => Response::Error(error_from_code(r.u8()?)),
         1 => Response::Hello {
             version: r.u16()?,
@@ -343,10 +358,12 @@ pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
         2 => Response::Node(get_node(&mut r)?),
         3 => {
             let count = r.u32()? as usize;
-            if count > 1_000_000 {
+            // প্রতিটা entry অন্তত 13 byte, তার বেশি count মানেই
+            // ভুয়া frame, আগেই বড় allocation নয়।
+            if count > (payload.len() - r.pos) / 13 + 1 {
                 return Err(bad_frame());
             }
-            let mut entries = Vec::with_capacity(count);
+            let mut entries = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 entries.push(get_node(&mut r)?);
             }
@@ -356,7 +373,11 @@ pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
         5 => Response::Written(r.u32()?),
         6 => Response::Ok,
         _ => return Err(bad_frame()),
-    })
+    };
+    if r.pos != payload.len() {
+        return Err(bad_frame());
+    }
+    Ok(resp)
 }
 
 /// এক frame লেখা। Payload MAX_FRAME এর বড় হলে error, চুপচাপ
@@ -400,6 +421,11 @@ pub trait DriveBackend {
     fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError>;
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError>;
+    /// লেখা শেষের সংকেত। Default এ কিছু নয়, আসল backend
+    /// এখানে upload queue তে দেবে।
+    fn flush(&mut self, _path: &str) -> Result<(), VfsError> {
+        Ok(())
+    }
 }
 
 /// মূল app এর দিকে client। একবারে একটা ডাক, উত্তর না এলে
@@ -407,6 +433,10 @@ pub trait DriveBackend {
 pub struct IpcClient<T: Read + Write> {
     stream: T,
     pub state: AppState,
+    /// শেষ ব্যর্থতা pipe ভেঙে যাওয়া কিনা, backend এর Io
+    /// error নয়। Service এটা দেখে app-off তে যাবে কিনা ঠিক
+    /// করে, নইলে একটা file এর error এ সব file হারিয়ে যেত।
+    disconnected: bool,
 }
 
 impl<T: Read + Write> IpcClient<T> {
@@ -421,9 +451,11 @@ impl<T: Read + Write> IpcClient<T> {
         )?;
         let payload = read_frame(&mut stream)?;
         match decode_response(&payload)? {
-            Response::Hello { version, state } if version == PROTOCOL_VERSION => {
-                Ok(Self { stream, state })
-            }
+            Response::Hello { version, state } if version == PROTOCOL_VERSION => Ok(Self {
+                stream,
+                state,
+                disconnected: false,
+            }),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "IPC version mismatch",
@@ -431,12 +463,29 @@ impl<T: Read + Write> IpcClient<T> {
         }
     }
 
+    pub fn disconnected(&self) -> bool {
+        self.disconnected
+    }
+
     fn call(&mut self, req: &Request) -> Result<Response, VfsError> {
-        write_frame(&mut self.stream, &encode_request(req)).map_err(|_| VfsError::Io)?;
-        let payload = read_frame(&mut self.stream).map_err(|_| VfsError::Io)?;
-        match decode_response(&payload).map_err(|_| VfsError::Io)? {
-            Response::Error(err) => Err(err),
-            other => Ok(other),
+        if write_frame(&mut self.stream, &encode_request(req)).is_err() {
+            self.disconnected = true;
+            return Err(VfsError::Io);
+        }
+        let payload = match read_frame(&mut self.stream) {
+            Ok(payload) => payload,
+            Err(_) => {
+                self.disconnected = true;
+                return Err(VfsError::Io);
+            }
+        };
+        match decode_response(&payload) {
+            Ok(Response::Error(err)) => Err(err),
+            Ok(other) => Ok(other),
+            Err(_) => {
+                self.disconnected = true;
+                Err(VfsError::Io)
+            }
         }
     }
 }
@@ -455,24 +504,47 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
         }
     }
     fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        // এক frame এ ধরবে এমন মাপেই চাওয়া, ছোট পড়া বৈধ।
+        let size = size.min((MAX_FRAME / 2) as u32);
         match self.call(&Request::Read {
             path: path.into(),
             offset,
             size,
         })? {
-            Response::Data(data) => Ok(data),
-            _ => Err(VfsError::Io),
+            // চাওয়ার বেশি data protocol ভাঙা, buffer এ বসাতে
+            // গিয়ে কেটে ফেলা বা উপচে পড়া নয়।
+            Response::Data(data) if data.len() <= size as usize => Ok(data),
+            _ => {
+                self.disconnected = true;
+                Err(VfsError::Io)
+            }
         }
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        match self.call(&Request::Write {
-            path: path.into(),
-            offset,
-            data: data.to_vec(),
-        })? {
-            Response::Written(n) => Ok(n),
-            _ => Err(VfsError::Io),
+        // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা নয়।
+        let mut written = 0u32;
+        for chunk in data.chunks(MAX_FRAME / 2) {
+            let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
+            match self.call(&Request::Write {
+                path: path.into(),
+                offset: chunk_offset,
+                data: chunk.to_vec(),
+            })? {
+                // পাঠানোর বেশি লিখেছে বললে সেটা ভুয়া উত্তর,
+                // মোট লেখা buffer ছাড়িয়ে যাবে না।
+                Response::Written(n) if (n as usize) <= chunk.len() => {
+                    written += n;
+                    if (n as usize) < chunk.len() {
+                        break;
+                    }
+                }
+                _ => {
+                    self.disconnected = true;
+                    return Err(VfsError::Io);
+                }
+            }
         }
+        Ok(written)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         match self.call(&Request::Create {
@@ -507,6 +579,12 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
             path: path.into(),
             size,
         })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+        match self.call(&Request::Flush { path: path.into() })? {
             Response::Ok => Ok(()),
             _ => Err(VfsError::Io),
         }
@@ -634,9 +712,11 @@ pub fn handle_request<S: ContentStore>(
     state: AppState,
     now_unix: i64,
 ) -> Response {
-    if let Request::Hello { version } = req {
+    if let Request::Hello { .. } = req {
+        // নিজের version জানানো, client এরটা ফিরিয়ে দেওয়া নয়,
+        // নইলে version অমিল কখনো ধরা পড়ত না।
         return Response::Hello {
-            version: *version,
+            version: PROTOCOL_VERSION,
             state,
         };
     }
@@ -653,7 +733,8 @@ pub fn handle_request<S: ContentStore>(
             }
             Request::Read { path, offset, size } => {
                 let node = vfs.resolve_path(path)?;
-                Response::Data(vfs.read(node.ino, *offset, *size)?)
+                let size = (*size).min((MAX_FRAME / 2) as u32);
+                Response::Data(vfs.read(node.ino, *offset, size)?)
             }
             Request::Write { path, offset, data } => {
                 let node = vfs.resolve_path(path)?;
@@ -679,19 +760,14 @@ pub fn handle_request<S: ContentStore>(
             Request::Rename { from, to, replace } => {
                 let (from_parent, from_name) = vfs.parent_of(from)?;
                 let (to_parent, to_name) = vfs.parent_of(to)?;
-                if *replace {
-                    if let Ok(existing) = vfs.lookup(to_parent, &to_name) {
-                        match existing.kind {
-                            NodeKind::RegularFile => {
-                                vfs.unlink(to_parent, &to_name, now_unix)?;
-                            }
-                            NodeKind::Directory => {
-                                return Err(VfsError::AlreadyExists);
-                            }
-                        }
-                    }
-                }
-                vfs.rename(from_parent, &from_name, to_parent, &to_name)?;
+                vfs.rename(
+                    from_parent,
+                    &from_name,
+                    to_parent,
+                    &to_name,
+                    *replace,
+                    now_unix,
+                )?;
                 Response::Ok
             }
             Request::Truncate { path, size } => {
@@ -699,6 +775,7 @@ pub fn handle_request<S: ContentStore>(
                 vfs.truncate(node.ino, *size)?;
                 Response::Ok
             }
+            Request::Flush { .. } => Response::Ok,
         })
     })();
     match result {
@@ -712,7 +789,7 @@ pub fn handle_request<S: ContentStore>(
 pub fn serve<S: ContentStore, T: Read + Write>(
     vfs: &mut Vfs<S>,
     stream: &mut T,
-    state: AppState,
+    state: impl Fn() -> AppState,
     now_unix: impl Fn() -> i64,
 ) -> io::Result<()> {
     loop {
@@ -722,7 +799,7 @@ pub fn serve<S: ContentStore, T: Read + Write>(
             Err(err) => return Err(err),
         };
         let req = decode_request(&payload)?;
-        let resp = handle_request(vfs, &req, state, now_unix());
+        let resp = handle_request(vfs, &req, state(), now_unix());
         write_frame(stream, &encode_response(&resp))?;
     }
 }
@@ -815,14 +892,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn client_rejects_written_more_than_sent() {
+        use std::os::unix::net::UnixStream;
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            // Hello উত্তর, তারপর Write এ পাঠানোর বেশি Written।
+            let _ = read_frame(&mut server_stream).unwrap();
+            write_frame(
+                &mut server_stream,
+                &encode_response(&Response::Hello {
+                    version: PROTOCOL_VERSION,
+                    state: AppState::Ready,
+                }),
+            )
+            .unwrap();
+            let _ = read_frame(&mut server_stream).unwrap();
+            write_frame(
+                &mut server_stream,
+                &encode_response(&Response::Written(999)),
+            )
+            .unwrap();
+        });
+        let mut client = IpcClient::connect(client_stream).unwrap();
+        assert_eq!(client.write("/a.txt", 0, b"hi"), Err(VfsError::Io));
+        assert!(client.disconnected());
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn client_and_server_over_socket() {
         use std::os::unix::net::UnixStream;
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             let mut vfs = Vfs::new(DriveIndex::new(), MemoryStore::default());
-            serve(&mut vfs, &mut server_stream, AppState::Ready, || {
-                1_700_000_000
-            })
+            serve(
+                &mut vfs,
+                &mut server_stream,
+                || AppState::Ready,
+                || 1_700_000_000,
+            )
         });
         let mut client = IpcClient::connect(client_stream).unwrap();
         assert_eq!(client.state, AppState::Ready);
