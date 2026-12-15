@@ -71,6 +71,27 @@ pub enum TelegramError {
     MessageNotFound,
     #[error("message এ document নেই")]
     NoDocument,
+    #[error("download আটকে গেছে, {0} second ধরে কোনো সাড়া নেই, আবার চেষ্টা করুন")]
+    DownloadTimeout(u64),
+}
+
+/// Part download এ একটা chunk এর জন্য সর্বোচ্চ অপেক্ষা।
+/// Connection ঝুলে গেলে worker চিরদিন আটকে থাকত, error ও
+/// আসত না। Chunk সাধারণত 512KiB, 180 second মানে গতি
+/// প্রায় 3KiB/s এর নিচে, সেটা মৃত connection ধরেই error
+/// ফেরত, উপরের স্তর আবার চেষ্টা করবে। Flood wait এর লম্বা
+/// ঘুমও এতে কাটতে পারে, তখনও error দেখিয়ে পরে retry ই
+/// ভালো, ঘণ্টার পর ঘণ্টা নীরব ঝুলে থাকার চেয়ে।
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn with_download_timeout<T>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(TelegramError::DownloadTimeout(limit.as_secs())),
+    }
 }
 
 pub type Result<T> = std::result::Result<T, TelegramError>;
@@ -1128,10 +1149,13 @@ impl TelegramAdapter {
         message_id: i64,
         writer: &mut W,
     ) -> Result<u64> {
-        let messages = self
-            .client
-            .get_messages_by_id(channel.peer, &[valid_message_id(message_id)?])
-            .await?;
+        let messages = with_download_timeout(DOWNLOAD_IDLE_TIMEOUT, async {
+            self.client
+                .get_messages_by_id(channel.peer, &[valid_message_id(message_id)?])
+                .await
+                .map_err(TelegramError::from)
+        })
+        .await?;
         let message = messages
             .into_iter()
             .next()
@@ -1140,7 +1164,11 @@ impl TelegramAdapter {
         let media = message.media().ok_or(TelegramError::NoDocument)?;
         let mut download = self.client.iter_download(&media);
         let mut total = 0u64;
-        while let Some(chunk) = download.next().await? {
+        while let Some(chunk) = with_download_timeout(DOWNLOAD_IDLE_TIMEOUT, async {
+            download.next().await.map_err(TelegramError::from)
+        })
+        .await?
+        {
             total += chunk.len() as u64;
             if total > MAX_PART_BYTES {
                 return Err(TelegramError::PartTooLarge(total));
@@ -2073,6 +2101,41 @@ mod tests {
             policy.should_retry(&ctx),
             ControlFlow::Continue(Duration::from_secs(3600))
         );
+    }
+
+    #[test]
+    fn flood_policy_zero_wait_breaks_instead_of_tight_loop() {
+        let policy = FloodWaitPolicy::default();
+        for value in [Some(0), Some(6 * 3600 + 1), None] {
+            let ctx = RetryContext {
+                fail_count: NonZeroU32::new(1).unwrap(),
+                slept_so_far: Duration::ZERO,
+                error: InvocationError::Rpc(RpcError {
+                    code: 420,
+                    name: "FLOOD_WAIT".into(),
+                    value,
+                    caused_by: None,
+                }),
+            };
+            assert_eq!(policy.should_retry(&ctx), ControlFlow::Break(()));
+        }
+    }
+
+    #[test]
+    fn download_timeout_fires_on_stalled_chunk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let stalled = runtime.block_on(with_download_timeout(
+            Duration::from_millis(20),
+            std::future::pending::<Result<u64>>(),
+        ));
+        assert!(matches!(stalled, Err(TelegramError::DownloadTimeout(_))));
+        let ready = runtime.block_on(with_download_timeout(Duration::from_secs(5), async {
+            Ok::<u64, TelegramError>(7)
+        }));
+        assert_eq!(ready.unwrap(), 7);
     }
 
     #[test]
