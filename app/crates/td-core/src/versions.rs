@@ -39,7 +39,9 @@ pub fn check_duplicate(
     total_plaintext_len: u64,
 ) -> DuplicateDecision {
     for file in index.files.values() {
-        if file.trashed {
+        // অসম্পূর্ণ file (part হারানো) duplicate নয়: ওটা নামানো
+        // যায় না, আবার তোলার পথ আটকে দিলে content ফিরত না।
+        if file.trashed || !file.missing_parts.is_empty() {
             continue;
         }
         if &file.manifest.plaintext_blake3 == plaintext_blake3
@@ -52,7 +54,8 @@ pub fn check_duplicate(
         }
     }
     for file in index.files.values() {
-        if !file.trashed && &file.folder == folder && file.name == name {
+        if !file.trashed && &file.folder == folder && crate::index::names_collide(&file.name, name)
+        {
             return DuplicateDecision::NameConflict { file_id: file.id };
         }
     }
@@ -138,10 +141,22 @@ impl VersionStore {
         restored.manifest = version.manifest.clone();
         restored.wrapped_file_key = version.wrapped_file_key.clone();
         restored.part_addresses = version.part_addresses.clone();
-        restored.revision = current.revision + 1;
-        restored.trashed = false;
-        restored.trashed_unix = None;
-        restored.missing_parts = Vec::new();
+        restored.revision = current.revision.saturating_add(1);
+        // Trash অবস্থা বর্তমানেরটাই: version ফেরানো মানেই file
+        // trash থেকে বেরিয়ে আসা নয়।
+        restored.trashed = current.trashed;
+        restored.trashed_unix = current.trashed_unix;
+        // ঠিকানা না থাকা part missing হিসেবেই থাকবে, সম্পূর্ণ
+        // বলে ভান নয়।
+        let addressed: std::collections::BTreeSet<u32> =
+            version.part_addresses.iter().map(|(i, _)| *i).collect();
+        restored.missing_parts = version
+            .manifest
+            .parts
+            .iter()
+            .map(|part| part.index)
+            .filter(|index| !addressed.contains(index))
+            .collect();
         Some(restored)
     }
 
@@ -159,7 +174,7 @@ impl VersionStore {
     /// সব ইতিহাস হারিয়ে না যায়। যেগুলো গেল তাদের part মোছার
     /// সিদ্ধান্ত caller এর, এখানে শুধু হিসাব থেকে সরানো।
     pub fn prune(&mut self, now_unix: i64, keep_days: i64, keep_at_least: usize) -> usize {
-        let cutoff = now_unix - keep_days * 86_400;
+        let cutoff = now_unix.saturating_sub(keep_days.max(0).saturating_mul(86_400));
         let mut removed = 0;
         for list in self.versions.values_mut() {
             // নতুন আগে সাজিয়ে কোনগুলো থাকবে ঠিক করা।
@@ -237,12 +252,33 @@ pub enum ConflictChoice {
 /// "report (Phone থেকে).docx" ধাঁচের, যাতে কোনটা কোথা থেকে
 /// এলো বোঝা যায়।
 pub fn conflict_copy_name(name: &str, device_name: &str) -> String {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => {
-            format!("{} ({} থেকে){}", &name[..dot], device_name, &name[dot..])
-        }
-        _ => format!("{name} ({device_name} থেকে)"),
+    // Device নামে অবৈধ অক্ষর থাকলে বাদ, নইলে তৈরি নামটাই
+    // validate_name এ আটকে যেত।
+    let device: String = device_name
+        .chars()
+        .filter(|c| {
+            (*c as u32) >= 0x20
+                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let device: String = device.trim().chars().take(64).collect();
+    let device = device.trim();
+    let device = if device.is_empty() {
+        "অন্য device"
+    } else {
+        device
+    };
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let suffix = format!(" ({device} থেকে){ext}");
+    // 255 UTF-16 unit সীমা: দরকার হলে stem ছোট করে।
+    let mut stem = stem.to_string();
+    while stem.encode_utf16().count() + suffix.encode_utf16().count() > 255 && !stem.is_empty() {
+        stem.pop();
     }
+    format!("{stem}{suffix}")
 }
 
 #[cfg(test)]

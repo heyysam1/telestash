@@ -68,10 +68,13 @@ fn days_from_civil(date: Date) -> i64 {
 
 /// Unix second কে স্থানীয় তারিখে ভাঙা।
 pub fn date_of(unix: i64, tz_offset_secs: i64) -> Date {
-    civil_from_days((unix + tz_offset_secs).div_euclid(SECS_PER_DAY))
+    civil_from_days(unix.saturating_add(tz_offset_secs).div_euclid(SECS_PER_DAY))
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
+    if !(1..=12).contains(&month) {
+        return 0;
+    }
     let first = days_from_civil(Date {
         year,
         month,
@@ -254,7 +257,8 @@ pub fn encode_log(entries: &[LogEntry]) -> Vec<u8> {
 pub fn decode_log(bytes: &[u8]) -> Option<Vec<LogEntry>> {
     let mut pos = 0usize;
     fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
-        let slice = bytes.get(*pos..*pos + n)?;
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
         *pos += n;
         Some(slice)
     }
@@ -329,7 +333,7 @@ pub struct DayTotal {
 impl DayTotal {
     pub fn total(&self, filter: ActivityFilter) -> u64 {
         match filter {
-            ActivityFilter::All => self.uploaded + self.downloaded,
+            ActivityFilter::All => self.uploaded.saturating_add(self.downloaded),
             ActivityFilter::Uploads => self.uploaded,
             ActivityFilter::Downloads => self.downloaded,
         }
@@ -380,13 +384,19 @@ pub fn month_activity(
         }
         let slot = &mut days[(date.day - 1) as usize];
         match entry.kind {
-            LogKind::Upload => slot.uploaded += entry.bytes,
-            LogKind::Download => slot.downloaded += entry.bytes,
+            LogKind::Upload => slot.uploaded = slot.uploaded.saturating_add(entry.bytes),
+            LogKind::Download => slot.downloaded = slot.downloaded.saturating_add(entry.bytes),
             _ => {}
         }
     }
-    let uploaded = days.iter().map(|d| d.uploaded).sum();
-    let downloaded = days.iter().map(|d| d.downloaded).sum();
+    let uploaded = days
+        .iter()
+        .map(|d| d.uploaded)
+        .fold(0u64, u64::saturating_add);
+    let downloaded = days
+        .iter()
+        .map(|d| d.downloaded)
+        .fold(0u64, u64::saturating_add);
     let busiest_day = days
         .iter()
         .copied()
@@ -438,8 +448,8 @@ pub fn day_activity(
             continue;
         }
         match entry.kind {
-            LogKind::Upload => total.uploaded += entry.bytes,
-            LogKind::Download => total.downloaded += entry.bytes,
+            LogKind::Upload => total.uploaded = total.uploaded.saturating_add(entry.bytes),
+            LogKind::Download => total.downloaded = total.downloaded.saturating_add(entry.bytes),
             _ => {}
         }
     }
@@ -455,8 +465,8 @@ pub fn totals_by_device(entries: &[LogEntry]) -> BTreeMap<DeviceId, (u64, u64)> 
         }
         let slot = totals.entry(entry.device_id).or_default();
         match entry.kind {
-            LogKind::Upload => slot.0 += entry.bytes,
-            LogKind::Download => slot.1 += entry.bytes,
+            LogKind::Upload => slot.0 = slot.0.saturating_add(entry.bytes),
+            LogKind::Download => slot.1 = slot.1.saturating_add(entry.bytes),
             _ => {}
         }
     }
@@ -515,13 +525,20 @@ pub fn storage_stats(
         ..Default::default()
     };
     for file in index.files.values() {
-        let stored: u64 = file.manifest.parts.iter().map(|p| p.ciphertext_len).sum();
+        let stored: u64 = file
+            .manifest
+            .parts
+            .iter()
+            .map(|p| p.ciphertext_len)
+            .fold(0u64, u64::saturating_add);
         if file.trashed {
-            stats.trash_bytes += stored;
+            stats.trash_bytes = stats.trash_bytes.saturating_add(stored);
             stats.trash_count += 1;
         } else {
             stats.file_count += 1;
-            stats.total_file_bytes += file.manifest.total_plaintext_len;
+            stats.total_file_bytes = stats
+                .total_file_bytes
+                .saturating_add(file.manifest.total_plaintext_len);
         }
     }
     stats.folder_count = index

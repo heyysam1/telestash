@@ -98,7 +98,12 @@ impl RecoveryCodeSet {
         let mut entries = Vec::with_capacity(CODES_PER_LIST);
         let mut codes = Vec::with_capacity(CODES_PER_LIST);
         for _ in 0..CODES_PER_LIST {
-            let code = generate_code();
+            // একই code দুবার এলে একটা ব্যবহারে অন্যটাও Used
+            // বলে ধরা পড়ত, তাই তালিকার ভিতরে duplicate নয়।
+            let mut code = generate_code();
+            while codes.contains(&code) {
+                code = generate_code();
+            }
             let wrapped = wrap_master_key(code.as_bytes(), dmk, kdf)?;
             entries.push(RecoveryEntry {
                 wrapped,
@@ -117,13 +122,20 @@ impl RecoveryCodeSet {
     /// দ্বিতীয়বার আর চলবে না। ভুল code এ কোনো entry বদলায় না।
     pub fn redeem(&mut self, input: &str) -> Result<MasterKey> {
         let code = normalize_code(input);
-        for entry in &mut self.entries {
-            if let Ok(dmk) = unwrap_master_key(code.as_bytes(), &entry.wrapped) {
-                if entry.used {
-                    return Err(Error::RecoveryCodeUsed);
+        // আগে ব্যবহার না হওয়া code গুলো, তারপর Used গুলো শুধু
+        // "আগেই ব্যবহার হয়েছে" বলার জন্য।
+        for pass_used in [false, true] {
+            for entry in &mut self.entries {
+                if entry.used != pass_used {
+                    continue;
                 }
-                entry.used = true;
-                return Ok(dmk);
+                if let Ok(dmk) = unwrap_master_key(code.as_bytes(), &entry.wrapped) {
+                    if entry.used {
+                        return Err(Error::RecoveryCodeUsed);
+                    }
+                    entry.used = true;
+                    return Ok(dmk);
+                }
             }
         }
         Err(Error::RecoveryCodeNotFound)
@@ -144,6 +156,9 @@ impl RecoveryCodeSet {
 
     /// নতুন একটা code যোগ করা, code টা একবার দেখানোর জন্য ফেরত।
     pub fn add_code(&mut self, dmk: &MasterKey, kdf: KdfParams) -> Result<String> {
+        if self.entries.len() >= 64 {
+            return Err(Error::Malformed("too many recovery codes"));
+        }
         let code = generate_code();
         let wrapped = wrap_master_key(code.as_bytes(), dmk, kdf)?;
         self.entries.push(RecoveryEntry {

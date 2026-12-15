@@ -83,7 +83,7 @@ impl UploadJob {
         if self.parts_total == 0 {
             return if self.state == JobState::Done { 100 } else { 0 };
         }
-        (self.parts_done.len() as u64 * 100 / self.parts_total as u64) as u32
+        ((self.parts_done.len() as u64 * 100 / self.parts_total as u64).min(100)) as u32
     }
 
     /// পরের কোন part টা তুলতে হবে, সব উঠে গেলে None।
@@ -107,8 +107,9 @@ impl UploadQueue {
         Self::default()
     }
 
-    /// নতুন job যোগ। একই file এর অসমাপ্ত job আগেই থাকলে নতুন
-    /// করে যোগ হবে না, পুরনোটার id ফিরবে (duplicate আটকানো)।
+    /// নতুন job যোগ। একই file এর অসমাপ্ত job (Failed সহ) আগেই
+    /// থাকলে নতুন করে যোগ হবে না, পুরনোটার id ফিরবে। Failed
+    /// বাদ দিলে retry আর নতুন job একই file দুবার তুলত।
     pub fn enqueue(
         &mut self,
         file_id: FileId,
@@ -120,20 +121,18 @@ impl UploadQueue {
         if let Some(existing) = self
             .jobs
             .iter()
-            .find(|j| j.file_id == file_id && !j.is_finished() && j.state != JobState::Failed)
+            .find(|j| j.file_id == file_id && !j.is_finished())
         {
             return existing.id;
         }
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
-        self.jobs.push(UploadJob::new(
-            id,
-            file_id,
-            name,
-            total_bytes,
-            parts_total,
-            now_unix,
-        ));
+        let mut job = UploadJob::new(id, file_id, name, total_bytes, parts_total, now_unix);
+        if parts_total == 0 {
+            // Part নেই মানে কাজই নেই, queue তে আটকে থাকবে না।
+            job.state = JobState::Done;
+        }
+        self.jobs.push(job);
         id
     }
 
@@ -159,7 +158,7 @@ impl UploadQueue {
             .iter()
             .find(|j| match j.state {
                 JobState::Queued => true,
-                JobState::WaitingRetry => j.next_retry_unix.is_some_and(|t| now_unix >= t),
+                JobState::WaitingRetry => j.next_retry_unix.is_none_or(|t| now_unix >= t),
                 _ => false,
             })
             .map(|j| j.id)
@@ -233,8 +232,13 @@ impl UploadQueue {
     /// চলে যাওয়াও এই পথেই আসে, ফিরলে সময় হলে নিজে শুরু হবে।
     pub fn mark_failed(&mut self, id: u64, now_unix: i64, error: String) -> bool {
         match self.job_mut(id) {
-            Some(job) if !job.is_finished() => {
-                job.attempts += 1;
+            Some(job)
+                if matches!(
+                    job.state,
+                    JobState::Queued | JobState::Active | JobState::WaitingRetry
+                ) =>
+            {
+                job.attempts = job.attempts.saturating_add(1);
                 job.last_error = Some(error);
                 if job.attempts > MAX_AUTO_RETRIES {
                     job.state = JobState::Failed;
@@ -242,7 +246,7 @@ impl UploadQueue {
                 } else {
                     let wait = (RETRY_BASE_SECS << (job.attempts - 1).min(20)).min(RETRY_MAX_SECS);
                     job.state = JobState::WaitingRetry;
-                    job.next_retry_unix = Some(now_unix + wait);
+                    job.next_retry_unix = Some(now_unix.saturating_add(wait));
                 }
                 true
             }
@@ -360,7 +364,8 @@ impl UploadQueue {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
-            let slice = bytes.get(*pos..*pos + n)?;
+            let end = pos.checked_add(n)?;
+            let slice = bytes.get(*pos..end)?;
             *pos += n;
             Some(slice)
         }
@@ -435,6 +440,47 @@ impl UploadQueue {
         if pos != bytes.len() {
             return None;
         }
+        // নষ্ট/অর্ধেক লেখা queue ফাইলে duplicate id থাকলে পরের
+        // enqueue পুরনো id আবার দিয়ে দুটো job গুলিয়ে ফেলত।
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_unfinished_files = BTreeSet::new();
+        let mut max_id = 0u64;
+        for job in &mut jobs {
+            if job.id == 0 || !seen_ids.insert(job.id) {
+                return None;
+            }
+            if !job.is_finished() && !seen_unfinished_files.insert(job.file_id) {
+                return None;
+            }
+            max_id = max_id.max(job.id);
+            // অবস্থা নিজের সাথে মেলানো: retry সময় ছাড়া
+            // WaitingRetry আটকে থাকত, সব part ওঠা job Queued
+            // থাকলে আবার উঠত।
+            if job.state == JobState::WaitingRetry && job.next_retry_unix.is_none() {
+                job.state = JobState::Queued;
+            }
+            if job.parts_total > 0
+                && job.parts_done.len() as u32 >= job.parts_total
+                && !job.is_finished()
+                && job.state != JobState::Failed
+            {
+                job.state = JobState::Done;
+                job.next_retry_unix = None;
+            }
+            if job.state == JobState::Done && (job.parts_done.len() as u32) < job.parts_total {
+                // Done বলে দাবি অথচ part বাকি: আবার সারিতে,
+                // বাকি part উঠবে, file হারাবে না।
+                job.state = JobState::Queued;
+            }
+        }
+        // অবস্থা মেলানোর পরও একই file এর দুটো অসমাপ্ত job নয়।
+        let mut unfinished = BTreeSet::new();
+        for job in &jobs {
+            if !job.is_finished() && !unfinished.insert(job.file_id) {
+                return None;
+            }
+        }
+        let next_id = next_id.max(max_id);
         Some(Self {
             jobs,
             next_id,
@@ -543,6 +589,24 @@ mod tests {
         assert_eq!(restored.next_ready(500), Some(a));
         assert_eq!(UploadQueue::decode(&[1, 2, 3]), None);
         assert_eq!(UploadQueue::decode(&[]), None);
+    }
+
+    #[test]
+    fn failed_job_is_not_duplicated_by_enqueue() {
+        let mut queue = UploadQueue::new();
+        let id = queue.enqueue([1; 16], "a.bin".into(), 10, 2, 0);
+        queue.mark_active(id);
+        for i in 0..=MAX_AUTO_RETRIES {
+            queue.mark_failed(id, i as i64 * 10_000, "fail".into());
+            if queue.job(id).unwrap().state == JobState::WaitingRetry {
+                queue.mark_active(id);
+            }
+        }
+        assert_eq!(queue.job(id).unwrap().state, JobState::Failed);
+        // আবার enqueue করলে নতুন job নয়, পুরনোটাই retry হবে।
+        assert_eq!(queue.enqueue([1; 16], "a.bin".into(), 10, 2, 99), id);
+        assert_eq!(queue.jobs.len(), 1);
+        assert!(queue.retry_job(id));
     }
 
     #[test]

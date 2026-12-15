@@ -48,14 +48,102 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// সব part hash মিলিয়ে একটা root hash। Snapshot বা caption এ
-    /// শুধু এটা রাখলেই পুরো manifest বদলানো ধরা পড়ে।
+    /// সব part এর hash পরপর মিলিয়ে একটা root hash। শুধু part
+    /// hash গুলোই এতে বাঁধা, manifest এর বাকি field নয়।
     pub fn merkle_root(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         for part in &self.parts {
             hasher.update(&part.blake3);
         }
         *hasher.finalize().as_bytes()
+    }
+
+    /// সম্পূর্ণ manifest এর গঠন যাচাই: `split_and_encrypt` যা
+    /// বানাতে পারে শুধু তাই বৈধ। Snapshot/journal/caption থেকে
+    /// পড়া manifest এটা পেরোলেই ব্যবহার হবে, নইলে নষ্ট বা ভুয়া
+    /// হিসাব (chunk_size 0, ফাঁকা part তালিকা, এলোমেলো নম্বর,
+    /// মাপে না মেলা ciphertext_len) পরে গিয়ে panic বা ভুল
+    /// download ঘটাতে পারত।
+    pub fn validate(&self) -> Result<()> {
+        let bad = |msg: &'static str| Err(Error::Malformed(msg));
+        if self.chunk_size == 0 || self.chunk_size > 64 * 1024 * 1024 {
+            return bad("chunk size out of range");
+        }
+        if self.part_size == 0 {
+            return bad("part size is zero");
+        }
+        if self.parts.is_empty() {
+            return bad("manifest has no parts");
+        }
+        let chunk = self.chunk_size as u64;
+        // খালি file এও একটা খালি শেষ chunk থাকে।
+        let total_chunks: u64 = if self.total_plaintext_len == 0 {
+            1
+        } else {
+            self.total_plaintext_len.div_ceil(chunk)
+        };
+        if total_chunks > u32::MAX as u64 {
+            return bad("too many chunks");
+        }
+        let last_chunk_plain = if self.total_plaintext_len == 0 {
+            0
+        } else {
+            self.total_plaintext_len - (total_chunks - 1) * chunk
+        };
+        let mut expected_first: u64 = 0;
+        for (position, part) in self.parts.iter().enumerate() {
+            if part.index as usize != position {
+                return bad("part indexes are not sequential");
+            }
+            if part.chunk_count == 0 {
+                return bad("part has no chunks");
+            }
+            if part.first_chunk as u64 != expected_first {
+                return bad("part chunk numbering is not contiguous");
+            }
+            let part_end_chunk = expected_first + part.chunk_count as u64;
+            if part_end_chunk > total_chunks {
+                return bad("part chunks exceed file size");
+            }
+            // এই part এর plaintext: সব chunk পূর্ণ মাপের, শুধু
+            // file এর একদম শেষ chunk টা ছোট হতে পারে। Chunk ধরে
+            // loop নয়: ভুয়া manifest এ chunk_count বিশাল বসালে
+            // validate নিজেই আটকে যেত (DoS), হিসাবটা অঙ্কেই হয়।
+            let full_chunks = if part_end_chunk == total_chunks {
+                part.chunk_count as u64 - 1
+            } else {
+                part.chunk_count as u64
+            };
+            let part_plain = full_chunks
+                .checked_mul(chunk)
+                .and_then(|v| {
+                    v.checked_add(if part_end_chunk == total_chunks {
+                        last_chunk_plain
+                    } else {
+                        0
+                    })
+                })
+                .ok_or(Error::Malformed("part plaintext size overflow"))?;
+            let expected_len = part_plain
+                .checked_add(part.chunk_count as u64 * (4 + TAG_LEN as u64))
+                .ok_or(Error::Malformed("part ciphertext size overflow"))?;
+            if part.ciphertext_len != expected_len {
+                return bad("part ciphertext length does not match manifest");
+            }
+            // শেষ part ছাড়া প্রতিটা part part_size পেরিয়েই থামে,
+            // আর এক chunk এর বেশি পেরোতে পারে না।
+            if position + 1 < self.parts.len()
+                && (part_plain < self.part_size
+                    || part_plain >= self.part_size.saturating_add(chunk))
+            {
+                return bad("part plaintext size does not match part size");
+            }
+            expected_first = part_end_chunk;
+        }
+        if expected_first != total_chunks {
+            return bad("manifest chunks do not cover the file");
+        }
+        Ok(())
     }
 }
 
@@ -87,8 +175,9 @@ pub fn split_and_encrypt<R: Read>(
     chunk_size: usize,
     mut sink: impl FnMut(&PartMeta, &[u8]) -> Result<()>,
 ) -> Result<Manifest> {
-    assert!(part_size > 0, "part_size must be positive");
-    assert!(chunk_size > 0, "chunk_size must be positive");
+    if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 {
+        return Err(Error::Malformed("part/chunk size out of range"));
+    }
     let cipher = ChunkCipher::new(file_key, file_id);
     let mut whole_hash = blake3::Hasher::new();
     let mut parts: Vec<PartMeta> = Vec::new();
@@ -113,17 +202,24 @@ pub fn split_and_encrypt<R: Read>(
         let is_last = next.is_empty();
 
         whole_hash.update(&current);
-        total += current.len() as u64;
+        total = total
+            .checked_add(current.len() as u64)
+            .ok_or(Error::Malformed("file too large"))?;
         let ciphertext = cipher.encrypt_chunk(chunk_index, is_last, &current);
         part_buf.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
         part_buf.extend_from_slice(&ciphertext);
         part_plain += current.len() as u64;
-        part_chunks += 1;
-        chunk_index += 1;
+        part_chunks = part_chunks
+            .checked_add(1)
+            .ok_or(Error::Malformed("too many chunks in part"))?;
+        chunk_index = chunk_index
+            .checked_add(1)
+            .ok_or(Error::Malformed("too many chunks"))?;
 
         if is_last || part_plain >= part_size {
             let meta = PartMeta {
-                index: parts.len() as u32,
+                index: u32::try_from(parts.len())
+                    .map_err(|_| Error::Malformed("too many parts"))?,
                 ciphertext_len: part_buf.len() as u64,
                 blake3: *blake3::hash(&part_buf).as_bytes(),
                 first_chunk: part_first_chunk,
@@ -170,34 +266,47 @@ pub fn verify_part(meta: &PartMeta, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Part গুলো জোড়া লাগিয়ে decrypt করে writer এ লেখা।
-///
-/// Part যেকোনো ক্রমে আসতে পারে, index দিয়ে সাজানো হয়। কোনো part
-/// missing, duplicate, checksum ভুল বা শেষে পুরো file এর hash না
-/// মিললে error ফিরবে। Error হলে writer এ আংশিক data থাকতে পারে,
-/// তাই আসল কাজে writer হবে অস্থায়ী file, সফল হলেই atomic rename
-/// করে আসল জায়গায় বসবে (PLAN.md র নিয়ম)।
-pub fn reassemble_and_decrypt<W: Write>(
-    manifest: &Manifest,
-    file_key: &FileKey,
-    parts: &HashMap<u32, Vec<u8>>,
-    mut writer: W,
-) -> Result<u64> {
-    let cipher = ChunkCipher::with_prefix(file_key, manifest.file_id, manifest.nonce_prefix);
-    let total_chunks: u32 = manifest.parts.iter().map(|p| p.chunk_count).sum();
-    let mut whole_hash = blake3::Hasher::new();
-    let mut written: u64 = 0;
-    let mut expected_chunk: u32 = 0;
+/// Part ধরে ধরে decrypt করা, পুরো file RAM এ না তুলে। Download
+/// এর আসল পথ এটা: একটা part নামাও, যাচাই করে লেখো, পরেরটা।
+/// Part ক্রম অনুযায়ী দিতে হবে (0, 1, 2, ...), শেষে `finish`
+/// পুরো file এর hash মেলায়। Error হলে writer এ আংশিক data
+/// থাকতে পারে, তাই আসল কাজে writer হবে অস্থায়ী file, সফল
+/// হলেই atomic rename করে আসল জায়গায় বসবে (PLAN.md র নিয়ম)।
+pub struct PartDecryptor<'a> {
+    manifest: &'a Manifest,
+    cipher: ChunkCipher,
+    total_chunks: u32,
+    next_part: usize,
+    whole_hash: blake3::Hasher,
+    written: u64,
+}
 
-    for meta in &manifest.parts {
-        let data = parts
-            .get(&meta.index)
-            .ok_or(Error::MissingPart { index: meta.index })?;
+impl<'a> PartDecryptor<'a> {
+    pub fn new(manifest: &'a Manifest, file_key: &FileKey) -> Result<Self> {
+        manifest.validate()?;
+        let total_chunks = manifest
+            .parts
+            .iter()
+            .try_fold(0u32, |acc, p| acc.checked_add(p.chunk_count))
+            .ok_or(Error::Malformed("too many chunks"))?;
+        Ok(Self {
+            manifest,
+            cipher: ChunkCipher::with_prefix(file_key, manifest.file_id, manifest.nonce_prefix),
+            total_chunks,
+            next_part: 0,
+            whole_hash: blake3::Hasher::new(),
+            written: 0,
+        })
+    }
+
+    /// পরের part টা যাচাই করে decrypt করে writer এ লেখা।
+    pub fn decrypt_part<W: Write>(&mut self, data: &[u8], writer: &mut W) -> Result<()> {
+        let meta = self
+            .manifest
+            .parts
+            .get(self.next_part)
+            .ok_or(Error::Malformed("more parts than the manifest has"))?;
         verify_part(meta, data)?;
-        if meta.first_chunk != expected_chunk {
-            return Err(Error::Malformed("part chunk numbering is not contiguous"));
-        }
-
         let mut offset = 0usize;
         for i in 0..meta.chunk_count {
             if offset + 4 > data.len() {
@@ -205,33 +314,121 @@ pub fn reassemble_and_decrypt<W: Write>(
             }
             let len = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
             offset += 4;
-            if offset + len > data.len() {
+            if offset.checked_add(len).is_none_or(|end| end > data.len()) {
                 return Err(Error::Malformed("truncated chunk record body"));
             }
-            if len < TAG_LEN || len > manifest.chunk_size as usize + TAG_LEN {
+            if len < TAG_LEN || len > self.manifest.chunk_size as usize + TAG_LEN {
                 return Err(Error::Malformed("chunk length out of range"));
             }
             let chunk_index = meta.first_chunk + i;
-            let is_last = chunk_index + 1 == total_chunks;
-            let plain = cipher.decrypt_chunk(chunk_index, is_last, &data[offset..offset + len])?;
+            let is_last = chunk_index + 1 == self.total_chunks;
+            let plain =
+                self.cipher
+                    .decrypt_chunk(chunk_index, is_last, &data[offset..offset + len])?;
             offset += len;
-            whole_hash.update(&plain);
+            self.whole_hash.update(&plain);
             writer.write_all(&plain)?;
-            written += plain.len() as u64;
-            expected_chunk += 1;
+            self.written += plain.len() as u64;
         }
         if offset != data.len() {
             return Err(Error::Malformed("trailing bytes in part"));
         }
+        self.next_part += 1;
+        Ok(())
     }
 
-    if written != manifest.total_plaintext_len
-        || whole_hash.finalize().as_bytes() != &manifest.plaintext_blake3
-    {
-        return Err(Error::FileChecksum);
+    /// Part reader থেকে টুকরো ধরে decrypt, পুরো part RAM এ
+    /// নয়। Chunk এর AEAD tag প্রতিটা টুকরো যাচাই করে, part
+    /// এর hash আর মাপ শেষে মেলানো হয়, পুরো file এর hash
+    /// finish এ। মাঝপথে ভুল হলে writer এ আধা লেখা থাকতে
+    /// পারে, caller অস্থায়ী file এ লিখে সফল হলেই rename করবে।
+    pub fn decrypt_part_reader<R: Read, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<()> {
+        let meta = self
+            .manifest
+            .parts
+            .get(self.next_part)
+            .cloned()
+            .ok_or(Error::Malformed("more parts than the manifest has"))?;
+        let mut part_hash = blake3::Hasher::new();
+        let mut total_read = 0u64;
+        for i in 0..meta.chunk_count {
+            let mut header = [0u8; 4];
+            reader.read_exact(&mut header)?;
+            part_hash.update(&header);
+            total_read += 4;
+            let len = u32::from_be_bytes(header) as usize;
+            if len < TAG_LEN || len > self.manifest.chunk_size as usize + TAG_LEN {
+                return Err(Error::Malformed("chunk length out of range"));
+            }
+            let mut record = vec![0u8; len];
+            reader.read_exact(&mut record)?;
+            part_hash.update(&record);
+            total_read += len as u64;
+            let chunk_index = meta.first_chunk + i;
+            let is_last = chunk_index + 1 == self.total_chunks;
+            let plain = self.cipher.decrypt_chunk(chunk_index, is_last, &record)?;
+            self.whole_hash.update(&plain);
+            writer.write_all(&plain)?;
+            self.written += plain.len() as u64;
+        }
+        // বাড়তি byte থাকলে সেটা এই part এর নয়।
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(Error::Malformed("trailing bytes in part"));
+        }
+        if total_read != meta.ciphertext_len || part_hash.finalize().as_bytes() != &meta.blake3 {
+            return Err(Error::PartChecksum { index: meta.index });
+        }
+        self.next_part += 1;
+        Ok(())
     }
-    writer.flush()?;
-    Ok(written)
+
+    /// সব part এসেছে কিনা আর পুরো file এর hash মিলল কিনা।
+    pub fn finish<W: Write>(self, writer: &mut W) -> Result<u64> {
+        if self.next_part != self.manifest.parts.len() {
+            return Err(Error::MissingPart {
+                index: self.next_part as u32,
+            });
+        }
+        if self.written != self.manifest.total_plaintext_len
+            || self.whole_hash.finalize().as_bytes() != &self.manifest.plaintext_blake3
+        {
+            return Err(Error::FileChecksum);
+        }
+        writer.flush()?;
+        Ok(self.written)
+    }
+}
+
+/// Part গুলো জোড়া লাগিয়ে decrypt করে writer এ লেখা।
+///
+/// Part যেকোনো ক্রমে আসতে পারে, index দিয়ে সাজানো হয়। কোনো part
+/// missing, বাড়তি part, checksum ভুল বা শেষে পুরো file এর hash
+/// না মিললে error ফিরবে।
+pub fn reassemble_and_decrypt<W: Write>(
+    manifest: &Manifest,
+    file_key: &FileKey,
+    parts: &HashMap<u32, Vec<u8>>,
+    mut writer: W,
+) -> Result<u64> {
+    let mut decryptor = PartDecryptor::new(manifest, file_key)?;
+    if parts
+        .keys()
+        .any(|index| *index as usize >= manifest.parts.len())
+    {
+        return Err(Error::Malformed("extra part not in the manifest"));
+    }
+    for meta in &manifest.parts {
+        let data = parts
+            .get(&meta.index)
+            .ok_or(Error::MissingPart { index: meta.index })?;
+        decryptor.decrypt_part(data, &mut writer)?;
+    }
+    decryptor.finish(&mut writer)
 }
 
 /// Default মাপে split করা, আসল কাজের জন্য।
@@ -347,6 +544,70 @@ mod tests {
         let wrong = FileKey::generate();
         let mut out = Vec::new();
         assert!(reassemble_and_decrypt(&manifest, &wrong, &parts, &mut out).is_err());
+    }
+
+    #[test]
+    fn streaming_decryptor_and_manifest_validation() {
+        let data = vec![7u8; 5000];
+        let (manifest, parts, fk) = roundtrip(&data, 1024, 256);
+        manifest.validate().unwrap();
+        let mut decryptor = PartDecryptor::new(&manifest, &fk).unwrap();
+        let mut out = Vec::new();
+        for meta in &manifest.parts {
+            decryptor
+                .decrypt_part(&parts[&meta.index], &mut out)
+                .unwrap();
+        }
+        assert_eq!(decryptor.finish(&mut out).unwrap(), 5000);
+        assert_eq!(out, data);
+
+        // নষ্ট manifest গঠন আগেই বাতিল, panic নয়।
+        let mut bad = manifest.clone();
+        bad.chunk_size = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = manifest.clone();
+        bad.parts.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = manifest.clone();
+        bad.parts[0].ciphertext_len += 1;
+        assert!(bad.validate().is_err());
+        let mut bad = manifest.clone();
+        bad.parts[1].first_chunk += 1;
+        assert!(bad.validate().is_err());
+        // বাড়তি part মেনে নেওয়া হবে না।
+        let mut extra = parts.clone();
+        extra.insert(99, vec![1, 2, 3]);
+        let mut out = Vec::new();
+        assert!(reassemble_and_decrypt(&manifest, &fk, &extra, &mut out).is_err());
+        // ভুল মাপে split panic নয়, error।
+        assert!(
+            split_and_encrypt(Cursor::new(vec![1u8; 10]), [1; 16], &fk, 0, 256, |_, _| Ok(
+                ()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_huge_chunk_count_without_looping() {
+        // ভুয়া manifest: chunk_count u32 এর শেষে। আগে validate
+        // chunk ধরে loop করে আটকে যেত, এখন অঙ্কেই বাতিল।
+        let manifest = Manifest {
+            file_id: [1; 16],
+            total_plaintext_len: u32::MAX as u64,
+            part_size: 512,
+            chunk_size: 1,
+            nonce_prefix: [0; 16],
+            plaintext_blake3: [0; 32],
+            parts: vec![PartMeta {
+                index: 0,
+                ciphertext_len: 20,
+                blake3: [0; 32],
+                first_chunk: 0,
+                chunk_count: u32::MAX,
+            }],
+        };
+        assert!(manifest.validate().is_err());
     }
 
     #[test]

@@ -105,6 +105,10 @@ pub struct DeviceRegistry {
     pub devices: BTreeMap<DeviceId, DeviceRecord>,
     /// Recovery Codes folder এর পরিচয়, চেনা থাকলে।
     pub recovery_folder_id: Option<FolderId>,
+    /// সরিয়ে দেওয়া device এর চিহ্ন। এটা না থাকলে সরানো device
+    /// আবার এলে নতুন device বলে ঢুকে যেত। Passphrase দিয়ে
+    /// আবার যোগ দিলে চিহ্ন সরে।
+    pub removed: BTreeSet<DeviceId>,
 }
 
 impl DeviceState {
@@ -135,7 +139,18 @@ impl DeviceRegistry {
     /// Device যুক্ত হওয়া। নতুন হলে true ফেরে, তখন অন্য device
     /// গুলোতে খবর পাঠাতে হবে। আগে থেকে থাকলে শেষ সক্রিয় সময়
     /// হালনাগাদ হয়। Blocked device আবার এলে state বদলায় না।
+    /// সরানো device এর চিহ্ন তোলা, শুধু passphrase দিয়ে আবার
+    /// যোগ দেওয়ার প্রমাণ থাকলেই caller ডাকবে। সাধারণ
+    /// register চিহ্ন মোছে না, নইলে সরানো device নিজে এলেই
+    /// নতুন বলে ঢুকে যেত।
+    pub fn allow_rejoin(&mut self, id: &DeviceId) {
+        self.removed.remove(id);
+    }
+
     pub fn register(&mut self, id: DeviceId, name: String, now_unix: i64) -> bool {
+        if self.removed.contains(&id) && !self.devices.contains_key(&id) {
+            return false;
+        }
         match self.devices.get_mut(&id) {
             Some(device) => {
                 device.last_active_unix = now_unix;
@@ -147,6 +162,12 @@ impl DeviceRegistry {
                 true
             }
         }
+    }
+
+    /// Device সরিয়ে দেওয়া, চিহ্ন সহ।
+    pub fn remove(&mut self, id: &DeviceId) -> bool {
+        self.removed.insert(*id);
+        self.devices.remove(id).is_some()
     }
 
     pub fn touch(&mut self, id: &DeviceId, now_unix: i64) {
@@ -239,7 +260,8 @@ impl DeviceRegistry {
         let mut expired = Vec::new();
         for device in self.devices.values_mut() {
             if device.state == DeviceState::Active
-                && now_unix - device.last_active_unix >= max_idle_secs
+                && max_idle_secs >= 0
+                && now_unix.saturating_sub(device.last_active_unix) >= max_idle_secs
             {
                 device.state = DeviceState::Revoked;
                 expired.push(device.id);
@@ -255,6 +277,13 @@ impl DeviceRegistry {
         let Some(device) = self.devices.get(id) else {
             return Decision::Deny(DenyReason::UnknownDevice);
         };
+        // Revoked/blocked/paused device folder এর নামও দেখবে না।
+        match device.state {
+            DeviceState::Revoked => return Decision::Deny(DenyReason::Revoked),
+            DeviceState::Blocked => return Decision::Deny(DenyReason::Blocked),
+            DeviceState::Paused => return Decision::Deny(DenyReason::Paused),
+            DeviceState::Active => {}
+        }
         if self.recovery_folder_id.as_ref() == Some(folder) && !device.recovery_codes_allowed {
             return Decision::Deny(DenyReason::RecoveryCodesHidden);
         }
@@ -301,7 +330,7 @@ impl DeviceRegistry {
                 let today = date_of(now_unix, tz_offset_secs);
                 let (up, down) =
                     device_month_bytes(entries, id, today.year, today.month, tz_offset_secs);
-                if up + down >= limit {
+                if up.saturating_add(down) >= limit {
                     return Decision::Deny(DenyReason::MonthlyLimitReached);
                 }
             }
@@ -459,6 +488,22 @@ mod tests {
         assert!(registry
             .authorize(&[2; 16], DeviceAction::View, None, &entries, NOW, DHAKA)
             .is_allowed());
+    }
+
+    #[test]
+    fn removed_device_does_not_resurrect_on_register() {
+        let mut registry = registry();
+        assert!(registry.remove(&[2; 16]));
+        // নিজে থেকে এলে নতুন device বলে ঢুকবে না।
+        assert!(!registry.register([2; 16], "Phone".into(), NOW + 10));
+        assert!(!registry.devices.contains_key(&[2; 16]));
+        assert_eq!(
+            allow(&registry, 2, DeviceAction::View),
+            Decision::Deny(DenyReason::UnknownDevice)
+        );
+        // Passphrase দিয়ে ফেরার অনুমতি পেলে তবেই।
+        registry.allow_rejoin(&[2; 16]);
+        assert!(registry.register([2; 16], "Phone".into(), NOW + 20));
     }
 
     #[test]

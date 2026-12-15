@@ -81,7 +81,26 @@ impl KdfParams {
     }
 }
 
+impl KdfParams {
+    /// বাইরে থেকে আসা (descriptor/snapshot এ রাখা) parameter যাচাই।
+    /// সীমা না থাকলে নষ্ট বা ভুয়া descriptor এ memory_kib বিশাল
+    /// বসিয়ে unlock এর সময় PC র RAM ভরে ফেলা যেত (Argon2 ওই
+    /// পরিমাণ memory চাইত)। Default 64MiB/t=3 এর অনেক উপরে পর্যন্ত
+    /// জায়গা রাখা আছে, ভবিষ্যতে শক্ত parameter বসালেও চলবে।
+    pub fn validate(&self) -> Result<()> {
+        let ok = (8 * 1024..=1024 * 1024).contains(&self.memory_kib)
+            && (1..=16).contains(&self.iterations)
+            && (1..=16).contains(&self.parallelism);
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Kdf)
+        }
+    }
+}
+
 fn derive_kek(secret: &[u8], salt: &[u8; SALT_LEN], params: KdfParams) -> Result<[u8; KEY_LEN]> {
+    params.validate()?;
     let params = Params::new(
         params.memory_kib,
         params.iterations,
@@ -91,9 +110,11 @@ fn derive_kek(secret: &[u8], salt: &[u8; SALT_LEN], params: KdfParams) -> Result
     .map_err(|_| Error::Kdf)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut kek = [0u8; KEY_LEN];
-    argon
-        .hash_password_into(secret, salt, &mut kek)
-        .map_err(|_| Error::Kdf)?;
+    if argon.hash_password_into(secret, salt, &mut kek).is_err() {
+        // ব্যর্থ হলেও আংশিক KEK memory তে থাকবে না।
+        kek.zeroize();
+        return Err(Error::Kdf);
+    }
     Ok(kek)
 }
 
@@ -115,16 +136,16 @@ pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result
     let nonce = random_bytes::<24>();
     let mut kek = derive_kek(secret, &salt, kdf)?;
     let cipher = XChaCha20Poly1305::new((&kek).into());
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &dmk.0,
-                aad: WRAP_AAD,
-            },
-        )
-        .map_err(|_| Error::Decrypt)?;
+    let ciphertext = cipher.encrypt(
+        XNonce::from_slice(&nonce),
+        Payload {
+            msg: &dmk.0,
+            aad: WRAP_AAD,
+        },
+    );
+    // Error হলেও KEK memory তে থেকে যাবে না।
     kek.zeroize();
+    let ciphertext = ciphertext.map_err(|_| Error::Decrypt)?;
     Ok(WrappedKey {
         salt,
         nonce,
@@ -135,19 +156,30 @@ pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result
 
 /// মোড়ক খোলা। ভুল passphrase হলে Error::Decrypt, data র ক্ষতি নেই।
 pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKey> {
+    // মোড়ানো DMK র ciphertext ঠিক 32 byte key + 16 byte tag।
+    // অন্য মাপ মানেই নষ্ট descriptor, Argon2 চালিয়ে সময় নষ্ট নয়।
+    if wrapped.ciphertext.len() != KEY_LEN + TAG_LEN {
+        return Err(Error::Decrypt);
+    }
     let mut kek = derive_kek(secret, &wrapped.salt, wrapped.kdf)?;
     let cipher = XChaCha20Poly1305::new((&kek).into());
-    let plain = cipher
-        .decrypt(
-            XNonce::from_slice(&wrapped.nonce),
-            Payload {
-                msg: &wrapped.ciphertext,
-                aad: WRAP_AAD,
-            },
-        )
-        .map_err(|_| Error::Decrypt)?;
+    let plain = cipher.decrypt(
+        XNonce::from_slice(&wrapped.nonce),
+        Payload {
+            msg: &wrapped.ciphertext,
+            aad: WRAP_AAD,
+        },
+    );
     kek.zeroize();
-    let key: [u8; KEY_LEN] = plain.try_into().map_err(|_| Error::Decrypt)?;
+    let mut plain = plain.map_err(|_| Error::Decrypt)?;
+    let key: [u8; KEY_LEN] = match plain.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => {
+            plain.zeroize();
+            return Err(Error::Decrypt);
+        }
+    };
+    plain.zeroize();
     Ok(MasterKey(key))
 }
 
@@ -200,8 +232,11 @@ pub fn open_with_master_key(
 }
 
 pub fn unwrap_file_key(dmk: &MasterKey, nonce: &[u8; 24], ciphertext: &[u8]) -> Result<FileKey> {
+    if ciphertext.len() != KEY_LEN + TAG_LEN {
+        return Err(Error::Decrypt);
+    }
     let cipher = XChaCha20Poly1305::new((&dmk.0).into());
-    let plain = cipher
+    let mut plain = cipher
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
@@ -210,7 +245,14 @@ pub fn unwrap_file_key(dmk: &MasterKey, nonce: &[u8; 24], ciphertext: &[u8]) -> 
             },
         )
         .map_err(|_| Error::Decrypt)?;
-    let key: [u8; KEY_LEN] = plain.try_into().map_err(|_| Error::Decrypt)?;
+    let key: [u8; KEY_LEN] = match plain.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => {
+            plain.zeroize();
+            return Err(Error::Decrypt);
+        }
+    };
+    plain.zeroize();
     Ok(FileKey(key))
 }
 
@@ -301,6 +343,29 @@ mod tests {
         let back = unwrap_master_key(b"correct horse battery staple", &wrapped).unwrap();
         assert_eq!(back.0, dmk.0);
         assert!(unwrap_master_key(b"wrong passphrase", &wrapped).is_err());
+    }
+
+    #[test]
+    fn absurd_kdf_params_are_rejected_before_argon2() {
+        // ভুয়া descriptor এ বিশাল memory বসালে unlock এ RAM ভরবে না।
+        let dmk = MasterKey::generate();
+        let mut wrapped =
+            wrap_master_key(b"pass phrase here", &dmk, KdfParams::weak_for_tests()).unwrap();
+        wrapped.kdf.memory_kib = u32::MAX;
+        assert!(matches!(
+            unwrap_master_key(b"pass phrase here", &wrapped),
+            Err(Error::Kdf)
+        ));
+        wrapped.kdf = KdfParams {
+            memory_kib: 64 * 1024,
+            iterations: 0,
+            parallelism: 1,
+        };
+        assert!(unwrap_master_key(b"pass phrase here", &wrapped).is_err());
+        // Ciphertext এর মাপ ভুল হলেও আগেই বাতিল।
+        wrapped.kdf = KdfParams::weak_for_tests();
+        wrapped.ciphertext.truncate(10);
+        assert!(unwrap_master_key(b"pass phrase here", &wrapped).is_err());
     }
 
     #[test]

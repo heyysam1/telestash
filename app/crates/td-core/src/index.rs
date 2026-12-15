@@ -46,6 +46,47 @@ pub const MAX_CAPTION_NAME_BYTES: usize = 200;
 /// Trash থেকে আসল মোছার আগে grace period: 30 দিন।
 pub const TRASH_GRACE_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// File/folder এর নাম চলবে কিনা। Drive টা Windows Explorer এ
+/// T: হিসেবে ওঠে, তাই Windows এ চলবে না এমন নাম (সংরক্ষিত
+/// CON/PRN/AUX/NUL/COM1..., শেষে dot বা space, < > : " | ? *
+/// আর control character) আগেই বাতিল, নইলে ওই file Explorer এ
+/// দেখাই যেত না বা অন্য file এর সাথে গুলিয়ে যেত। Path separator
+/// থাকলেও নয়, নাম কখনো path নয়। সর্বোচ্চ 255 UTF-16 unit,
+/// NTFS/WinFsp এর component সীমা।
+pub fn validate_name(name: &str) -> Result<()> {
+    let bad = || Err(Error::Malformed("invalid file or folder name"));
+    if name.is_empty() || name.trim() != name || name.ends_with('.') {
+        return bad();
+    }
+    if name == "." || name == ".." {
+        return bad();
+    }
+    if name.encode_utf16().count() > 255 {
+        return bad();
+    }
+    if name.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return bad();
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+    {
+        return bad();
+    }
+    Ok(())
+}
+
+/// দুটো নাম একই folder এ গুলিয়ে যাবে কিনা। Windows file system
+/// case-insensitive, তাই "Note.txt" আর "note.txt" একই নাম।
+pub fn names_collide(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderEntry {
     pub id: FolderId,
@@ -93,9 +134,25 @@ impl FileEntry {
 pub struct DriveIndex {
     pub folders: BTreeMap<FolderId, FolderEntry>,
     pub files: BTreeMap<FileId, FileEntry>,
-    /// শেষ প্রয়োগ করা journal record এর sequence। Snapshot থেকে
-    /// এলে snapshot এর journal_sequence, তারপরের record replay হয়।
+    /// সব device মিলিয়ে দেখা সবচেয়ে বড় journal counter।
+    /// পুরনো snapshot header এর journal_sequence এর সাথে মেলাতে
+    /// রাখা; আসল dedup নিচের per-device হিসাব দিয়ে হয়, কারণ
+    /// দুই device একই counter ব্যবহার করতেই পারে (H1)।
     pub last_journal_sequence: u64,
+    /// Per-device watermark: এই counter পর্যন্ত সব record
+    /// প্রয়োগ হয়েছে। Record এর পরিচয় (device_id, counter),
+    /// শুধু counter নয়।
+    pub journal_watermarks: BTreeMap<DeviceId, u64>,
+    /// Watermark এর ওপরে প্রয়োগ হওয়া sparse record (মাঝে
+    /// conflict/gap থাকলে)। Watermark এগোলে এখান থেকে সরে।
+    pub applied_journal: BTreeSet<(DeviceId, u64)>,
+    /// Per-device দেখা সবচেয়ে বড় counter, প্রয়োগ হোক বা
+    /// conflict হোক। নিজের পরের counter এখান থেকে, যাতে
+    /// conflict হওয়া record এর counter আবার ব্যবহার না হয়।
+    pub journal_seen: BTreeMap<DeviceId, u64>,
+    /// দেখা সবচেয়ে বড় Lamport মান। পরের local record এর
+    /// lamport এটা + 1।
+    pub journal_lamport: u64,
 }
 
 impl Default for DriveIndex {
@@ -122,7 +179,58 @@ impl DriveIndex {
             folders,
             files: BTreeMap::new(),
             last_journal_sequence: 0,
+            journal_watermarks: BTreeMap::new(),
+            applied_journal: BTreeSet::new(),
+            journal_seen: BTreeMap::new(),
+            journal_lamport: 0,
         }
+    }
+
+    /// এই (device, counter) record আগেই প্রয়োগ হয়েছে কিনা।
+    pub fn journal_applied(&self, device_id: &DeviceId, sequence: u64) -> bool {
+        sequence > 0
+            && (sequence <= self.journal_watermarks.get(device_id).copied().unwrap_or(0)
+                || self.applied_journal.contains(&(*device_id, sequence)))
+    }
+
+    /// Record দেখা হয়েছে বলে চিহ্ন, প্রয়োগের আগেই। Counter
+    /// আবার ব্যবহার ঠেকাতে।
+    pub fn journal_mark_seen(&mut self, device_id: &DeviceId, sequence: u64) {
+        let seen = self.journal_seen.entry(*device_id).or_insert(0);
+        *seen = (*seen).max(sequence);
+        self.last_journal_sequence = self.last_journal_sequence.max(sequence);
+    }
+
+    /// প্রয়োগ সফল বলে চিহ্ন। Watermark যতটা পারে এগোয়।
+    pub fn journal_mark_applied(&mut self, device_id: &DeviceId, sequence: u64) {
+        self.journal_mark_seen(device_id, sequence);
+        if sequence == 0 || self.journal_applied(device_id, sequence) {
+            return;
+        }
+        self.applied_journal.insert((*device_id, sequence));
+        let watermark = self.journal_watermarks.entry(*device_id).or_insert(0);
+        while self
+            .applied_journal
+            .remove(&(*device_id, watermark.saturating_add(1)))
+        {
+            *watermark = watermark.saturating_add(1);
+        }
+    }
+
+    /// এই device এর পরের journal counter। দেখা সবচেয়ে বড়
+    /// counter এর পরেরটা, অন্য device এর counter এর সাথে
+    /// মিললেও ক্ষতি নেই, পরিচয়ে device_id থাকে।
+    pub fn next_journal_counter(&self, device_id: &DeviceId) -> u64 {
+        let seen = self.journal_seen.get(device_id).copied().unwrap_or(0);
+        let watermark = self.journal_watermarks.get(device_id).copied().unwrap_or(0);
+        let sparse = self
+            .applied_journal
+            .iter()
+            .filter(|(id, _)| id == device_id)
+            .map(|(_, seq)| *seq)
+            .max()
+            .unwrap_or(0);
+        seen.max(watermark).max(sparse).saturating_add(1)
     }
 
     /// Tombstone: file trash এ যাবে, part মোছা হবে না।
@@ -131,7 +239,7 @@ impl DriveIndex {
             Some(file) if !file.trashed => {
                 file.trashed = true;
                 file.trashed_unix = Some(now_unix);
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 true
             }
             _ => false,
@@ -143,7 +251,7 @@ impl DriveIndex {
             Some(file) if file.trashed => {
                 file.trashed = false;
                 file.trashed_unix = None;
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 true
             }
             _ => false,
@@ -158,7 +266,7 @@ impl DriveIndex {
             .filter(|f| {
                 f.trashed
                     && f.trashed_unix
-                        .is_some_and(|t| now_unix - t >= TRASH_GRACE_SECS)
+                        .is_some_and(|t| now_unix.saturating_sub(t) >= TRASH_GRACE_SECS)
             })
             .map(|f| f.id)
             .collect()
@@ -170,7 +278,7 @@ impl DriveIndex {
             .values()
             .flat_map(|f| f.manifest.parts.iter())
             .map(|p| p.ciphertext_len)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -203,7 +311,7 @@ impl Writer {
     }
     fn i64(&mut self, v: i64) {
         // Zigzag: ছোট ঋণাত্মক সংখ্যাও ছোট থাকে।
-        self.varint(((v << 1) ^ (v >> 63)) as u64);
+        self.varint(((v.wrapping_shl(1)) ^ (v >> 63)) as u64);
     }
     fn bool(&mut self, v: bool) {
         self.u8(u8::from(v));
@@ -281,8 +389,12 @@ impl<'a> Reader<'a> {
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
+    fn u32(&mut self) -> Result<u32> {
+        u32::try_from(self.varint()?).map_err(|_| Error::Malformed("value too large"))
+    }
     fn bytes(&mut self, max: usize) -> Result<Vec<u8>> {
-        let len = self.varint()? as usize;
+        let len =
+            usize::try_from(self.varint()?).map_err(|_| Error::Malformed("field too large"))?;
         if len > max {
             return Err(Error::Malformed("field too large"));
         }
@@ -341,11 +453,11 @@ fn write_part_meta(w: &mut Writer, p: &PartMeta) {
 
 fn read_part_meta(r: &mut Reader) -> Result<PartMeta> {
     Ok(PartMeta {
-        index: r.varint()? as u32,
+        index: r.u32()?,
         ciphertext_len: r.varint()?,
         blake3: r.array()?,
-        first_chunk: r.varint()? as u32,
-        chunk_count: r.varint()? as u32,
+        first_chunk: r.u32()?,
+        chunk_count: r.u32()?,
     })
 }
 
@@ -353,7 +465,7 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     let file_id = r.array()?;
     let total_plaintext_len = r.varint()?;
     let part_size = r.varint()?;
-    let chunk_size = r.varint()? as u32;
+    let chunk_size = r.u32()?;
     let nonce_prefix = r.array()?;
     let plaintext_blake3 = r.array()?;
     let count = r.count(MAX_PARTS)?;
@@ -361,7 +473,7 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     for _ in 0..count {
         parts.push(read_part_meta(r)?);
     }
-    Ok(Manifest {
+    let manifest = Manifest {
         file_id,
         total_plaintext_len,
         part_size,
@@ -369,7 +481,9 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
         nonce_prefix,
         plaintext_blake3,
         parts,
-    })
+    };
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 fn write_folder(w: &mut Writer, f: &FolderEntry) {
@@ -431,12 +545,12 @@ fn read_file(r: &mut Reader) -> Result<FileEntry> {
     let addr_count = r.count(MAX_PARTS)?;
     let mut part_addresses = Vec::with_capacity(addr_count.min(1024));
     for _ in 0..addr_count {
-        part_addresses.push((r.varint()? as u32, r.i64()?));
+        part_addresses.push((r.u32()?, r.i64()?));
     }
     let missing_count = r.count(MAX_PARTS)?;
     let mut missing_parts = Vec::with_capacity(missing_count.min(1024));
     for _ in 0..missing_count {
-        missing_parts.push(r.varint()? as u32);
+        missing_parts.push(r.u32()?);
     }
     Ok(FileEntry {
         id,
@@ -514,6 +628,17 @@ pub enum JournalRecord {
         id: FileId,
         base_revision: u64,
     },
+    /// Purge শুরু: part মোছার আগেই এই record channel এ যায়।
+    /// এটা প্রয়োগ হলেই file তালিকা থেকে সরে, restore আর হয়
+    /// না। মাঝে crash হলে part থেকে যেতে পারে, কিন্তু পরের
+    /// purge চালালে এই record দেখে বাকি part মুছে FilePurged
+    /// দিয়ে শেষ করা যায়। উল্টো ক্রমে (part আগে, record পরে)
+    /// crash হলে part নেই অথচ trashed entry থাকে, restore
+    /// করলে ভাঙা live file হতো।
+    FilePurgeStarted {
+        id: FileId,
+        base_revision: u64,
+    },
     /// Grace period শেষে আসল part মোছা হয়েছে, তালিকা থেকেও যাবে।
     /// মোছার আগে owner অনুমতি engine যাচাই করে, journal শুধু
     /// ঘটনাটা সব device এ ছড়ায়।
@@ -542,14 +667,41 @@ pub enum JournalRecord {
     DeviceRemoved {
         id: DeviceId,
     },
+    /// Passphrase দিয়ে আবার যোগ দেওয়া device। DeviceSeen থেকে
+    /// আলাদা, কারণ শুধু এটাই revoke/remove তুলতে পারে; সাধারণ
+    /// DeviceSeen (keyring session, পুরনো record আবার পড়া)
+    /// revoke উল্টে দেবে না (H6)।
+    DeviceRejoined {
+        id: DeviceId,
+        name: String,
+        at_unix: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalEnvelope {
+    /// Per-device counter, পরিচয় (device_id, sequence)।
     pub sequence: u64,
     pub device_id: DeviceId,
     pub timestamp_unix: i64,
+    /// Lamport clock: লেখার সময় দেখা সবচেয়ে বড় মান + 1।
+    /// Timestamp second মাপের, একই second এ দুই device এর
+    /// causal ক্রম (unblock -> rejoin -> revoke) শুধু
+    /// timestamp দিয়ে ধরা যায় না; lamport সেটা ধরে। পুরনো
+    /// record এ 0, সেগুলো timestamp ক্রমে সাজে।
+    pub lamport: u64,
     pub record: JournalRecord,
+}
+
+/// Journal record এর মোট ক্রম: lamport, তারপর timestamp,
+/// device, counter। একই lamport মানে সত্যিই একসাথে লেখা,
+/// তখন device/counter দিয়ে নির্দিষ্ট ক্রম।
+pub fn journal_order(a: &JournalEnvelope, b: &JournalEnvelope) -> std::cmp::Ordering {
+    a.lamport
+        .cmp(&b.lamport)
+        .then_with(|| a.timestamp_unix.cmp(&b.timestamp_unix))
+        .then_with(|| a.device_id.cmp(&b.device_id))
+        .then_with(|| a.sequence.cmp(&b.sequence))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -574,11 +726,17 @@ pub enum ConflictKind {
     DuplicateId,
     /// Folder কে নিজের ভিতরে সরানোর চেষ্টা।
     InvalidMove,
+    /// Record এর ভিতরের তথ্যই ঠিক নেই: অবৈধ নাম, manifest এর
+    /// file_id মেলে না, একই folder এ নামের সংঘর্ষ, root বদলানোর
+    /// চেষ্টা। প্রয়োগ হয়নি।
+    InvalidRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     pub sequence: u64,
+    /// কোন device এর record, conflict দেখানোর সময় লাগে।
+    pub device_id: DeviceId,
     pub kind: ConflictKind,
 }
 
@@ -609,27 +767,41 @@ impl DriveIndex {
     /// না (SequenceGap ছাড়া, ওটা শুধু সতর্কতা) আর Conflict ফেরে।
     pub fn apply_journal(&mut self, env: &JournalEnvelope) -> std::result::Result<(), Conflict> {
         let seq = env.sequence;
-        if seq <= self.last_journal_sequence && self.last_journal_sequence > 0 {
-            return Err(Conflict {
-                sequence: seq,
-                kind: ConflictKind::DuplicateSequence,
-            });
+        let conflict = |kind: ConflictKind| Conflict {
+            sequence: seq,
+            device_id: env.device_id,
+            kind,
+        };
+        if seq == 0 {
+            // Counter 1 থেকে শুরু। 0 এলে duplicate ধরা যেত না,
+            // একই record বারবার প্রয়োগ হতো।
+            return Err(conflict(ConflictKind::InvalidRecord));
         }
-        let gap = if seq > self.last_journal_sequence + 1 {
-            Some(Conflict {
-                sequence: seq,
-                kind: ConflictKind::SequenceGap {
-                    expected: self.last_journal_sequence + 1,
-                    got: seq,
-                },
-            })
+        // Dedup শুধু (device_id, counter) পরিচয়ে। অন্য device
+        // এর একই counter আলাদা record, revoke সহ কোনোটাই
+        // হারাবে না (H1)।
+        if self.journal_applied(&env.device_id, seq) {
+            return Err(conflict(ConflictKind::DuplicateSequence));
+        }
+        self.journal_mark_seen(&env.device_id, seq);
+        self.journal_lamport = self.journal_lamport.max(env.lamport);
+        let watermark = self
+            .journal_watermarks
+            .get(&env.device_id)
+            .copied()
+            .unwrap_or(0);
+        let gap = if seq > watermark.saturating_add(1) {
+            Some(conflict(ConflictKind::SequenceGap {
+                expected: watermark.saturating_add(1),
+                got: seq,
+            }))
         } else {
             None
         };
 
         let result = self.apply_record(env);
         if result.is_ok() {
-            self.last_journal_sequence = seq;
+            self.journal_mark_applied(&env.device_id, seq);
             if let Some(gap) = gap {
                 return Err(gap);
             }
@@ -637,14 +809,95 @@ impl DriveIndex {
         result
     }
 
+    /// ওই folder এ ওই নামে অন্য file/folder আছে কিনা (case
+    /// মিলিয়ে, Windows এর নিয়মে)। Trash এ থাকা গোনা হয় না।
+    fn name_taken(
+        &self,
+        folder: &FolderId,
+        name: &str,
+        exclude_file: Option<&FileId>,
+        exclude_folder: Option<&FolderId>,
+    ) -> bool {
+        self.files.values().any(|f| {
+            !f.trashed
+                && &f.folder == folder
+                && Some(&f.id) != exclude_file
+                && names_collide(&f.name, name)
+        }) || self.folders.values().any(|f| {
+            !f.trashed
+                && f.parent.as_ref() == Some(folder)
+                && Some(&f.id) != exclude_folder
+                && names_collide(&f.name, name)
+        })
+    }
+
+    /// FileAdded/FileUpdated এর entry যাচাই: নাম, folder, manifest
+    /// আর part ঠিকানা সব মিলতে হবে, নইলে record প্রয়োগ নয়।
+    fn check_file_entry(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
+        if validate_name(&entry.name).is_err()
+            || entry.manifest.file_id != entry.id
+            || entry.manifest.validate().is_err()
+            || entry.wrapped_file_key.1.len() != 48
+        {
+            return Err(ConflictKind::InvalidRecord);
+        }
+        match self.folders.get(&entry.folder) {
+            None => return Err(ConflictKind::MissingFolder),
+            // Trash folder এ জীবন্ত file ঢুকলে সেটা অদৃশ্য হয়ে
+            // যেত, restore ও আটকে যেত।
+            Some(folder) if folder.trashed && !entry.trashed => {
+                return Err(ConflictKind::InvalidRecord);
+            }
+            Some(_) => {}
+        }
+        if self.name_taken(&entry.folder, &entry.name, Some(&entry.id), None) {
+            return Err(ConflictKind::InvalidRecord);
+        }
+        // Part ঠিকানা: প্রতিটা part এর ঠিক একটা, বৈধ message id।
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, message_id) in &entry.part_addresses {
+            if *index as usize >= entry.manifest.parts.len()
+                || *message_id <= 0
+                || *message_id > i32::MAX as i64
+                || !seen.insert(*index)
+            {
+                return Err(ConflictKind::InvalidRecord);
+            }
+        }
+        if seen.len() != entry.manifest.parts.len() {
+            return Err(ConflictKind::InvalidRecord);
+        }
+        Ok(())
+    }
+
     fn apply_record(&mut self, env: &JournalEnvelope) -> std::result::Result<(), Conflict> {
         let seq = env.sequence;
         let conflict = |kind: ConflictKind| Conflict {
             sequence: seq,
+            device_id: env.device_id,
             kind,
         };
         match &env.record {
             JournalRecord::FolderCreated { entry } => {
+                if entry.id == ROOT_FOLDER_ID
+                    || validate_name(&entry.name).is_err()
+                    || entry.parent.is_none()
+                    || entry.parent == Some(entry.id)
+                {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                if let Some(parent) = &entry.parent {
+                    match self.folders.get(parent) {
+                        None => return Err(conflict(ConflictKind::MissingFolder)),
+                        Some(p) if p.trashed && !entry.trashed => {
+                            return Err(conflict(ConflictKind::InvalidRecord));
+                        }
+                        Some(_) => {}
+                    }
+                    if self.name_taken(parent, &entry.name, None, Some(&entry.id)) {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                }
                 match self.folders.get(&entry.id) {
                     Some(existing) if existing == entry => Ok(()), // আবার এলে ক্ষতি নেই
                     Some(_) => Err(conflict(ConflictKind::DuplicateId)),
@@ -659,6 +912,19 @@ impl DriveIndex {
                 name,
                 base_revision,
             } => {
+                if *id == ROOT_FOLDER_ID || validate_name(name).is_err() {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                let parent = self
+                    .folders
+                    .get(id)
+                    .ok_or_else(|| conflict(ConflictKind::MissingFolder))?
+                    .parent;
+                if let Some(parent) = parent {
+                    if self.name_taken(&parent, name, None, Some(id)) {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                }
                 let folder = self
                     .folders
                     .get_mut(id)
@@ -670,7 +936,7 @@ impl DriveIndex {
                     }));
                 }
                 folder.name = name.clone();
-                folder.revision += 1;
+                folder.revision = folder.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FolderMoved {
@@ -678,11 +944,24 @@ impl DriveIndex {
                 parent,
                 base_revision,
             } => {
-                if !self.folders.contains_key(parent) {
-                    return Err(conflict(ConflictKind::MissingFolder));
+                match self.folders.get(parent) {
+                    None => return Err(conflict(ConflictKind::MissingFolder)),
+                    Some(p) if p.trashed => {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                    Some(_) => {}
                 }
                 if self.is_descendant(parent, id) {
                     return Err(conflict(ConflictKind::InvalidMove));
+                }
+                let name = self
+                    .folders
+                    .get(id)
+                    .ok_or_else(|| conflict(ConflictKind::MissingFolder))?
+                    .name
+                    .clone();
+                if self.name_taken(parent, &name, None, Some(id)) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let folder = self
                     .folders
@@ -695,7 +974,7 @@ impl DriveIndex {
                     }));
                 }
                 folder.parent = Some(*parent);
-                folder.revision += 1;
+                folder.revision = folder.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FolderTrashed {
@@ -703,6 +982,9 @@ impl DriveIndex {
                 at_unix,
                 base_revision,
             } => {
+                if *id == ROOT_FOLDER_ID {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 let folder = self
                     .folders
                     .get_mut(id)
@@ -713,12 +995,41 @@ impl DriveIndex {
                         got: folder.revision,
                     }));
                 }
+                if folder.trashed {
+                    // আবার trash করলে grace period নতুন করে শুরু
+                    // হতো, পুরনো tombstone এর সময় হারাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 folder.trashed = true;
                 folder.trashed_unix = Some(*at_unix);
-                folder.revision += 1;
+                folder.revision = folder.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FolderRestored { id, base_revision } => {
+                let (parent, name, was_trashed) = {
+                    let folder = self
+                        .folders
+                        .get(id)
+                        .ok_or_else(|| conflict(ConflictKind::MissingFolder))?;
+                    (folder.parent, folder.name.clone(), folder.trashed)
+                };
+                if !was_trashed {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                if let Some(parent) = parent {
+                    match self.folders.get(&parent) {
+                        None => return Err(conflict(ConflictKind::MissingFolder)),
+                        Some(p) if p.trashed => {
+                            return Err(conflict(ConflictKind::InvalidRecord));
+                        }
+                        Some(_) => {}
+                    }
+                    // Trash থাকা অবস্থায় একই নামে নতুন folder/file
+                    // এলে restore এ দুটো এক নামে দাঁড়াত।
+                    if self.name_taken(&parent, &name, None, Some(id)) {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                }
                 let folder = self
                     .folders
                     .get_mut(id)
@@ -731,26 +1042,36 @@ impl DriveIndex {
                 }
                 folder.trashed = false;
                 folder.trashed_unix = None;
-                folder.revision += 1;
+                folder.revision = folder.revision.saturating_add(1);
                 Ok(())
             }
-            JournalRecord::FileAdded { entry } => match self.files.get(&entry.id) {
-                Some(existing) if existing == entry.as_ref() => Ok(()),
-                Some(_) => Err(conflict(ConflictKind::DuplicateId)),
-                None => {
-                    self.files.insert(entry.id, (**entry).clone());
-                    Ok(())
+            JournalRecord::FileAdded { entry } => {
+                if let Err(kind) = self.check_file_entry(entry) {
+                    return Err(conflict(kind));
                 }
-            },
+                match self.files.get(&entry.id) {
+                    Some(existing) if existing == entry.as_ref() => Ok(()),
+                    Some(_) => Err(conflict(ConflictKind::DuplicateId)),
+                    None => {
+                        self.files.insert(entry.id, (**entry).clone());
+                        Ok(())
+                    }
+                }
+            }
             JournalRecord::FileUpdated {
                 entry,
                 base_revision,
             } => {
+                if let Err(kind) = self.check_file_entry(entry) {
+                    return Err(conflict(kind));
+                }
                 let current = self
                     .files
                     .get(&entry.id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
-                if current.revision != *base_revision || entry.revision != base_revision + 1 {
+                if current.revision != *base_revision
+                    || base_revision.checked_add(1) != Some(entry.revision)
+                {
                     return Err(conflict(ConflictKind::RevisionMismatch {
                         expected: *base_revision,
                         got: current.revision,
@@ -764,6 +1085,17 @@ impl DriveIndex {
                 name,
                 base_revision,
             } => {
+                if validate_name(name).is_err() {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                let folder = self
+                    .files
+                    .get(id)
+                    .ok_or_else(|| conflict(ConflictKind::MissingFile))?
+                    .folder;
+                if self.name_taken(&folder, name, Some(id), None) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 let file = self
                     .files
                     .get_mut(id)
@@ -775,7 +1107,7 @@ impl DriveIndex {
                     }));
                 }
                 file.name = name.clone();
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FileMoved {
@@ -783,8 +1115,21 @@ impl DriveIndex {
                 folder,
                 base_revision,
             } => {
-                if !self.folders.contains_key(folder) {
-                    return Err(conflict(ConflictKind::MissingFolder));
+                match self.folders.get(folder) {
+                    None => return Err(conflict(ConflictKind::MissingFolder)),
+                    Some(f) if f.trashed => {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                    Some(_) => {}
+                }
+                let name = self
+                    .files
+                    .get(id)
+                    .ok_or_else(|| conflict(ConflictKind::MissingFile))?
+                    .name
+                    .clone();
+                if self.name_taken(folder, &name, Some(id), None) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let file = self
                     .files
@@ -797,7 +1142,7 @@ impl DriveIndex {
                     }));
                 }
                 file.folder = *folder;
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FileTrashed {
@@ -815,12 +1160,35 @@ impl DriveIndex {
                         got: file.revision,
                     }));
                 }
+                if file.trashed {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 file.trashed = true;
                 file.trashed_unix = Some(*at_unix);
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FileRestored { id, base_revision } => {
+                let (folder, name, was_trashed) = {
+                    let file = self
+                        .files
+                        .get(id)
+                        .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
+                    (file.folder, file.name.clone(), file.trashed)
+                };
+                if !was_trashed {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                match self.folders.get(&folder) {
+                    None => return Err(conflict(ConflictKind::MissingFolder)),
+                    Some(f) if f.trashed => {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
+                    Some(_) => {}
+                }
+                if self.name_taken(&folder, &name, Some(id), None) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 let file = self
                     .files
                     .get_mut(id)
@@ -833,10 +1201,11 @@ impl DriveIndex {
                 }
                 file.trashed = false;
                 file.trashed_unix = None;
-                file.revision += 1;
+                file.revision = file.revision.saturating_add(1);
                 Ok(())
             }
-            JournalRecord::FilePurged { id, base_revision } => {
+            JournalRecord::FilePurgeStarted { id, base_revision }
+            | JournalRecord::FilePurged { id, base_revision } => {
                 match self.files.get(id) {
                     None => Ok(()), // আগেই মোছা, আবার এলে ক্ষতি নেই
                     Some(file) if file.revision != *base_revision => {
@@ -845,6 +1214,9 @@ impl DriveIndex {
                             got: file.revision,
                         }))
                     }
+                    // জীবন্ত file purge নয়: grace period এর
+                    // tombstone ছাড়া আসল মোছা journal এ আসবে না।
+                    Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
                     Some(_) => {
                         self.files.remove(id);
                         Ok(())
@@ -855,17 +1227,42 @@ impl DriveIndex {
             // device registry তে প্রয়োগ করে।
             JournalRecord::DeviceSeen { .. }
             | JournalRecord::DeviceChanged { .. }
-            | JournalRecord::DeviceRemoved { .. } => Ok(()),
+            | JournalRecord::DeviceRemoved { .. }
+            | JournalRecord::DeviceRejoined { .. } => Ok(()),
         }
     }
 
-    /// অনেক record একসাথে replay: sequence অনুযায়ী সাজিয়ে, প্রতিটা
+    /// অনেক record একসাথে replay: timestamp/device/counter ক্রমে সাজিয়ে, প্রতিটা
     /// প্রয়োগের চেষ্টা, conflict গুলো জমা করে ফেরত। একটা conflict
     /// বাকিগুলো আটকায় না, কিন্তু কোনোটাই চুপচাপ হারায় না।
     pub fn replay_journal(&mut self, mut records: Vec<JournalEnvelope>) -> ReplayReport {
-        records.sort_by_key(|e| e.sequence);
+        // ক্রম: timestamp, তারপর device, তারপর ওই device এর
+        // counter। শুধু counter দিয়ে সাজালে দুই device এর
+        // record গুলিয়ে যেত (H1)।
+        records.sort_by(journal_order);
         let mut report = ReplayReport::default();
+        // একই batch এ হুবহু একই record আবার এলে (duplicate
+        // message) চুপচাপ একবারই। একই পরিচয়ে আলাদা record
+        // এলে conflict দেখানো হয়, দ্বিতীয়টা প্রয়োগ হয় না,
+        // কিন্তু engine device record গুলো আলাদাভাবে পড়ে বলে
+        // revoke হারায় না।
+        let mut seen_in_batch: BTreeMap<(DeviceId, u64), JournalEnvelope> = BTreeMap::new();
         for env in &records {
+            let identity = (env.device_id, env.sequence);
+            match seen_in_batch.get(&identity) {
+                Some(prev) if prev == env => continue,
+                Some(_) => {
+                    report.conflicts.push(Conflict {
+                        sequence: env.sequence,
+                        device_id: env.device_id,
+                        kind: ConflictKind::DuplicateSequence,
+                    });
+                    continue;
+                }
+                None => {
+                    seen_in_batch.insert(identity, env.clone());
+                }
+            }
             match self.apply_journal(env) {
                 Ok(()) => report.applied += 1,
                 Err(c) if matches!(c.kind, ConflictKind::SequenceGap { .. }) => {
@@ -1004,6 +1401,17 @@ fn write_record(w: &mut Writer, record: &JournalRecord) {
             w.u8(15);
             w.fixed(id);
         }
+        JournalRecord::DeviceRejoined { id, name, at_unix } => {
+            w.u8(16);
+            w.fixed(id);
+            w.string(name);
+            w.i64(*at_unix);
+        }
+        JournalRecord::FilePurgeStarted { id, base_revision } => {
+            w.u8(17);
+            w.fixed(id);
+            w.varint(*base_revision);
+        }
     }
 }
 
@@ -1090,11 +1498,21 @@ fn read_record(r: &mut Reader) -> Result<JournalRecord> {
             }
         }
         15 => JournalRecord::DeviceRemoved { id: r.array()? },
+        16 => JournalRecord::DeviceRejoined {
+            id: r.array()?,
+            name: r.string(MAX_NAME_BYTES)?,
+            at_unix: r.i64()?,
+        },
+        17 => JournalRecord::FilePurgeStarted {
+            id: r.array()?,
+            base_revision: r.varint()?,
+        },
         _ => return Err(Error::Malformed("unknown journal record tag")),
     })
 }
 
-const JOURNAL_MAGIC: &[u8; 8] = b"TDJRNL01";
+const JOURNAL_MAGIC: &[u8; 8] = b"TDJRNL02";
+const JOURNAL_MAGIC_V1: &[u8; 8] = b"TDJRNL01";
 const JOURNAL_AAD: &[u8] = b"telegram-drive/journal/v1";
 
 /// Journal record গুলো batch করে encrypt করা, channel এ এক message
@@ -1106,6 +1524,7 @@ pub fn seal_journal_batch(dmk: &MasterKey, records: &[JournalEnvelope]) -> Vec<u
         plain.varint(env.sequence);
         plain.fixed(&env.device_id);
         plain.i64(env.timestamp_unix);
+        plain.varint(env.lamport);
         write_record(&mut plain, &env.record);
     }
     let (nonce, ct) = seal_with_master_key(dmk, JOURNAL_AAD, &plain.0);
@@ -1117,19 +1536,26 @@ pub fn seal_journal_batch(dmk: &MasterKey, records: &[JournalEnvelope]) -> Vec<u
 }
 
 pub fn open_journal_batch(dmk: &MasterKey, blob: &[u8]) -> Result<Vec<JournalEnvelope>> {
-    if blob.len() < 8 + 24 || &blob[..8] != JOURNAL_MAGIC {
+    if blob.len() < 8 + 24 || (&blob[..8] != JOURNAL_MAGIC && &blob[..8] != JOURNAL_MAGIC_V1) {
         return Err(Error::Malformed("not a journal batch"));
     }
+    let v2 = &blob[..8] == JOURNAL_MAGIC;
     let nonce: [u8; 24] = blob[8..32].try_into().unwrap();
     let plain = open_with_master_key(dmk, JOURNAL_AAD, &nonce, &blob[32..])?;
     let mut r = Reader::new(&plain);
     let count = r.count(MAX_ENTRIES)?;
     let mut records = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
+        let sequence = r.varint()?;
+        let device_id = r.array()?;
+        let timestamp_unix = r.i64()?;
+        // V1 batch এ lamport ছিল না, 0 ধরা হয়।
+        let lamport = if v2 { r.varint()? } else { 0 };
         records.push(JournalEnvelope {
-            sequence: r.varint()?,
-            device_id: r.array()?,
-            timestamp_unix: r.i64()?,
+            sequence,
+            device_id,
+            timestamp_unix,
+            lamport,
             record: read_record(&mut r)?,
         });
     }
@@ -1153,6 +1579,12 @@ pub struct SnapshotMeta {
     pub sequence: u64,
     pub previous_hash: [u8; 32],
     pub hash: [u8; 32],
+    /// Blob format version। 2 থেকে header (drive_id, sequence,
+    /// journal_sequence, descriptor) AEAD এর AAD তে বাঁধা, তাই
+    /// header বদলে পুরনো snapshot কে নতুন বলে চালানো যায় না।
+    /// 3 থেকে per-device journal হিসাব payload এ থাকে।
+    /// 1 শুধু পুরনো channel পড়ার জন্য।
+    pub version: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1192,17 +1624,44 @@ pub fn make_snapshot(
     for file in index.files.values() {
         write_file(&mut plain, file);
     }
-    let (nonce, ct) = seal_with_master_key(dmk, SNAPSHOT_AAD, &plain.0);
+    // Version 3: per-device journal হিসাব (watermark, sparse
+    // applied, seen)। এটা না থাকলে snapshot এর পর কোন record
+    // প্রয়োগ হয়েছে তা শুধু একটা scalar দিয়ে বোঝা যেত না,
+    // দুই device এর একই counter গুলিয়ে যেত (H1)।
+    plain.varint(index.journal_watermarks.len() as u64);
+    for (device_id, watermark) in &index.journal_watermarks {
+        plain.fixed(device_id);
+        plain.varint(*watermark);
+    }
+    plain.varint(index.applied_journal.len() as u64);
+    for (device_id, sequence) in &index.applied_journal {
+        plain.fixed(device_id);
+        plain.varint(*sequence);
+    }
+    plain.varint(index.journal_seen.len() as u64);
+    for (device_id, seen) in &index.journal_seen {
+        plain.fixed(device_id);
+        plain.varint(*seen);
+    }
+    plain.varint(index.journal_lamport);
+    // Header আগে বানিয়ে AAD তে বাঁধা হয় (version 2)। আগের
+    // version এ header শুধু unkeyed hash দিয়ে ছিল, যে কেউ
+    // sequence/journal_sequence/descriptor বদলে hash আবার
+    // হিসাব করে বসাতে পারত।
+    let mut header = Writer::new();
+    header.fixed(SNAPSHOT_MAGIC);
+    header.u8(3);
+    header.fixed(&drive_id);
+    header.varint(sequence);
+    header.varint(index.last_journal_sequence);
+    header.i64(created_unix);
+    header.fixed(&previous_hash);
+    header.bytes(descriptor);
+    let mut aad = SNAPSHOT_AAD.to_vec();
+    aad.extend_from_slice(&header.0);
+    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0);
 
-    let mut blob = Writer::new();
-    blob.fixed(SNAPSHOT_MAGIC);
-    blob.u8(1);
-    blob.fixed(&drive_id);
-    blob.varint(sequence);
-    blob.varint(index.last_journal_sequence);
-    blob.i64(created_unix);
-    blob.fixed(&previous_hash);
-    blob.bytes(descriptor);
+    let mut blob = Writer(header.0);
     blob.fixed(&nonce);
     blob.bytes(&ct);
     let hash = *blake3::hash(&blob.0).as_bytes();
@@ -1213,6 +1672,7 @@ pub fn make_snapshot(
             sequence,
             previous_hash,
             hash,
+            version: 3,
         },
         blob.0,
     )
@@ -1236,7 +1696,11 @@ pub fn read_snapshot(
     }
 
     let mut r = Reader::new(body);
-    if r.take(8)? != SNAPSHOT_MAGIC || r.u8()? != 1 {
+    if r.take(8)? != SNAPSHOT_MAGIC {
+        return Err(Error::SnapshotCorrupt);
+    }
+    let version = r.u8()?;
+    if !(1..=3).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
     let drive_id = r.array()?;
@@ -1250,13 +1714,20 @@ pub fn read_snapshot(
         }
     }
     let descriptor = r.bytes(1024 * 1024).map_err(|_| Error::SnapshotCorrupt)?;
+    let header_end = r.pos;
     let nonce = r.array()?;
     let ct = r
         .bytes(usize::MAX / 2)
         .map_err(|_| Error::SnapshotCorrupt)?;
     r.finish().map_err(|_| Error::SnapshotCorrupt)?;
 
-    let plain = open_with_master_key(dmk, SNAPSHOT_AAD, &nonce, &ct)?;
+    let plain = if version >= 2 {
+        let mut aad = SNAPSHOT_AAD.to_vec();
+        aad.extend_from_slice(&body[..header_end]);
+        open_with_master_key(dmk, &aad, &nonce, &ct)?
+    } else {
+        open_with_master_key(dmk, SNAPSHOT_AAD, &nonce, &ct)?
+    };
     let mut pr = Reader::new(&plain);
     let folder_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
     let mut index = DriveIndex::new();
@@ -1270,7 +1741,130 @@ pub fn read_snapshot(
         let file = read_file(&mut pr).map_err(|_| Error::SnapshotCorrupt)?;
         index.files.insert(file.id, file);
     }
+    if version >= 3 {
+        let watermark_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        for _ in 0..watermark_count {
+            let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
+            let watermark = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+            if index
+                .journal_watermarks
+                .insert(device_id, watermark)
+                .is_some()
+            {
+                return Err(Error::SnapshotCorrupt);
+            }
+        }
+        let applied_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        for _ in 0..applied_count {
+            let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
+            let sequence = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+            if sequence == 0 || !index.applied_journal.insert((device_id, sequence)) {
+                return Err(Error::SnapshotCorrupt);
+            }
+        }
+        let seen_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        for _ in 0..seen_count {
+            let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
+            let seen = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+            if index.journal_seen.insert(device_id, seen).is_some() {
+                return Err(Error::SnapshotCorrupt);
+            }
+        }
+        index.journal_lamport = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+    }
     pr.finish().map_err(|_| Error::SnapshotCorrupt)?;
+    // গঠন যাচাই: duplicate id চুপচাপ overwrite হবে না, root
+    // থাকতে হবে, parent/folder এর ঠিকানা থাকতে হবে, চক্র নয়।
+    if index.folders.len() != folder_count || index.files.len() != file_count {
+        return Err(Error::SnapshotCorrupt);
+    }
+    match index.folders.get(&ROOT_FOLDER_ID) {
+        Some(root) if root.parent.is_none() && !root.trashed => {}
+        _ => return Err(Error::SnapshotCorrupt),
+    }
+    for folder in index.folders.values() {
+        if folder.id != ROOT_FOLDER_ID {
+            match folder.parent {
+                Some(parent) if index.folders.contains_key(&parent) => {}
+                _ => return Err(Error::SnapshotCorrupt),
+            }
+        }
+        // Parent শৃঙ্খল root এ শেষ হতে হবে, চক্র হলে নষ্ট।
+        let mut cursor = folder.parent;
+        let mut hops = 0usize;
+        while let Some(id) = cursor {
+            hops += 1;
+            if hops > index.folders.len() {
+                return Err(Error::SnapshotCorrupt);
+            }
+            cursor = index.folders.get(&id).and_then(|f| f.parent);
+        }
+    }
+    for file in index.files.values() {
+        if !index.folders.contains_key(&file.folder) || file.manifest.file_id != file.id {
+            return Err(Error::SnapshotCorrupt);
+        }
+    }
+    // নাম, ঠিকানা আর id র গঠন: AEAD পেরোলেও ভুল লেখা snapshot
+    // mount এ অদৃশ্য/গুলিয়ে যাওয়া file বানাতে পারবে না।
+    let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
+    for folder in index.folders.values() {
+        if index.files.contains_key(&folder.id) {
+            return Err(Error::SnapshotCorrupt);
+        }
+        if folder.id == ROOT_FOLDER_ID {
+            if !folder.name.is_empty() {
+                return Err(Error::SnapshotCorrupt);
+            }
+        } else {
+            if validate_name(&folder.name).is_err() {
+                return Err(Error::SnapshotCorrupt);
+            }
+            if !folder.trashed {
+                if let Some(parent) = folder.parent {
+                    if !live_names.insert((parent, folder.name.to_lowercase())) {
+                        return Err(Error::SnapshotCorrupt);
+                    }
+                }
+            }
+        }
+        if !folder.trashed && folder.trashed_unix.is_some() {
+            return Err(Error::SnapshotCorrupt);
+        }
+    }
+    for file in index.files.values() {
+        if validate_name(&file.name).is_err()
+            || file.wrapped_file_key.1.len() != 48
+            || (!file.trashed && file.trashed_unix.is_some())
+        {
+            return Err(Error::SnapshotCorrupt);
+        }
+        if !file.trashed && !live_names.insert((file.folder, file.name.to_lowercase())) {
+            return Err(Error::SnapshotCorrupt);
+        }
+        let mut covered: BTreeSet<u32> = BTreeSet::new();
+        for (part_index, message_id) in &file.part_addresses {
+            if *message_id <= 0
+                || *message_id > i32::MAX as i64
+                || *part_index as usize >= file.manifest.parts.len()
+                || !covered.insert(*part_index)
+            {
+                return Err(Error::SnapshotCorrupt);
+            }
+        }
+        let mut missing: BTreeSet<u32> = BTreeSet::new();
+        for part_index in &file.missing_parts {
+            // ঠিকানা থাকলেও part missing হতে পারে (দ্বন্দ্বে
+            // থাকা part), শুধু duplicate missing নয়।
+            if *part_index as usize >= file.manifest.parts.len() || !missing.insert(*part_index) {
+                return Err(Error::SnapshotCorrupt);
+            }
+            covered.insert(*part_index);
+        }
+        if covered.len() != file.manifest.parts.len() {
+            return Err(Error::SnapshotCorrupt);
+        }
+    }
     index.last_journal_sequence = journal_sequence;
 
     Ok(Snapshot {
@@ -1278,6 +1872,7 @@ pub fn read_snapshot(
             sequence,
             previous_hash,
             hash,
+            version,
         },
         drive_id,
         journal_sequence,
@@ -1287,13 +1882,75 @@ pub fn read_snapshot(
     })
 }
 
+/// Snapshot header থেকে vault descriptor এর copy বের করা,
+/// DMK ছাড়াই। Descriptor message হারিয়ে গেলে এটাই anchor:
+/// descriptor নিজেই passphrase দিয়ে মোড়ানো, header এ থাকা
+/// নিরাপদ, আর blob এর hash trailer যাচাই হয়। ভুয়া descriptor
+/// বসালে passphrase মিলবে না, data র ক্ষতি হয় না (H4)।
+pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.len() < 8 + 32 {
+        return None;
+    }
+    let (body, trailer) = blob.split_at(blob.len() - 32);
+    if trailer != blake3::hash(body).as_bytes() {
+        return None;
+    }
+    let mut r = Reader::new(body);
+    if r.take(8).ok()? != SNAPSHOT_MAGIC {
+        return None;
+    }
+    let version = r.u8().ok()?;
+    if !(1..=3).contains(&version) {
+        return None;
+    }
+    let _drive_id = r.array::<16>().ok()?;
+    let _sequence = r.varint().ok()?;
+    let _journal_sequence = r.varint().ok()?;
+    let _created = r.i64().ok()?;
+    let _previous = r.array::<32>().ok()?;
+    r.bytes(1024 * 1024).ok()
+}
+
 /// অনেক snapshot প্রজন্ম থেকে সবচেয়ে নতুন বৈধটা বেছে নেওয়া। নতুনটা
 /// নষ্ট হলে আগেরটায় ফেরা, এটাই পুরনো প্রজন্ম রাখার কারণ।
 pub fn choose_latest_valid_snapshot(blobs: &[Vec<u8>], dmk: &MasterKey) -> Option<Snapshot> {
-    blobs
+    choose_latest_valid_snapshot_for(blobs, dmk, None)
+}
+
+/// নির্দিষ্ট drive এর snapshot বাছা। Version 2 থাকলে version 1
+/// আর দেখা হয় না: পুরনো format এর header বদলানো যায় বলে
+/// ভুয়া বেশি sequence বসিয়ে সেটা জেতানো যেত। একই sequence
+/// দুটো থাকলে hash ধরে নির্দিষ্ট একটাই বাছা হয়, scan এর
+/// ক্রমের ওপর নির্ভর নয়।
+pub fn choose_latest_valid_snapshot_for(
+    blobs: &[Vec<u8>],
+    dmk: &MasterKey,
+    drive_id: Option<&DriveId>,
+) -> Option<Snapshot> {
+    let valid: Vec<Snapshot> = blobs
         .iter()
         .filter_map(|blob| read_snapshot(blob, dmk, None).ok())
-        .max_by_key(|snap| snap.meta.sequence)
+        .filter(|snap| drive_id.is_none_or(|id| &snap.drive_id == id))
+        .collect();
+    // সবচেয়ে নতুন format এর pool ই শুধু: পুরনো format এর
+    // ভুয়া বেশি sequence দিয়ে নতুনটাকে হারানো যাবে না।
+    let best_version = valid
+        .iter()
+        .map(|snap| snap.meta.version)
+        .max()
+        .unwrap_or(0);
+    let pool: Vec<&Snapshot> = valid
+        .iter()
+        .filter(|snap| snap.meta.version == best_version)
+        .collect();
+    pool.into_iter()
+        .max_by(|a, b| {
+            a.meta
+                .sequence
+                .cmp(&b.meta.sequence)
+                .then_with(|| a.meta.hash.cmp(&b.meta.hash))
+        })
+        .cloned()
 }
 
 // ---------------------------------------------------------------------
@@ -1421,12 +2078,27 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     let key_ct = r.bytes(1024)?;
     let total_plaintext_len = r.varint()?;
     let part_size = r.varint()?;
-    let chunk_size = r.varint()? as u32;
+    let chunk_size = r.u32()?;
     let nonce_prefix = r.array()?;
     let plaintext_blake3 = r.array()?;
     let part = read_part_meta(&mut r)?;
-    let part_count = r.varint()? as u32;
+    let part_count = r.u32()?;
     r.finish()?;
+    // গঠন যাচাই: part_count বিশাল হলে rebuild এ missing তালিকা
+    // বানাতে গিয়ে memory ভরত, index সীমার বাইরে হলে manifest
+    // গুলিয়ে যেত। Caption DMK দিয়ে বাঁধা, তবু নষ্ট data তে
+    // app আটকাবে না।
+    if part_count == 0
+        || part_count as u64 > MAX_PARTS
+        || part.index >= part_count
+        || part.chunk_count == 0
+        || chunk_size == 0
+        || chunk_size > 64 * 1024 * 1024
+        || part_size == 0
+        || key_ct.len() != 48
+    {
+        return Err(Error::Malformed("caption fields out of range"));
+    }
     Ok(PartCaption {
         drive_id,
         file_id,
@@ -1475,6 +2147,25 @@ fn short_hex(id: &[u8; 16]) -> String {
     id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// একই revision এর দুই caption এর file-স্তরের তথ্য হুবহু এক
+/// কিনা। Part নিজে আলাদা, বাকি সব মিলতে হবে: chunk/part
+/// মাপ, nonce, hash, মোড়ানো key, নাম, folder, trash অবস্থা।
+/// একটা অমিল মানেই কোন manifest ঠিক জানা নেই, তাই ওই
+/// revision সম্পূর্ণ ধরা যাবে না।
+fn same_caption_metadata(a: &PartCaption, b: &PartCaption) -> bool {
+    a.drive_id == b.drive_id
+        && a.folder_id == b.folder_id
+        && a.part_count == b.part_count
+        && a.total_plaintext_len == b.total_plaintext_len
+        && a.part_size == b.part_size
+        && a.chunk_size == b.chunk_size
+        && a.nonce_prefix == b.nonce_prefix
+        && a.plaintext_blake3 == b.plaintext_blake3
+        && a.wrapped_file_key == b.wrapped_file_key
+        && a.name == b.name
+        && a.trashed == b.trashed
+}
+
 /// Caption গুলো থেকে index আবার বানানো। Folder এর আসল নাম caption
 /// এ থাকে না, তাই অজানা folder এর জায়গায় অস্থায়ী নামের folder
 /// বসে, journal replay হলে আসল নাম ফিরে আসে। Missing part থাকলে
@@ -1496,7 +2187,53 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
     }
 
     for (file_id, mut captions) in by_file {
-        let latest_revision = captions.iter().map(|(c, _)| c.revision).max().unwrap_or(0);
+        // সবচেয়ে নতুন সম্পূর্ণ revision টাই জিতবে। নতুন
+        // revision এর part অর্ধেক উঠে থাকলে (upload মাঝপথে
+        // বন্ধ) আগের সম্পূর্ণ version ফেলে দেওয়া যাবে না (M5)।
+        // কোনোটাই সম্পূর্ণ না হলে সবচেয়ে নতুনটাই, missing
+        // চিহ্ন সহ।
+        let mut revisions: Vec<u64> = captions.iter().map(|(c, _)| c.revision).collect();
+        revisions.sort_unstable();
+        revisions.dedup();
+        let complete = |revision: u64| -> bool {
+            let group: Vec<&(PartCaption, i64)> = captions
+                .iter()
+                .filter(|(c, _)| c.revision == revision)
+                .collect();
+            let Some((first, _)) = group.first() else {
+                return false;
+            };
+            if first.part_count == 0 {
+                return false;
+            }
+            let mut by_index: BTreeMap<u32, &PartMeta> = BTreeMap::new();
+            group.iter().all(|(c, _)| {
+                same_caption_metadata(c, first)
+                    && (c.part.index as usize) < first.part_count as usize
+                    && match by_index.get(&c.part.index) {
+                        // একই part আবার ওঠা সম্পূর্ণতাই, আলাদা
+                        // part একই index দাবি করলে দ্বন্দ্ব।
+                        Some(existing) => *existing == &c.part,
+                        None => {
+                            by_index.insert(c.part.index, &c.part);
+                            true
+                        }
+                    }
+            }) && by_index.len() == first.part_count as usize
+        };
+        let latest_revision = revisions
+            .iter()
+            .rev()
+            .find(|revision| complete(**revision))
+            .copied()
+            .unwrap_or_else(|| revisions.last().copied().unwrap_or(0));
+        if revisions.last().copied().unwrap_or(0) > latest_revision {
+            report.conflicts.push(format!(
+                "file {}: newest revision is incomplete, kept the newest complete revision {}",
+                short_hex(&file_id),
+                latest_revision
+            ));
+        }
         let before = captions.len();
         captions.retain(|(c, _)| c.revision == latest_revision);
         report.stale_parts += before - captions.len();
@@ -1504,27 +2241,33 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
 
         let first = captions[0].0.clone();
         // একই revision এর caption গুলোর মধ্যে মিল যাচাই।
-        for (caption, _) in &captions[1..] {
-            if caption.folder_id != first.folder_id
-                || caption.part_count != first.part_count
-                || caption.total_plaintext_len != first.total_plaintext_len
-                || caption.wrapped_file_key != first.wrapped_file_key
-            {
-                report.conflicts.push(format!(
-                    "file {}: captions of revision {} disagree",
-                    short_hex(&file_id),
-                    latest_revision
-                ));
-                break;
-            }
+        // অমিল থাকলে কোন manifest ঠিক জানা নেই: conflict
+        // দেখানোই যথেষ্ট নয়, file অসম্পূর্ণ চিহ্নিত থাকবে
+        // যাতে ভুল manifest দিয়ে download না হয়।
+        let metadata_conflict = captions[1..]
+            .iter()
+            .any(|(caption, _)| !same_caption_metadata(caption, &first));
+        if metadata_conflict {
+            report.conflicts.push(format!(
+                "file {}: captions of revision {} disagree",
+                short_hex(&file_id),
+                latest_revision
+            ));
         }
 
         let mut parts: BTreeMap<u32, (PartMeta, i64)> = BTreeMap::new();
         let mut duplicate_conflict = false;
+        let mut conflicted_indexes: BTreeSet<u32> = BTreeSet::new();
         for (caption, message_id) in &captions {
             match parts.get(&caption.part.index) {
-                Some((existing, _)) if existing.blake3 != caption.part.blake3 => {
+                Some((existing, _)) if *existing != caption.part => {
                     duplicate_conflict = true;
+                    conflicted_indexes.insert(caption.part.index);
+                }
+                // একই part আবার ওঠা থাকলে নতুন message টাই জীবন্ত
+                // ধরা হয়, পুরনোটা মোছা থাকতে পারে।
+                Some((_, existing_id)) if *message_id > *existing_id => {
+                    parts.insert(caption.part.index, (caption.part.clone(), *message_id));
                 }
                 Some(_) => {}
                 None => {
@@ -1540,10 +2283,14 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
         }
 
         let present: BTreeSet<u32> = parts.keys().copied().collect();
-        let missing_parts: Vec<u32> = (0..first.part_count)
-            .filter(|i| !present.contains(i))
+        // দ্বন্দ্বে থাকা part ও missing হিসেবে চিহ্নিত, নইলে
+        // is_complete() সত্য বলে ভুল file নামাতে যেত।
+        // Metadata অমিলে সব part ই সন্দেহজনক, তাই সব missing।
+        let mut missing_parts: Vec<u32> = (0..first.part_count)
+            .filter(|i| metadata_conflict || !present.contains(i) || conflicted_indexes.contains(i))
             .collect();
-        if !missing_parts.is_empty() || duplicate_conflict {
+        missing_parts.dedup();
+        if !missing_parts.is_empty() || duplicate_conflict || metadata_conflict {
             report.incomplete_files.push(file_id);
         }
 
@@ -1564,10 +2311,34 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
             );
         }
 
-        let name = first
+        let mut name = first
             .name
             .clone()
-            .unwrap_or_else(|| format!("recovered-{}", short_hex(&file_id)));
+            .filter(|n| validate_name(n).is_ok())
+            .unwrap_or_else(|| {
+                if first.name.is_some() {
+                    report.conflicts.push(format!(
+                        "file {}: caption name is not a valid file name, renamed on rebuild",
+                        short_hex(&file_id)
+                    ));
+                }
+                format!("recovered-{}", short_hex(&file_id))
+            });
+        // একই folder এ একই নামে আরেকটা file আগেই ফিরে এলে
+        // দুটোই থাকবে, দ্বিতীয়টার নামে চিহ্ন বসবে, একটা আরেকটাকে
+        // ঢেকে দেবে না।
+        if report
+            .index
+            .files
+            .values()
+            .any(|f| !f.trashed && f.folder == first.folder_id && names_collide(&f.name, &name))
+        {
+            report.conflicts.push(format!(
+                "file {}: name collides in its folder, renamed on rebuild",
+                short_hex(&file_id)
+            ));
+            name = format!("{name} (recovered {})", short_hex(&file_id));
+        }
         let manifest = Manifest {
             file_id,
             total_plaintext_len: first.total_plaintext_len,
@@ -1670,7 +2441,7 @@ mod tests {
         let parts = (0..part_count)
             .map(|i| PartMeta {
                 index: i,
-                ciphertext_len: 1000 + i as u64,
+                ciphertext_len: 2040,
                 blake3: [id.wrapping_add(i as u8); 32],
                 first_chunk: i * 2,
                 chunk_count: 2,
@@ -1682,9 +2453,9 @@ mod tests {
             name: name.to_string(),
             manifest: Manifest {
                 file_id,
-                total_plaintext_len: 5000,
-                part_size: 512 * 1024 * 1024,
-                chunk_size: 1024 * 1024,
+                total_plaintext_len: 2000 * part_count as u64,
+                part_size: 2000,
+                chunk_size: 1000,
                 nonce_prefix: [9u8; 16],
                 plaintext_blake3: [7u8; 32],
                 parts,
@@ -1714,6 +2485,7 @@ mod tests {
             sequence,
             device_id: [5u8; 16],
             timestamp_unix: 1_700_000_000,
+            lamport: sequence,
             record,
         }
     }
@@ -1934,6 +2706,151 @@ mod tests {
     }
 
     #[test]
+    fn journal_same_counter_two_devices_both_apply() {
+        // H1: দুই device একই counter ব্যবহার করলে দুটো record
+        // ই প্রয়োগ হবে, revoke সহ কোনোটা হারাবে না।
+        let mut index = DriveIndex::new();
+        let folder_a = test_folder(2, "FromA");
+        let folder_b = test_folder(3, "FromB");
+        let mut env_a = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: folder_a.clone(),
+            },
+        );
+        env_a.device_id = [10u8; 16];
+        env_a.timestamp_unix = 100;
+        let mut env_b = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: folder_b.clone(),
+            },
+        );
+        env_b.device_id = [11u8; 16];
+        env_b.timestamp_unix = 100;
+        // Revoke record ও একই counter এ অন্য device থেকে।
+        let mut revoke = envelope(
+            1,
+            JournalRecord::DeviceChanged {
+                id: [10u8; 16],
+                state_code: 1,
+                read_only: false,
+                upload_limit_bps: None,
+                download_limit_bps: None,
+                monthly_limit_bytes: None,
+                at_unix: 101,
+            },
+        );
+        revoke.device_id = [12u8; 16];
+        revoke.timestamp_unix = 101;
+        let report = index.replay_journal(vec![env_b, revoke, env_a.clone(), env_a]);
+        assert_eq!(report.applied, 3, "{:?}", report.conflicts);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert!(index.folders.contains_key(&folder_a.id));
+        assert!(index.folders.contains_key(&folder_b.id));
+        assert!(index.journal_applied(&[10u8; 16], 1));
+        assert!(index.journal_applied(&[12u8; 16], 1));
+        assert_eq!(index.next_journal_counter(&[10u8; 16]), 2);
+        assert_eq!(index.next_journal_counter(&[99u8; 16]), 1);
+
+        // একই পরিচয়ে আলাদা record: conflict দেখা যাবে,
+        // দ্বিতীয়টা চুপচাপ প্রয়োগ হবে না।
+        let mut clash = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: test_folder(4, "Clash"),
+            },
+        );
+        clash.device_id = [10u8; 16];
+        clash.timestamp_unix = 102;
+        let report = index.replay_journal(vec![clash]);
+        assert_eq!(report.applied, 0);
+        assert!(matches!(
+            report.conflicts[0].kind,
+            ConflictKind::DuplicateSequence
+        ));
+        assert_eq!(report.conflicts[0].device_id, [10u8; 16]);
+    }
+
+    #[test]
+    fn snapshot_v3_keeps_per_device_journal_state() {
+        let dmk = MasterKey::generate();
+        let mut index = DriveIndex::new();
+        index.journal_mark_applied(&[10u8; 16], 1);
+        index.journal_mark_applied(&[10u8; 16], 3);
+        index.journal_mark_applied(&[11u8; 16], 1);
+        index.journal_mark_seen(&[11u8; 16], 5);
+        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc");
+        assert_eq!(meta.version, 3);
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.index, index);
+        assert_eq!(extract_snapshot_descriptor(&blob).unwrap(), b"desc");
+        assert!(snap.index.journal_applied(&[10u8; 16], 1));
+        assert!(!snap.index.journal_applied(&[10u8; 16], 2));
+        assert_eq!(snap.index.next_journal_counter(&[11u8; 16]), 6);
+    }
+
+    #[test]
+    fn rebuild_prefers_newest_complete_revision() {
+        // M5: নতুন revision অর্ধেক উঠে থাকলে আগের সম্পূর্ণ
+        // version টাই ফিরবে।
+        let dmk = MasterKey::generate();
+        let mut old = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        old.revision = 1;
+        let mut new = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        new.revision = 2;
+        new.manifest.plaintext_blake3 = [9u8; 32];
+        let mut scanned = Vec::new();
+        for part in &old.manifest.parts {
+            scanned.push(ScannedCaption {
+                text: make_caption(&dmk, &PartCaption::from_entry([8u8; 16], &old, part)).unwrap(),
+                message_id: 100 + part.index as i64,
+            });
+        }
+        // নতুন revision এর শুধু প্রথম part উঠেছে।
+        scanned.push(ScannedCaption {
+            text: make_caption(
+                &dmk,
+                &PartCaption::from_entry([8u8; 16], &new, &new.manifest.parts[0]),
+            )
+            .unwrap(),
+            message_id: 200,
+        });
+        let report = rebuild_from_captions(&dmk, &scanned);
+        let rebuilt = &report.index.files[&old.id];
+        assert_eq!(rebuilt.revision, 1);
+        assert!(rebuilt.is_complete());
+        assert!(report.incomplete_files.is_empty());
+        assert_eq!(report.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn rebuild_caption_metadata_disagreement_is_incomplete() {
+        // একই revision এর caption এ chunk_size অমিল: conflict
+        // surface হবে আর file complete বলে ঢুকবে না।
+        let dmk = MasterKey::generate();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        let mut scanned = Vec::new();
+        for part in &file.manifest.parts {
+            let mut caption = PartCaption::from_entry([8u8; 16], &file, part);
+            if part.index == 1 {
+                caption.chunk_size += 1;
+                caption.nonce_prefix = [3u8; 16];
+            }
+            scanned.push(ScannedCaption {
+                text: make_caption(&dmk, &caption).unwrap(),
+                message_id: 100 + part.index as i64,
+            });
+        }
+        let report = rebuild_from_captions(&dmk, &scanned);
+        assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+        assert_eq!(report.incomplete_files, vec![file.id]);
+        let rebuilt = &report.index.files[&file.id];
+        assert!(!rebuilt.is_complete());
+        assert_eq!(rebuilt.missing_parts, vec![0, 1]);
+    }
+
+    #[test]
     fn journal_batch_seal_open_roundtrip() {
         let dmk = MasterKey::generate();
         let records = vec![
@@ -2026,6 +2943,8 @@ mod tests {
         let folder = test_folder(2, "Photos");
         index.folders.insert(folder.id, folder.clone());
         index.last_journal_sequence = 10;
+        index.journal_watermarks.insert([5u8; 16], 10);
+        index.journal_seen.insert([5u8; 16], 10);
         let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"descriptor");
 
         let mut restored = read_snapshot(&blob, &dmk, None).unwrap().index;
@@ -2050,6 +2969,186 @@ mod tests {
         assert!(report.conflicts.is_empty());
         assert!(restored.files[&file.id].trashed);
         assert_eq!(restored.last_journal_sequence, 12);
+    }
+
+    #[test]
+    fn name_validation_windows_rules() {
+        assert!(validate_name("report (final).docx").is_ok());
+        assert!(validate_name("রিপোর্ট.pdf").is_ok());
+        for bad in [
+            "", " a.txt", "a.txt ", "a.txt.", ".", "..", "a/b.txt", "a\\b.txt", "a:b.txt", "CON",
+            "con.txt", "COM1.log", "LPT9", "a<b>.txt",
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad:?} চলবে না");
+        }
+        assert!(validate_name(&"x".repeat(256)).is_err());
+        assert!(names_collide("Note.TXT", "note.txt"));
+    }
+
+    #[test]
+    fn journal_rejects_zero_sequence_and_bad_records() {
+        let mut index = DriveIndex::new();
+        let zero = envelope(
+            0,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&zero).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        // Parent নেই এমন folder ঢুকবে না।
+        let mut orphan = test_folder(6, "Orphan");
+        orphan.parent = Some([99; 16]);
+        let env = envelope(1, JournalRecord::FolderCreated { entry: orphan });
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::MissingFolder
+        );
+        // Root rename/trash যাবে না।
+        let env = envelope(
+            1,
+            JournalRecord::FolderRenamed {
+                id: ROOT_FOLDER_ID,
+                name: "Root".into(),
+                base_revision: 0,
+            },
+        );
+        assert!(index.apply_journal(&env).is_err());
+        // একই folder এ case মিলিয়ে duplicate নাম যাবে না।
+        let env = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        index.apply_journal(&env).unwrap();
+        let env = envelope(
+            2,
+            JournalRecord::FolderCreated {
+                entry: test_folder(6, "docs"),
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+    }
+
+    #[test]
+    fn journal_restore_collision_and_live_purge_rejected() {
+        let mut index = DriveIndex::new();
+        let old = test_file(1, ROOT_FOLDER_ID, "note.txt", 1);
+        let folder = test_folder(2, "TrashBin");
+        let records = vec![
+            envelope(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(old.clone()),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FileTrashed {
+                    id: old.id,
+                    at_unix: 10,
+                    base_revision: 1,
+                },
+            ),
+            envelope(
+                3,
+                JournalRecord::FileAdded {
+                    entry: Box::new(test_file(3, ROOT_FOLDER_ID, "NOTE.txt", 1)),
+                },
+            ),
+            envelope(
+                4,
+                JournalRecord::FolderCreated {
+                    entry: folder.clone(),
+                },
+            ),
+            envelope(
+                5,
+                JournalRecord::FolderTrashed {
+                    id: folder.id,
+                    at_unix: 10,
+                    base_revision: 1,
+                },
+            ),
+        ];
+        assert_eq!(index.replay_journal(records).applied, 5);
+        // একই নামে জীবন্ত file থাকায় restore নয়, দুটো এক নামে নয়।
+        let env = envelope(
+            6,
+            JournalRecord::FileRestored {
+                id: old.id,
+                base_revision: 2,
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        assert!(index.files[&old.id].trashed);
+        // Trash folder এ move নয়।
+        let env = envelope(
+            6,
+            JournalRecord::FileMoved {
+                id: [3; 16],
+                folder: folder.id,
+                base_revision: 1,
+            },
+        );
+        assert!(index.apply_journal(&env).is_err());
+        // জীবন্ত file purge নয়, tombstone লাগবে।
+        let env = envelope(
+            6,
+            JournalRecord::FilePurged {
+                id: [3; 16],
+                base_revision: 1,
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        assert!(index.files.contains_key(&[3; 16]));
+        // আবার trash করে grace period বাড়ানো নয়।
+        let env = envelope(
+            6,
+            JournalRecord::FileTrashed {
+                id: old.id,
+                at_unix: 999,
+                base_revision: 2,
+            },
+        );
+        assert!(index.apply_journal(&env).is_err());
+        assert_eq!(index.files[&old.id].trashed_unix, Some(10));
+    }
+
+    #[test]
+    fn snapshot_header_tampering_is_detected() {
+        let dmk = MasterKey::generate();
+        let (_meta, blob) = make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d");
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 3);
+        // Header এর sequence বদলে trailer hash আবার হিসাব করে
+        // বসালেও AEAD AAD মিলবে না।
+        let mut forged = blob.clone();
+        let body_len = forged.len() - 32;
+        // sequence varint magic(8)+version(1)+drive_id(16) এর পর।
+        forged[25] = 99;
+        let hash = *blake3::hash(&forged[..body_len]).as_bytes();
+        forged[body_len..].copy_from_slice(&hash);
+        assert!(read_snapshot(&forged, &dmk, None).is_err());
+        // অন্য drive এর snapshot বাছা হবে না।
+        assert!(choose_latest_valid_snapshot_for(
+            std::slice::from_ref(&blob),
+            &dmk,
+            Some(&[9; 16])
+        )
+        .is_none());
+        assert!(choose_latest_valid_snapshot_for(&[blob], &dmk, Some(&[8; 16])).is_some());
     }
 
     #[test]
