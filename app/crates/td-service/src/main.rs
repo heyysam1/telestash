@@ -23,6 +23,27 @@
 //! আটকে না থাকে। হাতে চালালে console mode এ চলে, তখন
 //! DriveEnabled উপেক্ষা করা হয় (পরীক্ষার জন্য)।
 
+/// Drive letter এর কঠোর আকার: বাইরের ফাঁক trim করে ঠিক
+/// "X" বা "X:", একটা ASCII অক্ষর, তার বেশি কিছু নয়।
+/// Trim app/installer/settings সব জায়গায় একই, নইলে
+/// registry তে " X" থাকলে একেক জায়গায় একেক letter হতো
+/// (installer upgrade এ T বসিয়ে repair করে দিত)।
+/// "T::", "XY" trim এর পরও বাতিল। Registry পড়ার পথ আর
+/// test দুটোই এটা ব্যবহার করে, যাতে Windows ছাড়াও
+/// যাচাই হয়।
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_drive_letter(text: &str) -> Option<String> {
+    let bytes = text.trim().as_bytes();
+    let valid = !bytes.is_empty()
+        && (bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b':'))
+        && bytes[0].is_ascii_alphabetic();
+    if valid {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod registry {
     use std::ffi::c_void;
@@ -82,13 +103,9 @@ mod registry {
     /// Registry তে বসানো letter, যেমন "X"। অবৈধ মান হলে None,
     /// caller fallback letter ব্যবহার করবে।
     pub fn drive_letter() -> Option<String> {
-        let text = read_string("DriveLetter")?;
-        let letter = text.chars().next()?;
-        if letter.is_ascii_alphabetic() && text.trim_end_matches(':').len() == 1 {
-            Some(format!("{}:", letter.to_ascii_uppercase()))
-        } else {
-            None
-        }
+        // read_string আগেই trim করে, তারপর কঠোর আকার যাচাই:
+        // "T::" জাতীয় মান fallback এ যাবে, T: হয়ে নয়।
+        super::parse_drive_letter(&read_string("DriveLetter")?)
     }
 
     /// Drive চালু আছে কিনা। মান না থাকলে চালু ধরা হয়
@@ -202,7 +219,7 @@ mod win_service {
             .or_else(|| MOUNT_POINT.get().cloned())
             .unwrap_or_else(|| "T:".to_string());
         // Registry তে system drive এর letter বসানো থাকলে
-        // mount চেষ্টাই নয় (AU modify থাকা key থেকে কেউ C:
+        // mount চেষ্টাই নয় (Users modify থাকা key থেকে কেউ C:
         // বসিয়ে দিলেও আসল drive এর ওপর বসবে না)।
         let system_letter = std::env::var("SystemDrive")
             .ok()
@@ -267,10 +284,13 @@ mod win_service {
         }
     }
 
-    /// SCM এর অধীনে চললে true। Console থেকে হাতে চালালে
-    /// dispatcher ব্যর্থ হয় (1063), তখন false, caller console
-    /// mode এ mount করে।
-    pub fn run_as_service(mount_point: &str) -> bool {
+    /// SCM এর অধীনে চললে Ok(true)। Console থেকে হাতে
+    /// চালালে dispatcher ব্যর্থ হয় (1063), তখন Ok(false),
+    /// caller console mode এ mount করে। অন্য dispatcher
+    /// error Err: সেটাকে সাফল্য বলে exit 0 করলে SCM ভাবত
+    /// পরিষ্কার বন্ধ, recovery ও চলত না, drive চুপচাপ
+    /// হারাত।
+    pub fn run_as_service(mount_point: &str) -> Result<bool, u32> {
         let _ = MOUNT_POINT.set(mount_point.to_string());
         unsafe {
             let name = wide("TeleStashService");
@@ -285,10 +305,14 @@ mod win_service {
                 },
             ];
             if StartServiceCtrlDispatcherW(table.as_ptr()) != 0 {
-                return true;
+                return Ok(true);
             }
-            windows_sys::Win32::Foundation::GetLastError()
-                != ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+            let error = windows_sys::Win32::Foundation::GetLastError();
+            if error == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+                Ok(false)
+            } else {
+                Err(error)
+            }
         }
     }
 }
@@ -336,8 +360,13 @@ fn main() {
     // আসল Windows service: SCM কে RUNNING report না করলে
     // `sc start` ১-২ মিনিট আটকে থাকে, installer ও সেই সাথে
     // আটকে যায়। Dispatcher সফল হলে এখানেই শেষ।
-    if win_service::run_as_service(&fallback) {
-        return;
+    match win_service::run_as_service(&fallback) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("td-service: service dispatcher ব্যর্থ (error {error})");
+            std::process::exit(1);
+        }
     }
 
     // Console mode (হাতে চালানো, পরীক্ষা)। --mount স্পষ্ট
@@ -367,4 +396,21 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     println!("td-service: Windows-only component, nothing to do on this platform");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_drive_letter;
+
+    #[test]
+    fn drive_letter_exact_shape_only() {
+        assert_eq!(parse_drive_letter("T").as_deref(), Some("T:"));
+        assert_eq!(parse_drive_letter("t:").as_deref(), Some("T:"));
+        // Registry trim সব জায়গায় একই: app/installer এর
+        // মতো বাইরের ফাঁক চলবে, ভিতরের আকার কঠোর।
+        assert_eq!(parse_drive_letter(" T ").as_deref(), Some("T:"));
+        for bad in ["T::", "XY", "T:\\", "T :", "7", "7:", "", "  ", ":", "é"] {
+            assert_eq!(parse_drive_letter(bad), None, "{bad:?}");
+        }
+    }
 }
