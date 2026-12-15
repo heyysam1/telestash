@@ -97,8 +97,8 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; or remove the drive without admin. createvalueifnotexists
 ; keeps the user's letter/on-off choice across upgrades.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: authusers-modify; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveLetter"; ValueData: "T"; Flags: createvalueifnotexists uninsdeletevalue
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveEnabled"; ValueData: "1"; Flags: createvalueifnotexists uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveLetter"; ValueData: "T"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveEnabled"; ValueData: "1"; Flags: uninsdeletevalue
 ; Explorer drive icon key: the app moves the logo/label when
 ; the letter changes, so it needs write access here too. The
 ; icon itself is written from code (SetDriveIcon) for whatever
