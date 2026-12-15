@@ -11,8 +11,10 @@
 //!
 //! api_id/api_hash code এ বসানো নেই, config থেকে আসে। Public
 //! repository তে কোনো আসল credential যাবে না। Session file
-//! SqliteSession এ থাকে, Windows এ DPAPI দিয়ে মোড়ানো জায়গায়
-//! রাখা পরের ধাপের কাজ, এখন config এর path অনুযায়ী।
+//! SqliteSession এ থাকে; Windows এ app পরিষ্কারভাবে বন্ধ হলে
+//! session.sqlite (+WAL) DPAPI দিয়ে মোড়ানো থাকে, খোলার সময়
+//! আবার খোলে। চলমান অবস্থায় আর crash এর পর plaintext file
+//! থাকে, সেটা সীমা: user profile এর ACL ই তখন ভরসা (H5)।
 //!
 //! অনিশ্চিত, আসল account দিয়ে ছোট পরীক্ষা ছাড়া বলা যাবে না:
 //! channel বানানো raw TL function দিয়ে করা হয়েছে, grammers এর
@@ -97,7 +99,7 @@ impl Default for RateLimits {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TelegramConfig {
     pub api_id: i32,
     pub api_hash: String,
@@ -109,6 +111,19 @@ pub struct TelegramConfig {
     /// কারণ grammers শুধু SOCKS5 বোঝে। Credential থাকতে
     /// পারে, তাই এটা কখনো print বা log হবে না।
     pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for TelegramConfig {
+    /// api_hash আর proxy credential কখনো Debug এ যাবে না।
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("api_id", &self.api_id)
+            .field("api_hash", &"<redacted>")
+            .field("session_path", &self.session_path)
+            .field("limits", &self.limits)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl TelegramConfig {
@@ -127,7 +142,9 @@ impl TelegramConfig {
         if let Some(proxy) = &self.proxy_url {
             // Credential error message এ যাবে না, শুধু scheme।
             let scheme = proxy.split("://").next().unwrap_or("");
-            if !matches!(scheme, "socks5" | "http" | "https") {
+            if !matches!(scheme, "socks5" | "http") {
+                // https proxy তে TLS ছাড়া CONNECT পাঠালে credential
+                // আর গন্তব্য খোলা যেত, তাই সেটা নেওয়া হয় না।
                 return Err(TelegramError::Config(format!(
                     "proxy scheme চলবে না: {scheme} (socks5 বা http লাগবে)"
                 )));
@@ -206,8 +223,21 @@ impl RetryPolicy for FloodWaitPolicy {
                 code: 420,
                 value: Some(seconds),
                 ..
-            }) => ControlFlow::Continue(Duration::from_secs((*seconds) as u64)),
-            InvocationError::Io(_) => ControlFlow::Continue(Duration::from_secs(2)),
+            }) => {
+                // ঋণাত্মক বা absurd মান u64 এ ঘুরে অনন্ত ঘুম
+                // হয়ে যেত। 6 ঘণ্টার বেশি হলে error ফেরত, queue
+                // পরে আবার চেষ্টা করবে।
+                let seconds = *seconds;
+                if !(1..=6 * 3600).contains(&seconds) {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(Duration::from_secs(seconds as u64))
+            }
+            // IO error এ request server এ পৌঁছেছে কিনা জানা
+            // যায় না: send আবার চালালে duplicate message/journal
+            // হতো। উপরের queue স্তর retry করবে, সেখানে
+            // duplicate caption/journal dedupe হয়।
+            InvocationError::Io(_) => ControlFlow::Break(()),
             _ => ControlFlow::Break(()),
         }
     }
@@ -216,7 +246,6 @@ impl RetryPolicy for FloodWaitPolicy {
 /// সহজ গতি সীমা: পরের কাজ কখন শুরু হতে পারবে তার হিসাব।
 /// Bytes এর জন্য সময় = bytes / গতি, message এর জন্য ন্যূনতম ফাঁক।
 struct RateLimiter {
-    next_upload: tokio::time::Instant,
     next_download: tokio::time::Instant,
     next_message: tokio::time::Instant,
 }
@@ -225,7 +254,6 @@ impl RateLimiter {
     fn new() -> Self {
         let now = tokio::time::Instant::now();
         Self {
-            next_upload: now,
             next_download: now,
             next_message: now,
         }
@@ -303,12 +331,276 @@ pub struct TelegramAdapter {
     limiter: Mutex<RateLimiter>,
 }
 
+fn valid_message_id(id: i64) -> Result<i32> {
+    i32::try_from(id)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or(TelegramError::MessageNotFound)
+}
+
+/// Upload গতি সীমা আসলেই মানা reader: byte পড়ার হিসাব ধরে
+/// পরের টুকরোর আগে অপেক্ষা। শুধু part শুরুর আগে ঘুমালে
+/// 512MiB part পুরো গতিতে উঠে যেত।
+struct ThrottledReader<R> {
+    inner: R,
+    bytes_per_sec: Option<u64>,
+    started: Option<tokio::time::Instant>,
+    read_total: u64,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<R> ThrottledReader<R> {
+    fn new(inner: R, bytes_per_sec: Option<u64>) -> Self {
+        Self {
+            inner,
+            bytes_per_sec,
+            started: None,
+            read_total: 0,
+            sleep: None,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ThrottledReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        if let Some(sleep) = &mut self.sleep {
+            match sleep.as_mut().poll(cx) {
+                std::task::Poll::Ready(()) => self.sleep = None,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            let n = (buf.filled().len() - before) as u64;
+            if n > 0 {
+                let started = *self.started.get_or_insert_with(tokio::time::Instant::now);
+                self.read_total += n;
+                if let Some(rate) = self.bytes_per_sec.filter(|r| *r > 0) {
+                    let allowed = Duration::from_secs_f64(self.read_total as f64 / rate as f64);
+                    let deadline = started + allowed;
+                    let now = tokio::time::Instant::now();
+                    if deadline > now {
+                        self.sleep = Some(Box::pin(tokio::time::sleep(deadline - now)));
+                    }
+                }
+            }
+        }
+        poll
+    }
+}
+
+/// Session bundle: main sqlite + WAL একসাথে মোড়ানোর গঠন।
+/// WAL বাদ গেলে শেষ transaction হারাত।
+#[cfg(any(windows, test))]
+fn encode_session_bundle(main: &[u8], wal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + main.len() + wal.len());
+    out.extend_from_slice(b"TDSESS1\0");
+    out.extend_from_slice(&(main.len() as u64).to_be_bytes());
+    out.extend_from_slice(main);
+    out.extend_from_slice(&(wal.len() as u64).to_be_bytes());
+    out.extend_from_slice(wal);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn decode_session_bundle(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let rest = data.strip_prefix(b"TDSESS1\0".as_slice())?;
+    let (len, rest) = rest.split_at_checked(8)?;
+    let main_len = u64::from_be_bytes(len.try_into().ok()?) as usize;
+    let (main, rest) = rest.split_at_checked(main_len)?;
+    let (len, rest) = rest.split_at_checked(8)?;
+    let wal_len = u64::from_be_bytes(len.try_into().ok()?) as usize;
+    let (wal, rest) = rest.split_at_checked(wal_len)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((main.to_vec(), wal.to_vec()))
+}
+
+#[cfg(windows)]
+fn session_wrapped_path(session_path: &std::path::Path) -> PathBuf {
+    let mut path = session_path.as_os_str().to_os_string();
+    path.push(".dpapi");
+    PathBuf::from(path)
+}
+
+#[cfg(windows)]
+fn session_sidecar_path(session_path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut path = session_path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Windows DPAPI (CryptProtectData, current user)। নতুন
+/// dependency নয়, crypt32 সরাসরি, td-service এর advapi32
+/// ধাঁচেই।
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    fn run(protect: bool, input: &[u8]) -> Option<Vec<u8>> {
+        let blob_in = DataBlob {
+            cb_data: u32::try_from(input.len()).ok()?,
+            pb_data: input.as_ptr() as *mut u8,
+        };
+        let mut blob_out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &blob_in,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut blob_out,
+                )
+            } else {
+                CryptUnprotectData(
+                    &blob_in,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut blob_out,
+                )
+            }
+        };
+        if ok == 0 || blob_out.pb_data.is_null() {
+            return None;
+        }
+        let out = unsafe {
+            std::slice::from_raw_parts(blob_out.pb_data, blob_out.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(blob_out.pb_data as *mut c_void);
+        }
+        Some(out)
+    }
+
+    pub fn protect(input: &[u8]) -> Option<Vec<u8>> {
+        run(true, input)
+    }
+
+    pub fn unprotect(input: &[u8]) -> Option<Vec<u8>> {
+        run(false, input)
+    }
+}
+
+/// মোড়ানো session থাকলে খুলে plaintext বসানো (Windows)।
+/// Plaintext ও থাকলে সেটাই জীবন্ত (crash এর পরের অবস্থা),
+/// মোড়ানোটা পুরনো বলে ফেলা হয়।
+#[cfg(windows)]
+fn unwrap_session_file(session_path: &std::path::Path) -> Result<()> {
+    let wrapped = session_wrapped_path(session_path);
+    if !wrapped.exists() {
+        return Ok(());
+    }
+    if session_path.exists() {
+        let _ = std::fs::remove_file(&wrapped);
+        return Ok(());
+    }
+    let protected = std::fs::read(&wrapped)?;
+    let bundle = dpapi::unprotect(&protected)
+        .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে খোলা যায়নি".into()))?;
+    let (main, wal) = decode_session_bundle(&bundle)
+        .ok_or_else(|| TelegramError::Config("মোড়ানো session নষ্ট".into()))?;
+    std::fs::write(session_path, &main)?;
+    if !wal.is_empty() {
+        std::fs::write(session_sidecar_path(session_path, "-wal"), &wal)?;
+    }
+    let _ = std::fs::remove_file(session_sidecar_path(session_path, "-shm"));
+    std::fs::remove_file(&wrapped)?;
+    Ok(())
+}
+
+/// Session file DPAPI দিয়ে মুড়ে plaintext মোছা (Windows)।
+/// ব্যর্থ হলে plaintext যেমন আছে থাকে, error ফেরে।
+#[cfg(windows)]
+fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
+    if !session_path.exists() {
+        return Ok(());
+    }
+    let main = std::fs::read(session_path)?;
+    let wal = std::fs::read(session_sidecar_path(session_path, "-wal")).unwrap_or_default();
+    let bundle = encode_session_bundle(&main, &wal);
+    let protected = dpapi::protect(&bundle)
+        .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে মোড়ানো যায়নি".into()))?;
+    let wrapped = session_wrapped_path(session_path);
+    let tmp = session_sidecar_path(session_path, ".dpapi.tmp");
+    std::fs::write(&tmp, &protected)?;
+    std::fs::rename(&tmp, &wrapped)?;
+    std::fs::remove_file(session_path)?;
+    let _ = std::fs::remove_file(session_sidecar_path(session_path, "-wal"));
+    let _ = std::fs::remove_file(session_sidecar_path(session_path, "-shm"));
+    Ok(())
+}
+
 impl TelegramAdapter {
     /// Session খুলে Telegram এর সাথে যোগাযোগের গঠন তৈরি।
     /// এটা login নয়, শুধু connection এর প্রস্তুতি, আসল request
     /// গেলেই network এ যাবে।
     pub async fn connect(config: TelegramConfig) -> Result<Self> {
         config.validate()?;
+        if let Some(parent) = config.session_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| TelegramError::Config(format!("session folder বানানো যায়নি: {e}")))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        #[cfg(windows)]
+        unwrap_session_file(&config.session_path)?;
         let session = Arc::new(
             SqliteSession::open(&config.session_path)
                 .await
@@ -333,6 +625,18 @@ impl TelegramAdapter {
             proxy_url,
             ..Default::default()
         };
+        #[cfg(unix)]
+        {
+            // Session file এ auth key থাকে, শুধু নিজের পড়ার
+            // অধিকার। Windows এ বন্ধের সময় DPAPI মোড়ানো হয়।
+            use std::os::unix::fs::PermissionsExt;
+            if config.session_path.exists() {
+                let _ = std::fs::set_permissions(
+                    &config.session_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
         let pool = SenderPool::with_configuration(session, config.api_id, params);
         let client = Client::new(pool.handle);
         let pool_task = tokio::spawn(pool.runner.run());
@@ -356,6 +660,22 @@ impl TelegramAdapter {
         if let Some(task) = self.proxy_task {
             task.abort();
         }
+    }
+
+    /// App বন্ধের পথ: connection বন্ধ, pool task শেষ হওয়ার
+    /// অপেক্ষা (sqlite handle ছাড়বে), তারপর Windows এ
+    /// session file DPAPI মোড়ানো (H5)।
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.client.disconnect();
+        self.pool_task.abort();
+        let _ = (&mut self.pool_task).await;
+        if let Some(task) = &mut self.proxy_task {
+            task.abort();
+            let _ = task.await;
+        }
+        #[cfg(windows)]
+        wrap_session_file(&self.config.session_path)?;
+        Ok(())
     }
 
     // ---- Login ধাপ ----
@@ -425,6 +745,12 @@ impl TelegramAdapter {
     /// function এ channel বানানো নেই, raw TL function ব্যবহার
     /// হয়েছে, আসল account এ পরীক্ষা বাকি।
     pub async fn create_private_channel(&self, title: &str) -> Result<ChannelInfo> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 128 {
+            return Err(TelegramError::Config(
+                "channel এর নাম 1 থেকে 128 অক্ষরের মধ্যে হতে হবে".into(),
+            ));
+        }
         let updates = self
             .client
             .invoke(&tl::functions::channels::CreateChannel {
@@ -444,11 +770,19 @@ impl TelegramAdapter {
             tl::enums::Updates::Combined(u) => u.chats,
             _ => Vec::new(),
         };
+        // Updates এ অন্য channel ও থাকতে পারে, নাম মেলা broadcast
+        // টাই নতুন। নাম না মিললে প্রথম broadcast নয়, error।
         for chat in chats {
             if let tl::enums::Chat::Channel(_) = &chat {
                 let channel = Channel::from_raw(&self.client, chat);
-                if channel.kind() == Some(ChannelKind::Broadcast) {
-                    return self.channel_info(channel).await;
+                if channel.kind() == Some(ChannelKind::Broadcast) && channel.title() == title {
+                    let info = self.channel_info(channel).await?;
+                    if info.username.is_some() {
+                        return Err(TelegramError::Config(
+                            "channel public হয়ে গেছে, private থাকার কথা ছিল".into(),
+                        ));
+                    }
+                    return Ok(info);
                 }
             }
         }
@@ -594,14 +928,16 @@ impl TelegramAdapter {
         let builder = self.client.set_admin_rights(channel.peer, user);
         match preset {
             AdminPreset::PostOnly => {
+                // শুধু post। Edit থাকলে caption এর recovery
+                // record বদলে দেওয়া যেত, pin ও দরকার নেই।
                 builder
                     .post_messages(true)
-                    .edit_messages(true)
+                    .edit_messages(false)
                     .delete_messages(false)
                     .add_admins(false)
                     .ban_users(false)
                     .invite_users(false)
-                    .pin_messages(true)
+                    .pin_messages(false)
                     .change_info(false)
                     .await?;
             }
@@ -640,11 +976,56 @@ impl TelegramAdapter {
         if part_bytes.len() as u64 > MAX_PART_BYTES {
             return Err(TelegramError::PartTooLarge(part_bytes.len() as u64));
         }
-        self.wait_upload(part_bytes.len() as u64).await;
-        let mut stream = Cursor::new(part_bytes);
+        // শুরুর আগে ঘুম নয়, reader এই গতি মানবে: নইলে প্রথম
+        // বড় part পুরো গতিতে উঠে যেত।
+        let mut stream = ThrottledReader::new(
+            Cursor::new(part_bytes),
+            self.config.limits.upload_bytes_per_sec,
+        );
         let uploaded = self
             .client
             .upload_stream(&mut stream, part_bytes.len(), opaque_name.to_string())
+            .await?;
+        self.wait_message().await;
+        let message = self
+            .client
+            .send_message(
+                channel.peer,
+                InputMessage::new()
+                    .text(encrypted_caption)
+                    .document(uploaded)
+                    .silent(true),
+            )
+            .await?;
+        Ok(MessageRef {
+            channel_id: channel.bare_id,
+            message_id: message.id() as i64,
+        })
+    }
+
+    /// Disk এর part file stream করে তোলা, RAM এ পুরোটা নয়,
+    /// গতি সীমা reader এই মানা হয়।
+    pub async fn upload_part_file(
+        &self,
+        channel: &ChannelInfo,
+        opaque_name: &str,
+        path: &std::path::Path,
+        encrypted_caption: &str,
+    ) -> Result<MessageRef> {
+        if encrypted_caption.chars().count() > MAX_CAPTION_CHARS {
+            return Err(TelegramError::CaptionTooLong(
+                encrypted_caption.chars().count(),
+            ));
+        }
+        let size = tokio::fs::metadata(path).await?.len();
+        if size > MAX_PART_BYTES {
+            return Err(TelegramError::PartTooLarge(size));
+        }
+        let file = tokio::fs::File::open(path).await?;
+        let mut stream = ThrottledReader::new(file, self.config.limits.upload_bytes_per_sec);
+        let uploaded = self
+            .client
+            .upload_stream(&mut stream, size as usize, opaque_name.to_string())
             .await?;
         self.wait_message().await;
         let message = self
@@ -690,7 +1071,7 @@ impl TelegramAdapter {
     ) -> Result<u64> {
         let messages = self
             .client
-            .get_messages_by_id(channel.peer, &[message_id as i32])
+            .get_messages_by_id(channel.peer, &[valid_message_id(message_id)?])
             .await?;
         let message = messages
             .into_iter()
@@ -701,9 +1082,12 @@ impl TelegramAdapter {
         let mut download = self.client.iter_download(&media);
         let mut total = 0u64;
         while let Some(chunk) = download.next().await? {
+            total += chunk.len() as u64;
+            if total > MAX_PART_BYTES {
+                return Err(TelegramError::PartTooLarge(total));
+            }
             self.wait_download(chunk.len() as u64).await;
             writer.write_all(&chunk).await?;
-            total += chunk.len() as u64;
         }
         writer.flush().await?;
         Ok(total)
@@ -744,25 +1128,20 @@ impl TelegramAdapter {
         channel: &ChannelInfo,
         message_ids: &[i64],
     ) -> Result<usize> {
-        let ids: Vec<i32> = message_ids.iter().map(|id| *id as i32).collect();
-        Ok(self.client.delete_messages(channel.peer, &ids).await?)
+        let ids: Vec<i32> = message_ids
+            .iter()
+            .map(|id| valid_message_id(*id))
+            .collect::<Result<Vec<_>>>()?;
+        // Telegram এক ডাকে সীমিত message মোছে, বড় purge
+        // টুকরো করে পাঠাতে হয়, নইলে পুরোটাই ব্যর্থ হতো।
+        let mut deleted = 0usize;
+        for chunk in ids.chunks(100) {
+            deleted += self.client.delete_messages(channel.peer, chunk).await?;
+        }
+        Ok(deleted)
     }
 
     // ---- গতি সীমা ----
-
-    async fn wait_upload(&self, bytes: u64) {
-        let wait = {
-            let mut limiter = self.limiter.lock().await;
-            let now = tokio::time::Instant::now();
-            let start = limiter.next_upload.max(now);
-            limiter.next_upload =
-                start + transfer_duration(bytes, self.config.limits.upload_bytes_per_sec);
-            start.duration_since(now)
-        };
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-    }
 
     async fn wait_download(&self, bytes: u64) {
         let wait = {
@@ -816,7 +1195,9 @@ pub struct GrammersTransport {
 
 impl GrammersTransport {
     pub fn connect(config: TelegramConfig) -> std::result::Result<Self, EngineError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        // এক thread ই যথেষ্ট, কাজগুলো একে একে block_on হয়।
+        // Idle RAM আর CPU দুটোই কম থাকে।
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| EngineError::Transport(e.to_string()))?;
@@ -846,6 +1227,46 @@ impl GrammersTransport {
         };
         self.channels.insert(info.bare_id, info);
         reference
+    }
+
+    /// UI র settings থেকে গতি সীমা, kbps এ। None বা 0 মানে
+    /// সীমা নেই।
+    pub fn set_rate_limits(&mut self, upload_kbps: Option<u64>, download_kbps: Option<u64>) {
+        let convert =
+            |kbps: Option<u64>| kbps.filter(|v| *v > 0).map(|v| v.saturating_mul(1024 / 8));
+        self.adapter.config.limits.upload_bytes_per_sec = convert(upload_kbps);
+        self.adapter.config.limits.download_bytes_per_sec = convert(download_kbps);
+    }
+
+    /// সীমা ছাড়ালে None, পুরো scan ব্যর্থ নয়।
+    fn download_capped(&mut self, channel_id: i64, message_id: i64, cap: u64) -> Option<Vec<u8>> {
+        struct Capped {
+            buf: Vec<u8>,
+            cap: u64,
+        }
+        impl std::io::Write for Capped {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.buf.len() as u64 + data.len() as u64 > self.cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "record too large",
+                    ));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut capped = Capped {
+            buf: Vec::new(),
+            cap,
+        };
+        match self.download_part_to_writer(channel_id, message_id, &mut capped) {
+            Ok(_) => Some(capped.buf),
+            Err(_) => None,
+        }
     }
 
     fn apply_state(&mut self, state: LoginState) -> LoginStep {
@@ -882,11 +1303,18 @@ impl ChannelTransport for GrammersTransport {
             .login_token
             .take()
             .ok_or_else(|| EngineError::Transport("আগে phone নম্বর দিতে হবে".into()))?;
-        let state = map_err(
-            self.runtime
-                .block_on(self.adapter.submit_code(&token, code)),
-        )?;
-        Ok(self.apply_state(state))
+        // ভুল code এ token ফেলে দিলে আবার code চাইতে হতো।
+        // ব্যর্থ হলে token ফিরিয়ে রেখে আবার চেষ্টা চলবে।
+        match self
+            .runtime
+            .block_on(self.adapter.submit_code(&token, code))
+        {
+            Ok(state) => Ok(self.apply_state(state)),
+            Err(e) => {
+                self.login_token = Some(token);
+                Err(EngineError::Transport(e.to_string()))
+            }
+        }
     }
 
     fn submit_password(&mut self, password: &str) -> std::result::Result<LoginStep, EngineError> {
@@ -904,7 +1332,17 @@ impl ChannelTransport for GrammersTransport {
     }
 
     fn sign_out(&mut self) -> std::result::Result<(), EngineError> {
-        map_err(self.runtime.block_on(self.adapter.sign_out()))
+        let result = map_err(self.runtime.block_on(self.adapter.sign_out()));
+        // পুরনো account এর channel reference আর login token
+        // পরের account এ চলবে না।
+        self.channels.clear();
+        self.login_token = None;
+        self.password_token = None;
+        result
+    }
+
+    fn shutdown(&mut self) -> std::result::Result<(), EngineError> {
+        map_err(self.runtime.block_on(self.adapter.shutdown()))
     }
 
     fn create_private_channel(
@@ -920,7 +1358,13 @@ impl ChannelTransport for GrammersTransport {
 
     fn list_channels(&mut self) -> std::result::Result<Vec<ChannelRef>, EngineError> {
         let infos = map_err(self.runtime.block_on(self.adapter.list_channels()))?;
-        Ok(infos.into_iter().map(|info| self.remember(info)).collect())
+        // Public channel বাছাইয়ের তালিকায় নয়: encrypted হলেও
+        // part আর record সবার চোখে যাওয়া ঠিক নয়।
+        Ok(infos
+            .into_iter()
+            .filter(|info| info.username.is_none())
+            .map(|info| self.remember(info))
+            .collect())
     }
 
     fn set_channel_photo(
@@ -957,6 +1401,23 @@ impl ChannelTransport for GrammersTransport {
         Ok(message.message_id)
     }
 
+    fn upload_part_file(
+        &mut self,
+        channel_id: i64,
+        opaque_name: &str,
+        path: &std::path::Path,
+        caption: &str,
+    ) -> std::result::Result<i64, EngineError> {
+        let channel = self.channel(channel_id)?;
+        let message = map_err(self.runtime.block_on(self.adapter.upload_part_file(
+            &channel,
+            opaque_name,
+            path,
+            caption,
+        )))?;
+        Ok(message.message_id)
+    }
+
     fn download_part(
         &mut self,
         channel_id: i64,
@@ -969,6 +1430,46 @@ impl ChannelTransport for GrammersTransport {
                 .block_on(self.adapter.download_part(&channel, message_id, &mut out)),
         )?;
         Ok(out)
+    }
+
+    fn download_part_to_writer(
+        &mut self,
+        channel_id: i64,
+        message_id: i64,
+        writer: &mut dyn std::io::Write,
+    ) -> std::result::Result<u64, EngineError> {
+        let channel = self.channel(channel_id)?;
+        // Sync writer কে async দিকে পৌঁছে দেওয়া ছোট সেতু:
+        // chunk জমিয়ে লেখা, একবারে এক chunk ই RAM এ।
+        struct Bridge<'a>(&'a mut dyn std::io::Write);
+        impl tokio::io::AsyncWrite for Bridge<'_> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(self.0.write(buf))
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(self.0.flush())
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut bridge = Bridge(writer);
+        map_err(
+            self.runtime.block_on(
+                self.adapter
+                    .download_part(&channel, message_id, &mut bridge),
+            ),
+        )
     }
 
     fn post_record(
@@ -1033,13 +1534,47 @@ impl ChannelTransport for GrammersTransport {
             self.runtime
                 .block_on(self.adapter.scan_captions(&channel, None)),
         )?;
+        // সব record document নামানো নয়: descriptor আর snapshot
+        // শুধু নতুন কয়েকটা, journal সব কিন্তু মাপের সীমা সহ।
+        // Channel এ অন্য কেউ বড় document দিলে সেটা RAM ভরবে
+        // না, record টা বাদ যাবে আর engine সতর্কতা দেখাবে।
+        let mut descriptor_ids: Vec<i64> = Vec::new();
+        let mut snapshot_ids: Vec<i64> = Vec::new();
+        for (message, caption) in &captions {
+            if caption == &format!("{RECORD_CAPTION_PREFIX}descriptor") {
+                descriptor_ids.push(message.message_id);
+            } else if caption == &format!("{RECORD_CAPTION_PREFIX}snapshot") {
+                snapshot_ids.push(message.message_id);
+            }
+        }
+        descriptor_ids.sort_unstable_by(|a, b| b.cmp(a));
+        snapshot_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let keep_descriptors: std::collections::HashSet<i64> =
+            descriptor_ids.into_iter().take(16).collect();
+        let keep_snapshots: std::collections::HashSet<i64> =
+            snapshot_ids.into_iter().take(8).collect();
         let mut out = Vec::new();
         for (message, caption) in captions {
-            // Record message এর document নামাতে হয়, part এর নয়।
-            let document = if caption.starts_with(RECORD_CAPTION_PREFIX) {
-                Some(self.download_part(channel_id, message.message_id)?)
+            let cap = if caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
+                if !keep_descriptors.contains(&message.message_id) {
+                    continue;
+                }
+                Some(1024 * 1024u64)
+            } else if caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
+                if !keep_snapshots.contains(&message.message_id) {
+                    continue;
+                }
+                Some(64 * 1024 * 1024)
+            } else if caption == format!("{RECORD_CAPTION_PREFIX}journal") {
+                Some(16 * 1024 * 1024)
+            } else if caption.starts_with(RECORD_CAPTION_PREFIX) {
+                Some(1024 * 1024)
             } else {
                 None
+            };
+            let document = match cap {
+                Some(cap) => self.download_capped(channel_id, message.message_id, cap),
+                None => None,
             };
             out.push(ScannedMessage {
                 message_id: message.message_id,
@@ -1121,7 +1656,7 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
         let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
         (host.to_string(), port.parse().map_err(|_| bad())?)
     };
-    if host.is_empty() {
+    if host.is_empty() || port == 0 || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad());
     }
     let (username, password) = match authority {
@@ -1192,13 +1727,42 @@ async fn bridge_one(
     mut client: tokio::net::TcpStream,
     upstream: &ProxyParts,
 ) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    // Handshake এ timeout, ঝুলে থাকা connection thread আটকাবে না।
+    let handshake = tokio::time::timeout(Duration::from_secs(15), async {
+        bridge_setup(&mut client, upstream).await
+    })
+    .await;
+    let tunnel = match handshake {
+        Ok(Ok(tunnel)) => tunnel,
+        _ => return Ok(()),
+    };
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut tunnel_read, mut tunnel_write) = tunnel.into_split();
+    let up = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut client_read, &mut tunnel_write).await;
+        let _ = tunnel_write.shutdown().await;
+    });
+    let down = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut tunnel_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    });
+    let _ = tokio::join!(up, down);
+    Ok(())
+}
+
+async fn bridge_setup(
+    client: &mut tokio::net::TcpStream,
+    upstream: &ProxyParts,
+) -> std::io::Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // SOCKS5 greeting: version, method count, methods।
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
     if head[0] != 5 {
-        return Ok(());
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut methods = vec![0u8; head[1] as usize];
     client.read_exact(&mut methods).await?;
@@ -1210,7 +1774,7 @@ async fn bridge_one(
     client.read_exact(&mut req).await?;
     if req[0] != 5 || req[1] != 1 {
         client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        return Ok(());
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     let host = match req[3] {
         1 => {
@@ -1232,12 +1796,19 @@ async fn bridge_one(
         }
         _ => {
             client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            return Ok(());
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
     };
     let mut port_bytes = [0u8; 2];
     client.read_exact(&mut port_bytes).await?;
     let port = u16::from_be_bytes(port_bytes);
+    // এই tunnel শুধু Telegram DC র জন্য, port 443 ছাড়া নয়।
+    // স্থানীয় অন্য process এটা দিয়ে যেকোনো জায়গায় যাবে না।
+    // Host এ CRLF থাকলে CONNECT request এ header ঢুকে যেত।
+    if port != 443 || host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
 
     // Upstream HTTP proxy তে CONNECT tunnel।
     let mut tunnel =
@@ -1261,35 +1832,36 @@ async fn bridge_one(
         }
         response.push(byte[0]);
     }
-    let status_ok = response
-        .split(|b| *b == b'\n')
-        .next()
-        .map(|line| line.windows(3).any(|w| w == b"200"))
-        .unwrap_or(false);
+    let first_line = response.split(|b| *b == b'\n').next().unwrap_or(&[]);
+    let status_ok = {
+        let text = String::from_utf8_lossy(first_line);
+        let mut parts = text.split_whitespace();
+        matches!(parts.next(), Some(v) if v.starts_with("HTTP/")) && parts.next() == Some("200")
+    };
     if !status_ok {
         client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        return Ok(());
+        return Err(std::io::ErrorKind::ConnectionRefused.into());
     }
     client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
-
-    // দুই দিকেই data চালাচালি, একদিক বন্ধ হলে শেষ।
-    let (mut client_read, mut client_write) = client.into_split();
-    let (mut tunnel_read, mut tunnel_write) = tunnel.into_split();
-    let up = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut client_read, &mut tunnel_write).await;
-        let _ = tunnel_write.shutdown().await;
-    });
-    let down = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut tunnel_read, &mut client_write).await;
-        let _ = client_write.shutdown().await;
-    });
-    let _ = tokio::join!(up, down);
-    Ok(())
+    Ok(tunnel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_bundle_roundtrip() {
+        let bundle = encode_session_bundle(b"main-db", b"wal-bytes");
+        assert_eq!(
+            decode_session_bundle(&bundle).unwrap(),
+            (b"main-db".to_vec(), b"wal-bytes".to_vec())
+        );
+        assert!(decode_session_bundle(b"junk").is_none());
+        let mut truncated = bundle.clone();
+        truncated.pop();
+        assert!(decode_session_bundle(&truncated).is_none());
+    }
 
     #[test]
     fn config_validation() {

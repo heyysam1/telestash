@@ -10,7 +10,7 @@
 //! সাফল্য নয়।
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slint::ComponentHandle;
@@ -55,6 +55,9 @@ impl ChannelTransport for AppTransport {
     fn sign_out(&mut self) -> Result<()> {
         delegate!(self, sign_out())
     }
+    fn shutdown(&mut self) -> Result<()> {
+        delegate!(self, shutdown())
+    }
     fn create_private_channel(&mut self, title: &str) -> Result<ChannelRef> {
         delegate!(self, create_private_channel(title))
     }
@@ -63,6 +66,23 @@ impl ChannelTransport for AppTransport {
     }
     fn upload_part(&mut self, c: i64, n: &str, b: &[u8], cap: &str) -> Result<i64> {
         delegate!(self, upload_part(c, n, b, cap))
+    }
+    fn upload_part_file(
+        &mut self,
+        c: i64,
+        n: &str,
+        path: &std::path::Path,
+        cap: &str,
+    ) -> Result<i64> {
+        delegate!(self, upload_part_file(c, n, path, cap))
+    }
+    fn download_part_to_writer(
+        &mut self,
+        c: i64,
+        m: i64,
+        w: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        delegate!(self, download_part_to_writer(c, m, w))
     }
     fn download_part(&mut self, c: i64, m: i64) -> Result<Vec<u8>> {
         delegate!(self, download_part(c, m))
@@ -126,7 +146,177 @@ fn load_transport(dir: &std::path::Path) -> AppTransport {
     }
 }
 
+impl AppTransport {
+    fn set_rate_limits(&mut self, upload_kbps: Option<u64>, download_kbps: Option<u64>) {
+        if let AppTransport::Real(t) = self {
+            t.set_rate_limits(upload_kbps, download_kbps);
+        }
+    }
+}
+
+/// Autostart toggle আসল registry তে: HKCU Run, এই user এর জন্য।
+/// Installer এর per-machine (HKLM) entry থাকলে HKCU তে আরেকটা
+/// বসানো হয় না, নইলে logon এ app দুবার উঠত। Off করলে দুটোই
+/// সরানোর চেষ্টা হয়; HKLM টা admin ছাড়া সরতে না পারলেও
+/// `--autostart` দিয়ে ওঠা app settings দেখে নিজে বন্ধ হয়ে
+/// যায়, তাই toggle টা তবু সত্যি থাকে।
+fn set_autostart(enabled: bool) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let windir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let reg = windir.join("System32").join("reg.exe");
+        let run_key = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let machine_entry = std::process::Command::new(&reg)
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "TeleStash",
+                ])
+                .creation_flags(0x0800_0000)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false);
+            if !machine_entry {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(&reg)
+                        .args([
+                            "add",
+                            run_key,
+                            "/v",
+                            "TeleStash",
+                            "/t",
+                            "REG_SZ",
+                            "/d",
+                            &format!("\"{}\" --autostart", exe.to_string_lossy()),
+                            "/f",
+                        ])
+                        .creation_flags(0x0800_0000)
+                        .output();
+                }
+            }
+        } else {
+            for key in [
+                run_key,
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            ] {
+                let _ = std::process::Command::new(&reg)
+                    .args(["delete", key, "/v", "TeleStash", "/f"])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
 type AppEngine = Engine<AppTransport>;
+
+/// Drive যোগ/সরানো আসল service এ। সফল হলেই settings
+/// বদলায়; ব্যর্থ হলে আগের অবস্থাই থাকে, error status এ।
+fn apply_drive_present(engine: &mut AppEngine, present: bool) -> String {
+    let mut svc = td_app::install::SystemServiceControl;
+    let mut icon = td_app::install::SystemDriveIconControl;
+    let mut store = td_app::install::SystemDriveStateStore;
+    let letter = engine.settings.drive_letter;
+    let result = if present {
+        td_app::install::add_drive(&mut svc, &mut icon, &mut store, letter)
+    } else {
+        td_app::install::remove_drive(&mut svc, &mut icon, &mut store, letter)
+    };
+    match result {
+        Ok(outcome) => {
+            engine.settings.drive_enabled = present;
+            match outcome.warning {
+                Some(warning) => format!(
+                    "{} Logo could not be updated: {warning}",
+                    if present {
+                        "Drive added."
+                    } else {
+                        "Drive removed."
+                    }
+                ),
+                None => {
+                    if present {
+                        "Drive added".into()
+                    } else {
+                        "Drive removed".into()
+                    }
+                }
+            }
+        }
+        Err(e) => e,
+    }
+}
+
+/// Settings থেকে letter বদল। UI action `drive-letter-X` বা
+/// submit `drive-letter` দিয়ে আসে। সফল হলেই settings এর
+/// letter বদলায়; ব্যর্থ হলে পুরনোটাই থাকে।
+fn apply_letter_change(engine: &mut AppEngine, input: &str) -> String {
+    let new = match td_app::install::parse_drive_letter_input(input) {
+        Ok(letter) => letter,
+        Err(e) => return e,
+    };
+    let mut svc = td_app::install::SystemServiceControl;
+    let mut icon = td_app::install::SystemDriveIconControl;
+    let mut store = td_app::install::SystemDriveStateStore;
+    let probe = td_app::install::SystemLetterProbe;
+    match td_app::install::change_drive_letter(
+        &mut svc,
+        &mut icon,
+        &mut store,
+        &probe,
+        engine.settings.drive_letter,
+        new,
+        engine.settings.drive_enabled,
+    ) {
+        Ok(outcome) => {
+            engine.settings.drive_letter = outcome.letter;
+            match outcome.warning {
+                Some(warning) => format!(
+                    "Drive moved to {}:. Logo could not be updated: {warning}",
+                    outcome.letter
+                ),
+                None => format!("Drive letter changed to {}:", outcome.letter),
+            }
+        }
+        Err(e) => e,
+    }
+}
+
+/// Avatar circle এর initials: নামের প্রথম দুই শব্দের প্রথম
+/// অক্ষর, এক শব্দ হলে প্রথম দুই অক্ষর। নাম না থাকলে "?"
+/// যাতে circle ফাঁকা না থাকে।
+fn account_initials(name: Option<&str>) -> String {
+    let words: Vec<&str> = name
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+        .collect();
+    let mut initials = String::new();
+    if words.len() >= 2 {
+        for word in &words[..2] {
+            if let Some(c) = word.chars().find(|c| c.is_alphanumeric()) {
+                initials.extend(c.to_uppercase());
+            }
+        }
+    } else if let Some(word) = words.first() {
+        for c in word.chars().filter(|c| c.is_alphanumeric()).take(2) {
+            initials.extend(c.to_uppercase());
+        }
+    }
+    if initials.is_empty() {
+        "?".to_string()
+    } else {
+        initials
+    }
+}
 
 fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     let now = now_unix();
@@ -199,6 +389,8 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
             .unwrap_or_else(|| "Not signed in".to_string())
             .into(),
     );
+    window.set_account_initials(account_initials(engine.account_name.as_deref()).into());
+    window.set_needs_passphrase_reset(engine.needs_passphrase_reset());
     window.set_passphrase_text(
         engine
             .reveal_passphrase()
@@ -304,7 +496,11 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
         ActivityFilter::Downloads => 2,
     });
     let status = if status.is_empty() {
-        engine.session_error.as_deref().unwrap_or("")
+        engine
+            .session_error
+            .as_deref()
+            .or(engine.last_error.as_deref())
+            .unwrap_or("")
     } else {
         status
     };
@@ -444,7 +640,9 @@ fn spawn_upload_worker(
         // দেখে নেওয়া। Block/revoke হয়ে থাকলে sync lock করে দেবে।
         {
             let mut engine = engine.lock().unwrap();
-            if engine.is_unlocked() {
+            // Metered connection এ sync scan ও নয়, শুধু upload
+            // থামানো যথেষ্ট নয়।
+            if engine.is_unlocked() && !engine.queue.metered_pause {
                 let _ = engine.sync_from_channel();
                 if engine.is_unlocked() {
                     let _ = engine.auto_sync_once(now_unix());
@@ -487,11 +685,52 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     }
     let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
+    // Logon এ Run entry দিয়ে উঠলে (--autostart) settings এ
+    // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
+    // এর HKLM entry admin ছাড়া সরানো যায় না, এই পথেই toggle
+    // টা তবু কাজ করে। হাতে খুললে flag থাকে না, সবসময় খুলবে।
+    if std::env::args().any(|a| a == "--autostart")
+        && !Settings::load(&dir.join("settings.txt")).autostart
+    {
+        return Ok(());
+    }
     let transport = load_transport(&dir);
     let mut engine = Engine::new(transport, Settings::default())
         .with_session_store(Box::new(KeyringSessionStore));
     engine.cache_dir = Some(dir.join("cache"));
+    engine.spool_dir = Some(dir.join("pending-spool"));
     engine.load_local_state(&dir);
+    // Drive letter/enabled এর আসল জায়গা registry, service
+    // ওখান থেকেই mount করে। Settings তার সাথে মিলিয়ে নেওয়া,
+    // যাতে পর্দায় যেটা দেখায় সেটাই Explorer এ থাকে।
+    {
+        use td_app::install::DriveStateStore;
+        let mut store = td_app::install::SystemDriveStateStore;
+        let mut changed = false;
+        if let Some(letter) = store.read_letter() {
+            if letter != engine.settings.drive_letter {
+                engine.settings.drive_letter = letter;
+                changed = true;
+            }
+        }
+        if let Some(enabled) = store.read_enabled() {
+            if enabled != engine.settings.drive_enabled {
+                engine.settings.drive_enabled = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = engine.save_local_state(&dir);
+        }
+    }
+    // Metered connection হলে upload শুরুতেই থামা থাকবে।
+    if td_app::install::connection_is_metered() == Some(true) {
+        engine.queue.metered_pause = true;
+    }
+    engine.transport.set_rate_limits(
+        engine.settings.upload_limit_kbps,
+        engine.settings.download_limit_kbps,
+    );
     let mut status = String::new();
     // Session থাকলে login ধাপ বাদ, আগের channel থাকলে সেটাই বেছে
     // passphrase ধাপে যাওয়া। Network না থাকলে error লেখা থাকবে।
@@ -527,7 +766,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         Ok(false) => {}
         Err(e) => status = e.to_string(),
     }
+    if status.is_empty() && engine.queue.metered_pause {
+        status = "Metered connection: uploads paused".into();
+    }
     let engine = Arc::new(Mutex::new(engine));
+    // Drive এর service এই pipe দিয়ে file চায়। Lock থাকলে
+    // backend নিজেই ReadOnly বলে, তাই সবসময় চালু থাকা নিরাপদ।
+    #[cfg(windows)]
+    td_app::mount_backend::spawn_pipe_server(engine.clone(), dir.join("mount-staging"));
     let worker_running = Arc::new(AtomicBool::new(false));
     let window = MainWindow::new()?;
     window.set_page(page_for_state(&engine.lock().unwrap().state).into());
@@ -536,6 +782,92 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     if engine.lock().unwrap().is_unlocked() {
         spawn_upload_worker(&engine, &dir, window.as_weak(), &worker_running);
     }
+    // পেছনের হিসাব: lock timeout আর মাঝে মাঝে sync। প্রতি
+    // মিনিটে একবার দেখা, sync পাঁচ মিনিট পরপর। Lock হলে
+    // pipe backend নিজেই ReadOnly হয়ে যায়।
+    let last_activity = Arc::new(AtomicI64::new(now_unix()));
+    {
+        let engine = engine.clone();
+        let dir = dir.clone();
+        let weak = window.as_weak();
+        let worker = worker_running.clone();
+        let last_activity = last_activity.clone();
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                tick += 1;
+                // Metered যাচাই lock এর বাইরে, COM ডাক ধীর
+                // হলেও UI আটকাবে না। জানা না গেলে আগের অবস্থা।
+                let metered = td_app::install::connection_is_metered();
+                let mut locked_now = false;
+                let mut queued = false;
+                let mut metered_msg: Option<&str> = None;
+                {
+                    let mut engine = engine.lock().unwrap();
+                    if let Some(metered) = metered {
+                        if metered != engine.queue.metered_pause {
+                            engine.queue.metered_pause = metered;
+                            metered_msg = Some(if metered {
+                                "Metered connection: uploads paused"
+                            } else {
+                                "Connection is no longer metered: uploads resumed"
+                            });
+                            if !metered && engine.is_unlocked() {
+                                queued = true;
+                            }
+                        }
+                    }
+                    if engine.is_unlocked() {
+                        let timeout = engine.settings.lock_timeout_min;
+                        if timeout > 0
+                            && now_unix() - last_activity.load(Ordering::SeqCst)
+                                >= (timeout as i64).saturating_mul(60)
+                        {
+                            engine.lock();
+                            let _ = engine.save_local_state(&dir);
+                            locked_now = true;
+                        } else if tick % 5 == 0 && !engine.queue.metered_pause {
+                            let _ = engine.sync_from_channel();
+                            if engine.is_unlocked() {
+                                queued = engine
+                                    .auto_sync_once(now_unix())
+                                    .map(|n| n > 0)
+                                    .unwrap_or(false);
+                            }
+                            let _ = engine.save_local_state(&dir);
+                        }
+                    }
+                }
+                if locked_now {
+                    let weak2 = weak.clone();
+                    let engine2 = engine.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak2.upgrade() {
+                            if let Ok(engine) = engine2.try_lock() {
+                                window.set_page("lock".into());
+                                refresh(&window, &engine, "");
+                            }
+                        }
+                    });
+                }
+                if let Some(msg) = metered_msg {
+                    let weak2 = weak.clone();
+                    let engine2 = engine.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak2.upgrade() {
+                            if let Ok(engine) = engine2.try_lock() {
+                                refresh(&window, &engine, msg);
+                            }
+                        }
+                    });
+                }
+                if queued {
+                    spawn_upload_worker(&engine, &dir, weak.clone(), &worker);
+                }
+            }
+        });
+    }
 
     let weak = window.as_weak();
     let eng = engine.clone();
@@ -543,7 +875,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let worker = worker_running.clone();
     let mut purge_armed = false;
     let mut logo_pending_existing: Option<bool> = None;
+    let activity = last_activity.clone();
     window.on_action(move |action| {
+        activity.store(now_unix(), Ordering::SeqCst);
         let Some(window) = weak.upgrade() else { return };
         let mut engine = eng.lock().unwrap();
         let mut status = String::new();
@@ -618,48 +952,43 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 "pause-queue" => engine.pause_queue(),
                 "resume-queue" => {
                     engine.resume_queue();
+                    if engine.queue.metered_pause {
+                        status =
+                            "Metered connection: uploads stay paused until it ends".into();
+                    }
                     // আসল চালানো পেছনের thread এ, নিচে spawn হবে।
                 }
-                "drive-on" => engine.settings.drive_enabled = true,
-                "drive-off" => engine.settings.drive_enabled = false,
+                // Drive toggle শুধু settings নয়, আসল service ও
+                // চালু/বন্ধ হয়, ব্যর্থ হলে settings আগেরটাই।
+                "drive-on" => status = apply_drive_present(&mut engine, true),
+                "drive-off" => status = apply_drive_present(&mut engine, false),
+                a if a.starts_with("drive-letter-") => {
+                    status = apply_letter_change(
+                        &mut engine,
+                        a.trim_start_matches("drive-letter-"),
+                    );
+                }
                 "remove-drive-ask" => window.set_show_remove_warning(true),
                 "remove-drive" => {
                     // Warning popup UI তে দেখানো হয়েছে, হ্যাঁ এখানে
                     // এসেছে। Service বন্ধ, drive সরে যাবে, app থাকবে।
                     // Explorer এর logo icon ও সাথে সরে যাবে।
-                    let mut svc = td_app::install::SystemServiceControl;
-                    let mut icon = td_app::install::SystemDriveIconControl;
-                    match td_app::install::remove_drive(
-                        &mut svc,
-                        &mut icon,
-                        engine.settings.drive_letter,
-                    ) {
-                        Ok(()) => {}
-                        Err(e) => status = e,
-                    }
-                    engine.settings.drive_enabled = false;
-                    if status.is_empty() {
-                        status = "Drive removed".into();
-                    }
+                    status = apply_drive_present(&mut engine, false);
                 }
                 "add-drive" => {
                     // Service চালু, Explorer এ logo icon ও ফিরবে।
-                    let mut svc = td_app::install::SystemServiceControl;
-                    let mut icon = td_app::install::SystemDriveIconControl;
-                    match td_app::install::add_drive(
-                        &mut svc,
-                        &mut icon,
-                        engine.settings.drive_letter,
-                    ) {
-                        Ok(()) => status = "Drive added".into(),
-                        Err(e) => status = e,
-                    }
-                    engine.settings.drive_enabled = true;
+                    status = apply_drive_present(&mut engine, true);
                 }
                 "theme-dark" => engine.settings.dark = true,
                 "theme-light" => engine.settings.dark = false,
-                "autostart-on" => engine.settings.autostart = true,
-                "autostart-off" => engine.settings.autostart = false,
+                "autostart-on" => {
+                    engine.settings.autostart = true;
+                    set_autostart(true);
+                }
+                "autostart-off" => {
+                    engine.settings.autostart = false;
+                    set_autostart(false);
+                }
                 a if a.starts_with("trash-restore-") => {
                     let index: usize = a
                         .trim_start_matches("trash-restore-")
@@ -768,35 +1097,39 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let worker = worker_running.clone();
     window.on_submit(move |kind, value| {
         let Some(window) = weak.upgrade() else { return };
+        // Passphrase/code এর copy ব্যবহারের পর মুছে যাবে।
+        // UI এর নিজের SharedString copy Slint এর হাতে, সেটা
+        // input খালি করে দেওয়া হয় সফল হলে।
+        let value = zeroize::Zeroizing::new(value.to_string());
         let mut engine = eng.lock().unwrap();
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
             match kind.as_str() {
                 "setup" => match engine.state.clone() {
                     SetupState::NeedsLogin => {
-                        engine.login_phone(&value)?;
+                        engine.login_phone(value.as_str())?;
                     }
                     SetupState::NeedsCode => {
-                        engine.login_code(&value)?;
+                        engine.login_code(value.as_str())?;
                     }
                     SetupState::NeedsPassword => {
-                        engine.login_password(&value)?;
+                        engine.login_password(value.as_str())?;
                     }
                     SetupState::NeedsPassphrase { existing: true } => {
-                        engine.unlock(&value)?;
+                        engine.unlock(value.as_str())?;
                     }
                     SetupState::NeedsPassphrase { existing: false } => {
-                        engine.set_passphrase(&value)?;
+                        engine.set_passphrase(value.as_str())?;
                     }
                     _ => {}
                 },
-                "confirm-codes" => engine.confirm_codes_written(&value)?,
+                "confirm-codes" => engine.confirm_codes_written(value.as_str())?,
                 "add-admin-post" => {
-                    engine.add_admin(&value, AdminPreset::PostOnly)?;
+                    engine.add_admin(value.as_str(), AdminPreset::PostOnly)?;
                     status = "Post-only admin যোগ হয়েছে".into();
                 }
                 "add-admin-full" => {
-                    engine.add_admin(&value, AdminPreset::Full)?;
+                    engine.add_admin(value.as_str(), AdminPreset::Full)?;
                     status = "Full admin যোগ হয়েছে".into();
                 }
                 "sync-folder" => {
@@ -810,16 +1143,26 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.settings.sync_enabled = true;
                     status = "Auto sync folder বসানো হয়েছে".into();
                 }
-                "unlock" => engine.unlock(&value)?,
-                "unlock-recovery" => engine.unlock_with_recovery_code(&value)?,
+                "drive-letter" => status = apply_letter_change(&mut engine, value.as_str()),
+                "unlock" => engine.unlock(value.as_str())?,
+                "unlock-recovery" => {
+                    engine.unlock_with_recovery_code(value.as_str())?;
+                    status =
+                        "Unlocked with a recovery code. Set a new passphrase below.".into();
+                }
+                "reset-passphrase" => {
+                    engine.reset_passphrase_after_recovery(value.as_str())?;
+                    status = "নতুন passphrase বসেছে".into();
+                }
                 _ => {}
             }
             Ok(())
         })();
+        drop(value);
         match result {
             Ok(()) => {
                 window.set_input_text("".into());
-                if kind.as_str() != "sync-folder" {
+                if !matches!(kind.as_str(), "sync-folder" | "drive-letter") {
                     window.set_page(page_for_state(&engine.state).into());
                 }
             }
@@ -850,10 +1193,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         tray.on_toggle_drive(move || {
             let mut engine = eng.lock().unwrap();
-            engine.settings.drive_enabled = !engine.settings.drive_enabled;
+            // Tray toggle ও আসল service চালু/বন্ধ করে, শুধু
+            // settings এর পতাকা নয়।
+            let present = !engine.settings.drive_enabled;
+            let status = apply_drive_present(&mut engine, present);
             let _ = engine.save_local_state(&dir2);
             if let Some(window) = weak.upgrade() {
-                refresh(&window, &engine, "");
+                refresh(&window, &engine, &status);
             }
         });
     }
@@ -891,8 +1237,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let eng = engine.clone();
         let dir2 = dir.clone();
         tray.on_quit_app(move || {
-            let engine = eng.lock().unwrap();
+            let mut engine = eng.lock().unwrap();
             let _ = engine.save_local_state(&dir2);
+            // Plaintext cache আর খোলা session file রেখে
+            // বন্ধ নয়: cache মোছা, session DPAPI মোড়ানো
+            // (Windows) shutdown এ (H5)।
+            let _ = engine.clear_cache();
+            let _ = engine.transport.shutdown();
             drop(engine);
             let _ = slint::quit_event_loop();
         });

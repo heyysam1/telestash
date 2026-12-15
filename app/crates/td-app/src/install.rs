@@ -1,16 +1,76 @@
-//! Drive যোগ করা, সরানো আর uninstall এর সিদ্ধান্ত।
+//! Drive যোগ করা, সরানো, letter বদল আর uninstall এর সিদ্ধান্ত।
 //!
 //! নিয়ম: Settings এ Remove drive, চাপলে warning popup,
 //! কী হারাবেন আর নিশ্চিত কিনা, হ্যাঁ বা না। এর বেশি লেখা নয়,
 //! ফিরিয়ে আনার কথা popup এ নয়। হ্যাঁ হলে service বন্ধ, drive
 //! সরে যাবে, app থাকবে। Uninstall এ drive আর service দুটোই
 //! সরে যাবে, cache মোছার আগে জিজ্ঞেস করা হবে।
+//!
+//! Drive letter আর drive চালু/বন্ধ অবস্থার আসল জায়গা
+//! HKLM\SOFTWARE\TeleStash registry key (DriveLetter,
+//! DriveEnabled)। কারণ: settings file থাকে ব্যবহারকারীর
+//! profile এ, কিন্তু service চলে LocalSystem হিসেবে, কোন
+//! ব্যবহারকারীর profile পড়বে তা সে জানে না। Installer ওই
+//! key তে Authenticated Users কে modify অধিকার দেয়, তাই
+//! admin ছাড়াই app letter বদলাতে পারে; service প্রতিবার
+//! start এ registry থেকে letter পড়ে mount করে। Letter
+//! বদল মানে: যাচাই, service বন্ধ, registry তে নতুন letter,
+//! service চালু, Explorer icon/label নতুন letter এ, পুরনো
+//! থেকে সরানো। মাঝপথে ব্যর্থ হলে পুরনো letter ফিরিয়ে
+//! service আবার চালু করা হয়, পুরনো অবস্থা নষ্ট হয় না।
 
 /// Warning popup এর লেখা। বদলালে নিয়মটা মনে রাখতে হবে:
 /// শুধু কী হারাবেন আর নিশ্চিত কিনা।
 pub const REMOVE_DRIVE_WARNING: &str = "Remove Tele Stash from this PC?\n\nThe T: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?";
 
+/// Warning আসল drive letter দিয়ে।
+pub fn remove_drive_warning(letter: char) -> String {
+    format!(
+        "Remove Tele Stash from this PC?\n\nThe {}: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?",
+        letter.to_ascii_uppercase()
+    )
+}
+
+fn valid_letter(letter: char) -> Result<char, String> {
+    if letter.is_ascii_alphabetic() {
+        Ok(letter.to_ascii_uppercase())
+    } else {
+        Err(format!("'{letter}' is not a drive letter"))
+    }
+}
+
+/// Settings থেকে আসা লেখা ("X", "x:", " X ") থেকে letter।
+/// একটার বেশি অক্ষর বা অক্ষর নয় এমন কিছু হলে পরিষ্কার error।
+pub fn parse_drive_letter_input(input: &str) -> Result<char, String> {
+    let trimmed = input.trim().trim_end_matches(':').trim();
+    let mut chars = trimmed.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => valid_letter(c),
+        _ => Err(format!("'{input}' is not a drive letter")),
+    }
+}
+
+/// reg query output থেকে value বের করা। Line এর আকার:
+/// `    DriveLetter    REG_SZ    X`
+fn parse_reg_default(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(idx) = line.find("REG_SZ") {
+            let value = line[idx + "REG_SZ".len()..].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub const SERVICE_NAME: &str = "TeleStashService";
+
+/// Service যে registry key থেকে letter আর চালু/বন্ধ পড়ে।
+/// Installer বানায়, Authenticated Users modify পায়।
+pub const DRIVE_STATE_KEY: &str = r"HKLM\SOFTWARE\TeleStash";
+pub const DRIVE_LETTER_VALUE: &str = "DriveLetter";
+pub const DRIVE_ENABLED_VALUE: &str = "DriveEnabled";
 
 /// Explorer এ drive এর icon: registry তে drive letter এর নিচে
 /// DefaultIcon এ .ico file এর path দিলে Explorer ওই icon
@@ -18,6 +78,8 @@ pub const SERVICE_NAME: &str = "TeleStashService";
 /// Microsoft এর নথি: "Assign a Custom Icon and Label to a
 /// Drive Letter"। Installer install এর সময় বসায়, app drive
 /// add করলে ফিরিয়ে আনে, remove/uninstall এ সরিয়ে দেয়।
+/// DriveIcons key তেও installer Authenticated Users modify
+/// দেয়, নইলে admin ছাড়া app icon বদলাতে পারত না।
 pub const DRIVE_ICONS_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons";
 
@@ -29,6 +91,104 @@ pub fn drive_icon_key(letter: char) -> String {
     format!("{DRIVE_ICONS_KEY}\\{}", letter.to_ascii_uppercase())
 }
 
+/// Drive এর letter/enabled অবস্থা যেখানে service পড়তে পারে।
+pub trait DriveStateStore {
+    fn read_letter(&mut self) -> Option<char>;
+    fn write_letter(&mut self, letter: char) -> Result<(), String>;
+    fn read_enabled(&mut self) -> Option<bool>;
+    fn write_enabled(&mut self, enabled: bool) -> Result<(), String>;
+}
+
+/// আসল অবস্থা registry তে, reg.exe দিয়ে।
+pub struct SystemDriveStateStore;
+
+impl DriveStateStore for SystemDriveStateStore {
+    fn read_letter(&mut self) -> Option<char> {
+        let out = run_reg(&["query", DRIVE_STATE_KEY, "/v", DRIVE_LETTER_VALUE]).ok()?;
+        let value = parse_reg_default(&out)?;
+        value.chars().next().and_then(|c| valid_letter(c).ok())
+    }
+    fn write_letter(&mut self, letter: char) -> Result<(), String> {
+        let letter = valid_letter(letter)?;
+        run_reg(&[
+            "add",
+            DRIVE_STATE_KEY,
+            "/v",
+            DRIVE_LETTER_VALUE,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &letter.to_string(),
+            "/f",
+        ])
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "drive letter registry তে লেখা যায়নি ({e})। \
+                 Tele Stash update/reinstall করলে এই অধিকারটা বসে যাবে।"
+            )
+        })
+    }
+    fn read_enabled(&mut self) -> Option<bool> {
+        let out = run_reg(&["query", DRIVE_STATE_KEY, "/v", DRIVE_ENABLED_VALUE]).ok()?;
+        match parse_reg_default(&out)?.as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        }
+    }
+    fn write_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        run_reg(&[
+            "add",
+            DRIVE_STATE_KEY,
+            "/v",
+            DRIVE_ENABLED_VALUE,
+            "/t",
+            "REG_SZ",
+            "/d",
+            if enabled { "1" } else { "0" },
+            "/f",
+        ])
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "drive অবস্থা registry তে লেখা যায়নি ({e})। \
+                 Tele Stash update/reinstall করলে এই অধিকারটা বসে যাবে।"
+            )
+        })
+    }
+}
+
+/// Letter টা এখন অন্য কিছু ব্যবহার করছে কিনা।
+pub trait LetterProbe {
+    fn letter_in_use(&self, letter: char) -> bool;
+}
+
+pub struct SystemLetterProbe;
+
+impl LetterProbe for SystemLetterProbe {
+    #[cfg(windows)]
+    fn letter_in_use(&self, letter: char) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+        let Ok(letter) = valid_letter(letter) else {
+            return true;
+        };
+        let bit = 1u32 << (letter as u32 - 'A' as u32);
+        // GetLogicalDrives চলমান drive গুলো দেখে, QueryDosDevice
+        // সংযোগ ছিন্ন network drive এর সংরক্ষিত letter ও ধরে।
+        if unsafe { GetLogicalDrives() } & bit != 0 {
+            return true;
+        }
+        let name: Vec<u16> = format!("{letter}:").encode_utf16().chain([0]).collect();
+        let mut target = [0u16; 260];
+        unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) != 0 }
+    }
+    #[cfg(not(windows))]
+    fn letter_in_use(&self, _letter: char) -> bool {
+        false
+    }
+}
+
 /// Icon বসানো/সরানোর মুখ। আসল Windows এ reg.exe, test এ
 /// নকল, যাতে add/remove এর সাথে icon ওঠানামা যাচাই হয়।
 pub trait DriveIconControl {
@@ -36,17 +196,53 @@ pub trait DriveIconControl {
     fn clear_drive_icon(&mut self, letter: char) -> Result<(), String>;
 }
 
-/// Windows registry দিয়ে icon নিয়ন্ত্রণ। HKLM এ লিখতে admin
-/// লাগে; না পারলে পরিষ্কার error, drive এর কাজ আটকায় না।
+/// Windows registry দিয়ে icon নিয়ন্ত্রণ। HKLM এ লিখতে
+/// installer এর দেওয়া অধিকার লাগে; না পারলে পরিষ্কার
+/// error, drive এর কাজ আটকায় না।
 pub struct SystemDriveIconControl;
+
+fn reg_value(key: &str, name: Option<&str>) -> Option<String> {
+    let out = match name {
+        Some(name) => run_reg(&["query", key, "/v", name]).ok()?,
+        None => run_reg(&["query", key, "/ve"]).ok()?,
+    };
+    parse_reg_default(&out)
+}
 
 impl DriveIconControl for SystemDriveIconControl {
     fn set_drive_icon(&mut self, letter: char) -> Result<(), String> {
+        let letter = valid_letter(letter)?;
         let icon = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join(DRIVE_ICON_FILE)))
             .ok_or("app folder পাওয়া যায়নি")?;
+        if !icon.exists() {
+            return Err(format!("{} পাওয়া যায়নি", icon.display()));
+        }
         let key = drive_icon_key(letter);
+        // আগের custom icon/label থাকলে backup রেখে দেওয়া,
+        // remove এর সময় ফিরিয়ে দেওয়া হবে। চুপচাপ হারাবে না।
+        // Backup একবারই লেখা হয়, আসলটাই থাকবে।
+        for (sub, backup, ours) in [
+            ("DefaultIcon", "TeleStashBackupIcon", DRIVE_ICON_FILE),
+            ("DefaultLabel", "TeleStashBackupLabel", "Tele Stash"),
+        ] {
+            if reg_value(&key, Some(backup)).is_some() {
+                continue;
+            }
+            if let Some(existing) = reg_value(&format!("{key}\\{sub}"), None) {
+                let is_ours = if sub == "DefaultIcon" {
+                    existing.contains(ours)
+                } else {
+                    existing == ours
+                };
+                if !is_ours {
+                    let _ = run_reg(&[
+                        "add", &key, "/v", backup, "/t", "REG_SZ", "/d", &existing, "/f",
+                    ]);
+                }
+            }
+        }
         run_reg(&[
             "add",
             &format!("{key}\\DefaultIcon"),
@@ -72,24 +268,74 @@ impl DriveIconControl for SystemDriveIconControl {
     }
 
     fn clear_drive_icon(&mut self, letter: char) -> Result<(), String> {
+        let letter = valid_letter(letter)?;
         let key = drive_icon_key(letter);
-        // শুধু আমাদের icon থাকলেই সরাব, অন্য কারো বসানো
-        // icon থাকলে ছোঁব না।
-        let current =
-            run_reg(&["query", &format!("{key}\\DefaultIcon"), "/ve"]).unwrap_or_default();
-        if !current.contains(DRIVE_ICON_FILE) {
+        let current_icon = reg_value(&format!("{key}\\DefaultIcon"), None);
+        let current_label = reg_value(&format!("{key}\\DefaultLabel"), None);
+        let icon_ours = current_icon
+            .as_deref()
+            .is_some_and(|v| v.contains(DRIVE_ICON_FILE));
+        let label_ours = current_label.as_deref() == Some("Tele Stash");
+        // আমাদের কিছুই না থাকলে অন্য কারো icon/label ছোঁব না।
+        if !icon_ours && !label_ours {
             return Ok(());
         }
+        // ফিরিয়ে দেওয়ার মান: আমাদেরটা থাকলে backup, ব্যবহারকারী
+        // পরে নিজেরটা বসিয়ে থাকলে সেটাই থাকবে।
+        let restore_icon = if icon_ours {
+            reg_value(&key, Some("TeleStashBackupIcon"))
+        } else {
+            current_icon
+        };
+        let restore_label = if label_ours {
+            reg_value(&key, Some("TeleStashBackupLabel"))
+        } else {
+            current_label
+        };
         run_reg(&["delete", &key, "/f"])?;
+        if let Some(icon) = restore_icon {
+            let _ = run_reg(&[
+                "add",
+                &format!("{key}\\DefaultIcon"),
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &icon,
+                "/f",
+            ]);
+        }
+        if let Some(label) = restore_label {
+            let _ = run_reg(&[
+                "add",
+                &format!("{key}\\DefaultLabel"),
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &label,
+                "/f",
+            ]);
+        }
         refresh_explorer_icons();
         Ok(())
     }
 }
 
 #[cfg(windows)]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    // Bare নাম PATH ধরে অন্য folder এর ভুয়া exe চলতে পারত।
+    let windir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    windir.join("System32").join(name)
+}
+
+#[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("reg.exe")
+    let out = std::process::Command::new(system32_exe("reg.exe"))
         .args(args)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
@@ -135,26 +381,136 @@ fn refresh_explorer_icons() {
 #[cfg(not(windows))]
 fn refresh_explorer_icons() {}
 
-/// Drive সরানো: service বন্ধ, সাথে Explorer থেকে logo icon ও
-/// সরে যাবে। Icon সরাতে ব্যর্থ হলে drive সরানো আটকাবে না,
-/// error টা ফেরত যাবে যাতে status এ দেখানো যায়।
+/// Drive যোগ/সরানোর ফল। Err মানে service এর কাজ হয়নি,
+/// অবস্থা আগেরটাই। Ok এর সাথে warning মানে drive ঠিকমতো
+/// যোগ/সরেছে, শুধু Explorer icon এ সমস্যা।
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveToggle {
+    pub warning: Option<String>,
+}
+
+/// Drive সরানো: আগে registry তে বন্ধ লেখা (নইলে reboot এ
+/// auto-start service drive ফিরিয়ে আনত), তারপর service
+/// বন্ধ, শেষে Explorer থেকে logo icon সরানো।
 pub fn remove_drive(
     service: &mut impl ServiceControl,
     icon: &mut impl DriveIconControl,
+    store: &mut impl DriveStateStore,
     letter: char,
-) -> Result<(), String> {
-    service.stop_service()?;
-    icon.clear_drive_icon(letter)
+) -> Result<DriveToggle, String> {
+    let letter = valid_letter(letter)?;
+    let previous = store.read_enabled();
+    store.write_enabled(false)?;
+    if let Err(e) = service.stop_service() {
+        let _ = store.write_enabled(previous.unwrap_or(true));
+        return Err(e);
+    }
+    Ok(DriveToggle {
+        warning: icon.clear_drive_icon(letter).err(),
+    })
 }
 
-/// Drive ফিরিয়ে আনা: service চালু, logo icon ও ফিরবে।
+/// Drive ফিরিয়ে আনা: registry তে চালু লেখা, service চালু,
+/// logo icon ও ফিরবে।
 pub fn add_drive(
     service: &mut impl ServiceControl,
     icon: &mut impl DriveIconControl,
+    store: &mut impl DriveStateStore,
     letter: char,
-) -> Result<(), String> {
-    service.start_service()?;
-    icon.set_drive_icon(letter)
+) -> Result<DriveToggle, String> {
+    let letter = valid_letter(letter)?;
+    let previous = store.read_enabled();
+    store.write_enabled(true)?;
+    if let Err(e) = service.start_service() {
+        let _ = store.write_enabled(previous.unwrap_or(false));
+        return Err(e);
+    }
+    Ok(DriveToggle {
+        warning: icon.set_drive_icon(letter).err(),
+    })
+}
+
+/// Letter বদলের ফল। Err মানে পুরনো letter ই আছে (rollback
+/// সহ)। Ok এর warning মানে drive নতুন letter এ উঠেছে,
+/// শুধু icon/label এ সমস্যা।
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LetterChange {
+    pub letter: char,
+    pub warning: Option<String>,
+}
+
+/// Drive letter বদল। `drive_present` মানে service এখন
+/// drive ধরে রেখেছে; বন্ধ থাকলে শুধু registry বদলায়,
+/// পরের add এ নতুন letter এ উঠবে।
+pub fn change_drive_letter(
+    service: &mut impl ServiceControl,
+    icon: &mut impl DriveIconControl,
+    store: &mut impl DriveStateStore,
+    probe: &impl LetterProbe,
+    old: char,
+    new: char,
+    drive_present: bool,
+) -> Result<LetterChange, String> {
+    let old = valid_letter(old)?;
+    let new = valid_letter(new)?;
+    if new == old {
+        return Ok(LetterChange {
+            letter: old,
+            warning: None,
+        });
+    }
+    // কিছু বদলানোর আগেই যাচাই: letter ব্যস্ত হলে পুরনো
+    // অবস্থা হুবহু থাকবে।
+    if probe.letter_in_use(new) {
+        return Err(format!(
+            "{new}: is already in use by another drive. Pick a free letter."
+        ));
+    }
+    if !drive_present {
+        store.write_letter(new)?;
+        return Ok(LetterChange {
+            letter: new,
+            warning: icon.clear_drive_icon(old).err(),
+        });
+    }
+    service.stop_service()?;
+    if let Err(e) = store.write_letter(new) {
+        // Registry বদলায়নি, পুরনো letter এই আবার চালু।
+        return Err(match service.start_service() {
+            Ok(()) => e,
+            Err(restart) => format!("{e} (drive আবার চালুও করা যায়নি: {restart})"),
+        });
+    }
+    if let Err(e) = service.start_service() {
+        // নতুন letter এ mount হয়নি (মাঝখানে অন্য কিছু letter
+        // টা নিয়ে নিতে পারে): পুরনো letter ফিরিয়ে চালু।
+        let _ = store.write_letter(old);
+        return Err(match service.start_service() {
+            Ok(()) => format!(
+                "Drive could not move to {new}: ({e}). It is back on {old}:."
+            ),
+            Err(restart) => format!(
+                "Drive could not move to {new}: ({e}), and restarting on {old}: also failed ({restart})."
+            ),
+        });
+    }
+    // Drive নতুন letter এ উঠেছে। Icon/label ও সরবে; ব্যর্থ
+    // হলে warning, drive ফেরত নেওয়া হবে না।
+    let mut warnings = Vec::new();
+    if let Err(e) = icon.set_drive_icon(new) {
+        warnings.push(e);
+    }
+    if let Err(e) = icon.clear_drive_icon(old) {
+        warnings.push(e);
+    }
+    Ok(LetterChange {
+        letter: new,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        },
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,28 +537,116 @@ pub fn remove_drive_decision(confirmed: Option<bool>) -> DriveAction {
 
 /// Service চালানো/থামানোর মুখ। আসল Windows এ sc.exe, test এ
 /// নকল, যাতে সিদ্ধান্তটা mock environment এ যাচাই হয়।
+/// দুটোই idempotent: চলমান service start বা বন্ধ service
+/// stop চাইলে সেটা সাফল্যই।
 pub trait ServiceControl {
     fn stop_service(&mut self) -> Result<(), String>;
     fn start_service(&mut self) -> Result<(), String>;
 }
 
-/// Windows service নিয়ন্ত্রণ। অন্য system এ পরিষ্কার error,
-/// ভুয়া সাফল্য নয়।
+/// Windows service নিয়ন্ত্রণ। Installer service এর DACL এ
+/// Authenticated Users কে start/stop অধিকার দেয়, তাই admin
+/// ছাড়াই এটা চলে। অন্য system এ পরিষ্কার error, ভুয়া
+/// সাফল্য নয়।
 pub struct SystemServiceControl;
 
 impl ServiceControl for SystemServiceControl {
     fn stop_service(&mut self) -> Result<(), String> {
-        run_sc(&["stop", SERVICE_NAME])
+        match service_state()?.as_deref() {
+            Some("STOPPED") => return Ok(()),
+            Some(_) => {}
+            None => return Err("drive service install করা নেই".into()),
+        }
+        if let Err(e) = run_sc(&["stop", SERVICE_NAME]) {
+            // অনুরোধ ব্যর্থ হলেও service বন্ধের পথে থাকতে পারে।
+            match service_state()?.as_deref() {
+                Some("STOPPED") => return Ok(()),
+                Some("STOP_PENDING") => {}
+                _ => return Err(e),
+            }
+        }
+        wait_service_state("STOPPED", None)
     }
     fn start_service(&mut self) -> Result<(), String> {
-        run_sc(&["start", SERVICE_NAME])
+        match service_state()?.as_deref() {
+            Some("RUNNING") => return Ok(()),
+            Some(_) => {}
+            None => return Err("drive service install করা নেই".into()),
+        }
+        if let Err(e) = run_sc(&["start", SERVICE_NAME]) {
+            match service_state()?.as_deref() {
+                Some("RUNNING") => return Ok(()),
+                Some("START_PENDING") => {}
+                // Mount ব্যর্থ হলে service সঙ্গে সঙ্গে STOPPED হয়ে
+                // যায়; সেটাই আসল error, অপেক্ষা করে লাভ নেই।
+                _ => return Err(e),
+            }
+        }
+        wait_service_state("RUNNING", Some("STOPPED"))
     }
+}
+
+/// sc query output থেকে STATE এর মান, যেমন RUNNING।
+/// Service না থাকলে None।
+#[cfg(windows)]
+fn service_state() -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(system32_exe("sc.exe"))
+        .args(["query", SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("STATE") {
+            if let Some(state) = line.split_whitespace().last() {
+                return Ok(Some(state.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(windows))]
+fn service_state() -> Result<Option<String>, String> {
+    Err("drive service শুধু Windows এ আছে".into())
+}
+
+/// sc stop/start শুধু অনুরোধ পৌঁছানো বোঝায়, শেষ হওয়া নয়।
+/// অবস্থা না মেলা পর্যন্ত অপেক্ষা, সর্বোচ্চ 30 second।
+/// `fail_state` এ পৌঁছালে সঙ্গে সঙ্গে error (start এর পর
+/// STOPPED মানে mount ব্যর্থ)।
+#[cfg(windows)]
+fn wait_service_state(want: &str, fail_state: Option<&str>) -> Result<(), String> {
+    for _ in 0..120 {
+        match service_state()?.as_deref() {
+            Some(state) if state == want => return Ok(()),
+            Some(state) if Some(state) == fail_state => {
+                return Err(format!(
+                    "drive service {state} হয়ে গেছে, drive mount হয়নি। \
+                     WinFsp install আছে কিনা আর letter ফাঁকা কিনা দেখুন।"
+                ));
+            }
+            None => return Err("drive service install করা নেই".into()),
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(format!("service {want} অবস্থায় পৌঁছায়নি"))
+}
+
+#[cfg(not(windows))]
+fn wait_service_state(_want: &str, _fail_state: Option<&str>) -> Result<(), String> {
+    Err("drive service শুধু Windows এ আছে".into())
 }
 
 #[cfg(windows)]
 fn run_sc(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("sc.exe")
+    let out = std::process::Command::new(system32_exe("sc.exe"))
         .args(args)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
@@ -210,11 +654,12 @@ fn run_sc(args: &[&str]) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "service {} করা যায়নি: {}",
-            args[0],
-            String::from_utf8_lossy(&out.stdout).trim()
-        ))
+        let detail = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Err(format!("service {} করা যায়নি: {}", args[0], detail.trim()))
     }
 }
 
@@ -223,16 +668,149 @@ fn run_sc(_args: &[&str]) -> Result<(), String> {
     Err("drive service শুধু Windows এ আছে".into())
 }
 
+/// Metered connection যাচাই। NLM_CONNECTION_COST এর মান:
+/// UNKNOWN=0, UNRESTRICTED=1, FIXED=2, VARIABLE=4, আর উপরের
+/// bit এ OVERDATALIMIT/ROAMING জাতীয় flag।
+pub fn cost_is_metered(cost: u32) -> bool {
+    const UNKNOWN: u32 = 0;
+    const UNRESTRICTED: u32 = 0x1;
+    const OVER_DATA_LIMIT: u32 = 0x1_0000;
+    const ROAMING: u32 = 0x4_0000;
+    if cost == UNKNOWN {
+        return false;
+    }
+    cost & UNRESTRICTED == 0 || cost & (OVER_DATA_LIMIT | ROAMING) != 0
+}
+
+/// এখনকার internet connection metered কিনা। None মানে জানা
+/// যায়নি (Windows নয়, cost unknown, বা যাচাই আটকে গেছে),
+/// তখন আগের অবস্থাই রাখা উচিত।
+///
+/// Windows এ classic desktop পথ INetworkCostManager::GetCost
+/// (netlistmgr.h, Windows 8 থেকে desktop app এর জন্য);
+/// WinRT NetworkInformation এর একই তথ্য এখান থেকে আসে।
+/// Chromium ও background update আটকাতে এটাই ব্যবহার করে।
+/// নতুন dependency ছাড়া সরাসরি COM ডাক, তাই GUID আর
+/// vtable হাতে লেখা: GetCost IUnknown এর পরের প্রথম method।
+pub fn connection_is_metered() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // আগের যাচাই আটকে থাকলে আরেকটা thread জমাব না।
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = windows_connection_cost().map(cost_is_metered);
+            IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = tx.send(result);
+        });
+        // NLM পুরনো Windows এ আটকে যাওয়ার ইতিহাস আছে; UI বা
+        // queue কখনো তার জন্য অপেক্ষা করবে না।
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_connection_cost() -> Option<u32> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // CLSID_NetworkListManager আর IID_INetworkCostManager
+    // (netlistmgr.idl)।
+    const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0C01,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+    const IID_NETWORK_COST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0008,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoCreateInstance(
+            clsid: *const Guid,
+            outer: *mut c_void,
+            cls_context: u32,
+            iid: *const Guid,
+            object: *mut *mut c_void,
+        ) -> i32;
+        fn CoUninitialize();
+    }
+
+    unsafe {
+        // COINIT_MULTITHREADED = 0। এই thread টা শুধু এই
+        // যাচাইয়ের জন্য, তাই apartment বদলের ঝামেলা নেই।
+        let hr = CoInitializeEx(std::ptr::null_mut(), 0);
+        if hr < 0 {
+            return None;
+        }
+        let mut manager: *mut c_void = std::ptr::null_mut();
+        // CLSCTX_ALL = 0x17, Chromium এর মতোই।
+        let hr = CoCreateInstance(
+            &CLSID_NETWORK_LIST_MANAGER,
+            std::ptr::null_mut(),
+            0x17,
+            &IID_NETWORK_COST_MANAGER,
+            &mut manager,
+        );
+        if hr < 0 || manager.is_null() {
+            CoUninitialize();
+            return None;
+        }
+        // vtable: QueryInterface, AddRef, Release, GetCost, ...
+        let vtable = *(manager as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtable.add(2));
+        let get_cost: unsafe extern "system" fn(*mut c_void, *mut u32, *mut c_void) -> i32 =
+            std::mem::transmute(*vtable.add(3));
+        let mut cost: u32 = 0;
+        // destIPAddr NULL মানে machine এর internet connection।
+        let hr = get_cost(manager, &mut cost, std::ptr::null_mut());
+        release(manager);
+        CoUninitialize();
+        if hr < 0 || cost == 0 {
+            None
+        } else {
+            Some(cost)
+        }
+    }
+}
+
 /// Uninstall এ কী কী পরিষ্কার হবে তার তালিকা। Installer এই
 /// তালিকা ধরে কাজ করবে, test এ যাচাই হয় কিছু আটকে থাকে না।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UninstallPlan {
     /// Service বন্ধ করে মুছে ফেলা।
     pub stop_and_delete_service: bool,
-    /// T: drive সরানো।
+    /// Drive সরানো।
     pub remove_drive: bool,
     /// Explorer এর drive logo icon registry থেকে সরানো।
     pub remove_drive_icon: bool,
+    /// HKLM\SOFTWARE\TeleStash letter/enabled key সরানো।
+    pub remove_drive_state_registry: bool,
+    /// Start with Windows Run entry সরানো।
+    pub remove_autostart_entry: bool,
     /// App আর service এর file মোছা।
     pub remove_program_files: bool,
     /// Cache মোছার আগে ব্যবহারকারীকে জিজ্ঞেস করা। নিজে থেকে নয়।
@@ -246,6 +824,8 @@ pub fn uninstall_plan() -> UninstallPlan {
         stop_and_delete_service: true,
         remove_drive: true,
         remove_drive_icon: true,
+        remove_drive_state_registry: true,
+        remove_autostart_entry: true,
         remove_program_files: true,
         ask_before_clearing_cache: true,
         touch_channel_data: false,
@@ -258,51 +838,29 @@ mod tests {
 
     #[derive(Default)]
     struct MockService {
-        stopped: bool,
-        started: bool,
+        running: bool,
+        fail_start: bool,
+        fail_stop: bool,
+        starts: usize,
+        stops: usize,
     }
     impl ServiceControl for MockService {
         fn stop_service(&mut self) -> Result<(), String> {
-            self.stopped = true;
+            self.stops += 1;
+            if self.fail_stop {
+                return Err("stop ব্যর্থ".into());
+            }
+            self.running = false;
             Ok(())
         }
         fn start_service(&mut self) -> Result<(), String> {
-            self.started = true;
+            self.starts += 1;
+            if self.fail_start {
+                return Err("mount ব্যর্থ".into());
+            }
+            self.running = true;
             Ok(())
         }
-    }
-
-    #[test]
-    fn remove_drive_asks_first_then_yes_or_no() {
-        assert_eq!(remove_drive_decision(None), DriveAction::ShowWarning);
-        assert_eq!(remove_drive_decision(Some(false)), DriveAction::Cancelled);
-        assert_eq!(remove_drive_decision(Some(true)), DriveAction::RemoveDrive);
-    }
-
-    #[test]
-    fn warning_says_what_is_lost_and_asks_only() {
-        assert!(REMOVE_DRIVE_WARNING.contains("disappear"));
-        assert!(REMOVE_DRIVE_WARNING.contains("Are you sure?"));
-        // ফিরিয়ে আনার কথা popup এ নয়, নিয়ম।
-        let lower = REMOVE_DRIVE_WARNING.to_lowercase();
-        assert!(!lower.contains("bring back"));
-        assert!(!lower.contains("add it again"));
-        assert!(!lower.contains("restore"));
-    }
-
-    #[test]
-    fn yes_stops_service_no_does_nothing() {
-        let mut svc = MockService::default();
-        if remove_drive_decision(Some(false)) == DriveAction::RemoveDrive {
-            svc.stop_service().unwrap();
-        }
-        assert!(!svc.stopped, "না বললে service থামবে না");
-        if remove_drive_decision(Some(true)) == DriveAction::RemoveDrive {
-            svc.stop_service().unwrap();
-        }
-        assert!(svc.stopped, "হ্যাঁ বললে service থামবে");
-        svc.start_service().unwrap();
-        assert!(svc.started, "settings থেকে আবার যোগ করা যায়");
     }
 
     #[derive(Default)]
@@ -328,6 +886,58 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MockStore {
+        letter: Option<char>,
+        enabled: Option<bool>,
+        fail_write_letter: bool,
+    }
+    impl DriveStateStore for MockStore {
+        fn read_letter(&mut self) -> Option<char> {
+            self.letter
+        }
+        fn write_letter(&mut self, letter: char) -> Result<(), String> {
+            if self.fail_write_letter {
+                return Err("letter লেখা যায়নি".into());
+            }
+            self.letter = Some(letter);
+            Ok(())
+        }
+        fn read_enabled(&mut self) -> Option<bool> {
+            self.enabled
+        }
+        fn write_enabled(&mut self, enabled: bool) -> Result<(), String> {
+            self.enabled = Some(enabled);
+            Ok(())
+        }
+    }
+
+    struct MockProbe(Vec<char>);
+    impl LetterProbe for MockProbe {
+        fn letter_in_use(&self, letter: char) -> bool {
+            self.0.contains(&letter)
+        }
+    }
+
+    #[test]
+    fn remove_drive_asks_first_then_yes_or_no() {
+        assert_eq!(remove_drive_decision(None), DriveAction::ShowWarning);
+        assert_eq!(remove_drive_decision(Some(false)), DriveAction::Cancelled);
+        assert_eq!(remove_drive_decision(Some(true)), DriveAction::RemoveDrive);
+    }
+
+    #[test]
+    fn warning_says_what_is_lost_and_asks_only() {
+        assert!(REMOVE_DRIVE_WARNING.contains("disappear"));
+        assert!(REMOVE_DRIVE_WARNING.contains("Are you sure?"));
+        // ফিরিয়ে আনার কথা popup এ নয়, নিয়ম।
+        let lower = REMOVE_DRIVE_WARNING.to_lowercase();
+        assert!(!lower.contains("bring back"));
+        assert!(!lower.contains("add it again"));
+        assert!(!lower.contains("restore"));
+        assert!(remove_drive_warning('x').contains("X: drive"));
+    }
+
     #[test]
     fn drive_icon_key_uses_letter_without_colon() {
         assert_eq!(
@@ -341,12 +951,17 @@ mod tests {
     fn add_drive_brings_icon_remove_drive_clears_it() {
         let mut svc = MockService::default();
         let mut icon = MockIcon::default();
-        add_drive(&mut svc, &mut icon, 'T').unwrap();
-        assert!(svc.started);
+        let mut store = MockStore::default();
+        let out = add_drive(&mut svc, &mut icon, &mut store, 'T').unwrap();
+        assert!(svc.running);
+        assert_eq!(store.enabled, Some(true), "reboot এর পরও drive থাকবে");
         assert_eq!(icon.set_for, Some('T'), "add করলে logo icon ফিরবে");
-        remove_drive(&mut svc, &mut icon, 'T').unwrap();
-        assert!(svc.stopped);
+        assert_eq!(out.warning, None);
+        let out = remove_drive(&mut svc, &mut icon, &mut store, 'T').unwrap();
+        assert!(!svc.running);
+        assert_eq!(store.enabled, Some(false), "reboot এ drive ফিরবে না");
         assert_eq!(icon.cleared_for, Some('T'), "remove করলে icon সরবে");
+        assert_eq!(out.warning, None);
     }
 
     #[test]
@@ -356,9 +971,207 @@ mod tests {
             fail: true,
             ..Default::default()
         };
-        let err = add_drive(&mut svc, &mut icon, 'T').unwrap_err();
-        assert!(svc.started, "icon ব্যর্থ হলেও drive চালু হবে");
-        assert!(err.contains("registry"));
+        let mut store = MockStore::default();
+        let out = add_drive(&mut svc, &mut icon, &mut store, 'T').unwrap();
+        assert!(svc.running, "icon ব্যর্থ হলেও drive চালু হবে");
+        assert!(out.warning.unwrap().contains("registry"));
+    }
+
+    #[test]
+    fn failed_start_rolls_enabled_back() {
+        let mut svc = MockService {
+            fail_start: true,
+            ..Default::default()
+        };
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(add_drive(&mut svc, &mut icon, &mut store, 'T').is_err());
+        assert_eq!(store.enabled, Some(false));
+        assert_eq!(icon.set_for, None);
+    }
+
+    #[test]
+    fn letter_change_moves_service_registry_and_icon() {
+        let mut svc = MockService {
+            running: true,
+            ..Default::default()
+        };
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let out = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec!['C', 'T']),
+            'T',
+            'x',
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.letter, 'X');
+        assert_eq!(out.warning, None);
+        assert!(svc.running, "নতুন letter এ service চলবে");
+        assert_eq!(store.letter, Some('X'));
+        assert_eq!(icon.set_for, Some('X'), "icon নতুন letter এ");
+        assert_eq!(icon.cleared_for, Some('T'), "পুরনো icon সরবে");
+    }
+
+    #[test]
+    fn letter_change_to_busy_or_invalid_letter_changes_nothing() {
+        let mut svc = MockService {
+            running: true,
+            ..Default::default()
+        };
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            ..Default::default()
+        };
+        let err = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec!['C']),
+            'T',
+            'C',
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("already in use"));
+        assert!(svc.running && svc.stops == 0, "service ছোঁয়া হয়নি");
+        assert_eq!(store.letter, Some('T'));
+        assert_eq!(icon.set_for, None);
+        assert!(change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            '7',
+            true,
+        )
+        .is_err());
+        assert_eq!(store.letter, Some('T'));
+    }
+
+    #[test]
+    fn letter_change_mount_failure_rolls_back_to_old_letter() {
+        // প্রথম start (নতুন letter) ব্যর্থ, rollback start সফল:
+        // fail_start একবারের জন্য বসাতে ছোট wrapper।
+        struct FailFirstStart(MockService);
+        impl ServiceControl for FailFirstStart {
+            fn stop_service(&mut self) -> Result<(), String> {
+                self.0.stop_service()
+            }
+            fn start_service(&mut self) -> Result<(), String> {
+                if self.0.starts == 0 {
+                    self.0.starts += 1;
+                    return Err("mount ব্যর্থ".into());
+                }
+                self.0.start_service()
+            }
+        }
+        let mut svc = FailFirstStart(MockService {
+            running: true,
+            ..Default::default()
+        });
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            ..Default::default()
+        };
+        let err = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            'X',
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("back on T:"), "{err}");
+        assert!(svc.0.running, "পুরনো letter এ drive ফিরেছে");
+        assert_eq!(store.letter, Some('T'));
+        assert_eq!(icon.set_for, None, "icon সরেনি");
+    }
+
+    #[test]
+    fn letter_change_registry_failure_restarts_old_letter() {
+        let mut svc = MockService {
+            running: true,
+            ..Default::default()
+        };
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            fail_write_letter: true,
+            ..Default::default()
+        };
+        assert!(change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            'X',
+            true,
+        )
+        .is_err());
+        assert!(svc.running, "পুরনো letter এ আবার চালু");
+        assert_eq!(store.letter, Some('T'));
+    }
+
+    #[test]
+    fn letter_change_while_drive_off_only_records_it() {
+        let mut svc = MockService::default();
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let out = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            'X',
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.letter, 'X');
+        assert_eq!(store.letter, Some('X'));
+        assert_eq!(svc.starts, 0, "বন্ধ drive চালু হবে না");
+        assert_eq!(icon.set_for, None, "drive না থাকলে icon নয়");
+        assert_eq!(icon.cleared_for, Some('T'));
+    }
+
+    #[test]
+    fn letter_input_parsing() {
+        assert_eq!(parse_drive_letter_input("x"), Ok('X'));
+        assert_eq!(parse_drive_letter_input(" X: "), Ok('X'));
+        assert!(parse_drive_letter_input("XY").is_err());
+        assert!(parse_drive_letter_input("7").is_err());
+        assert!(parse_drive_letter_input("").is_err());
+    }
+
+    #[test]
+    fn metered_cost_flags() {
+        assert!(!cost_is_metered(0), "unknown মানে metered নয়");
+        assert!(!cost_is_metered(0x1), "unrestricted");
+        assert!(cost_is_metered(0x2), "fixed");
+        assert!(cost_is_metered(0x4), "variable");
+        assert!(cost_is_metered(0x1 | 0x4_0000), "roaming");
+        assert!(cost_is_metered(0x2 | 0x1_0000), "over data limit");
     }
 
     #[test]
@@ -367,6 +1180,8 @@ mod tests {
         assert!(plan.stop_and_delete_service);
         assert!(plan.remove_drive);
         assert!(plan.remove_drive_icon, "uninstall এ icon ও সরবে");
+        assert!(plan.remove_drive_state_registry);
+        assert!(plan.remove_autostart_entry);
         assert!(plan.remove_program_files);
         assert!(plan.ask_before_clearing_cache);
         assert!(!plan.touch_channel_data, "channel এর data ছোঁয়া যাবে না");

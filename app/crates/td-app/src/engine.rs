@@ -24,11 +24,12 @@ use td_core::crypto::{
 };
 use td_core::devices::{Decision, DeviceAction, DeviceRegistry, DeviceState};
 use td_core::index::{
-    choose_latest_valid_snapshot, make_caption, make_snapshot, open_journal_batch,
-    rebuild_from_captions, seal_journal_batch, DriveId, DriveIndex, FileEntry, FileId, FolderEntry,
-    FolderId, JournalEnvelope, JournalRecord, PartCaption, ScannedCaption,
+    choose_latest_valid_snapshot_for, extract_snapshot_descriptor, make_caption, make_snapshot,
+    names_collide, open_journal_batch, parse_caption, rebuild_from_captions, seal_journal_batch,
+    validate_name, DriveId, DriveIndex, FileEntry, FileId, FolderEntry, FolderId, JournalEnvelope,
+    JournalRecord, PartCaption, ScannedCaption, ROOT_FOLDER_ID,
 };
-use td_core::parts::{reassemble_and_decrypt, split_and_encrypt, PartMeta, DEFAULT_PART_SIZE};
+use td_core::parts::{split_and_encrypt, PartMeta, DEFAULT_PART_SIZE};
 use td_core::queue::UploadQueue;
 use td_core::recovery::{normalize_code, RecoveryCodeSet, RecoveryEntry};
 use td_core::versions::{check_duplicate, DuplicateDecision, VersionStore};
@@ -53,6 +54,124 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 
 fn state_err(msg: &str) -> EngineError {
     EngineError::State(msg.to_string())
+}
+
+/// File এর BLAKE3 hash আর মাপ, টুকরো করে পড়ে।
+fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut len = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len = len.saturating_add(n as u64);
+    }
+    Ok((*hasher.finalize().as_bytes(), len))
+}
+
+fn file_matches_hash(path: &Path, manifest: &td_core::parts::Manifest) -> bool {
+    match hash_file(path) {
+        Ok((hash, len)) => hash == manifest.plaintext_blake3 && len == manifest.total_plaintext_len,
+        Err(_) => false,
+    }
+}
+
+/// File লেখা atomic ভাবে: পাশে অস্থায়ী file এ লিখে rename।
+/// মাঝপথে PC বন্ধ হলে আগের ভালো file টাই থাকে, অর্ধেক লেখা
+/// queue/settings/pending দিয়ে app আটকায় না।
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // একই process এর দুই thread একই file লিখলে tmp নাম
+    // গুলিয়ে যাবে না: pid এর সাথে বাড়তি counter।
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = path.with_extension(format!(
+        "{}.tmp-{}-{n}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        // Rename এর আগে fsync: power গেলে অর্ধেক লেখা file
+        // আসল নামে বসে থাকবে না (H3)।
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        // Folder entry ও fsync (Unix), নইলে rename টাই
+        // power loss এ হারাতে পারে। Windows এ folder handle
+        // এভাবে খোলা যায় না, NTFS journal এর ওপর ভরসা।
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Passphrase শক্তি যাচাই (M3)। পাঁচ-সাত শব্দের বাক্যই
+/// ভালো; চার শব্দ চলবে যথেষ্ট লম্বা আর আলাদা আলাদা হলে;
+/// একটানা লেখা হলে অন্তত 20 অক্ষর আর তিন ধরনের অক্ষর।
+/// একই অক্ষর/শব্দ বারবার বা চেনা দুর্বল ধাঁচ চলবে না।
+pub fn passphrase_strong_enough(passphrase: &str) -> bool {
+    let lower = passphrase.to_lowercase();
+    for weak in [
+        "password",
+        "123456",
+        "qwerty",
+        "letmein",
+        "telegram",
+        "telestash",
+        "iloveyou",
+    ] {
+        if lower.contains(weak) {
+            return false;
+        }
+    }
+    let words: Vec<&str> = passphrase.split_whitespace().collect();
+    let distinct: std::collections::BTreeSet<String> =
+        words.iter().map(|w| w.to_lowercase()).collect();
+    if words.len() >= 5 && distinct.len() >= 4 {
+        return true;
+    }
+    if words.len() == 4 && distinct.len() == 4 && passphrase.chars().count() >= 20 {
+        return true;
+    }
+    if words.len() <= 1 {
+        let chars: Vec<char> = passphrase.chars().collect();
+        if chars.len() < 20 {
+            return false;
+        }
+        let classes = [
+            chars.iter().any(|c| c.is_lowercase()),
+            chars.iter().any(|c| c.is_uppercase()),
+            chars.iter().any(|c| c.is_ascii_digit()),
+            chars.iter().any(|c| !c.is_alphanumeric()),
+        ]
+        .iter()
+        .filter(|present| **present)
+        .count();
+        let distinct_chars: std::collections::BTreeSet<char> = chars.iter().copied().collect();
+        return classes >= 3 && distinct_chars.len() >= 10;
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +230,11 @@ pub trait ChannelTransport {
     fn sign_out(&mut self) -> Result<()> {
         Ok(())
     }
+    /// App বন্ধের সময়: connection বন্ধ আর session file
+    /// মোড়ানো (Windows এ DPAPI)। Default কিছু করে না।
+    fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn create_private_channel(&mut self, title: &str) -> Result<ChannelRef>;
     fn list_channels(&mut self) -> Result<Vec<ChannelRef>>;
     /// Channel এর ছবি বসানো। অধিকার না থাকলে error আসবে,
@@ -130,7 +254,32 @@ pub trait ChannelTransport {
         bytes: &[u8],
         caption: &str,
     ) -> Result<i64>;
+    /// Disk এ থাকা part তোলা। আসল transport file stream করে
+    /// পাঠাবে, পুরো part RAM এ উঠবে না। Default রূপটা ছোট
+    /// test transport এর জন্য পড়ে নেয়।
+    fn upload_part_file(
+        &mut self,
+        channel_id: i64,
+        opaque_name: &str,
+        path: &Path,
+        caption: &str,
+    ) -> Result<i64> {
+        let bytes = std::fs::read(path)?;
+        self.upload_part(channel_id, opaque_name, &bytes, caption)
+    }
     fn download_part(&mut self, channel_id: i64, message_id: i64) -> Result<Vec<u8>>;
+    /// Part সরাসরি writer এ নামানো, RAM এ পুরোটা নয়। আসল
+    /// transport stream করে, test transport default পথে যায়।
+    fn download_part_to_writer(
+        &mut self,
+        channel_id: i64,
+        message_id: i64,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let bytes = self.download_part(channel_id, message_id)?;
+        writer.write_all(&bytes)?;
+        Ok(bytes.len() as u64)
+    }
     /// ছোট record (descriptor/journal/snapshot) document হিসেবে,
     /// caption এ শুধু ধরন চেনার চিহ্ন, ভিতরের byte encrypted বা
     /// মোড়ানো।
@@ -295,7 +444,10 @@ impl Settings {
             self.lock_timeout_min,
             self.upload_limit_kbps.map(|v| v.to_string()).unwrap_or_default(),
             self.download_limit_kbps.map(|v| v.to_string()).unwrap_or_default(),
-            self.sync_folder.clone().unwrap_or_default(),
+            self.sync_folder
+                .clone()
+                .unwrap_or_default()
+                .replace(['\n', '\r'], " "),
             self.sync_enabled,
         )
     }
@@ -312,7 +464,10 @@ impl Settings {
                 "autostart" => s.autostart = v.trim() == "true",
                 "drive_letter" => {
                     if let Some(c) = v.trim().chars().next() {
-                        s.drive_letter = c.to_ascii_uppercase();
+                        let c = c.to_ascii_uppercase();
+                        if c.is_ascii_alphabetic() {
+                            s.drive_letter = c;
+                        }
                     }
                 }
                 "cache_limit_mb" => s.cache_limit_mb = v.trim().parse().unwrap_or(s.cache_limit_mb),
@@ -337,11 +492,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.encode())?;
-        Ok(())
+        write_atomic(path, self.encode().as_bytes())
     }
 
     pub fn load(path: &Path) -> Self {
@@ -359,7 +510,14 @@ pub struct VaultDescriptor {
     pub drive_id: DriveId,
     pub passphrase_wrapped: WrappedKey,
     pub recovery: RecoveryCodeSet,
+    /// DMK দিয়ে মোড়ানো drive_id। Keyring session থেকে পাওয়া
+    /// DMK আসল কিনা যাচাইয়ে লাগে: নষ্ট/বদলানো session secret
+    /// দিয়ে খালি drive খুলে তার ওপর snapshot বসানো যাবে না।
+    /// পুরনো descriptor এ নেই, unlock এর পর যোগ হয়ে যায়।
+    pub verifier: Option<([u8; 24], Vec<u8>)>,
 }
+
+const DESCRIPTOR_VERIFIER_AAD: &[u8] = b"telegram-drive/descriptor-verifier/v1";
 
 fn write_wrapped(out: &mut Vec<u8>, w: &WrappedKey) {
     out.extend_from_slice(&w.salt);
@@ -393,8 +551,9 @@ fn read_wrapped(data: &[u8], off: &mut usize) -> Result<WrappedKey> {
         iterations: u32_at(data, off)?,
         parallelism: u32_at(data, off)?,
     };
+    kdf.validate().map_err(|_| state_err("descriptor নষ্ট"))?;
     let len = u32_at(data, off)? as usize;
-    if len > 4096 {
+    if len != 48 {
         return Err(state_err("descriptor নষ্ট"));
     }
     let ciphertext = take(data, off, len)?.to_vec();
@@ -416,7 +575,37 @@ impl VaultDescriptor {
             out.push(u8::from(entry.used));
             write_wrapped(&mut out, &entry.wrapped);
         }
+        match &self.verifier {
+            Some((nonce, ct)) => {
+                out.push(1);
+                out.extend_from_slice(nonce);
+                out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+                out.extend_from_slice(ct);
+            }
+            None => out.push(0),
+        }
         out
+    }
+
+    /// Verifier না থাকলে বসানো, থাকলে যেমন আছে।
+    pub fn ensure_verifier(&mut self, dmk: &MasterKey) {
+        if self.verifier.is_none() {
+            self.verifier = Some(seal_with_master_key(
+                dmk,
+                DESCRIPTOR_VERIFIER_AAD,
+                &self.drive_id,
+            ));
+        }
+    }
+
+    /// এই DMK এই descriptor এরই কিনা। Verifier না থাকলে
+    /// (পুরনো descriptor) যাচাই করা যায় না, true।
+    pub fn verify_dmk(&self, dmk: &MasterKey) -> bool {
+        match &self.verifier {
+            None => true,
+            Some((nonce, ct)) => open_with_master_key(dmk, DESCRIPTOR_VERIFIER_AAD, nonce, ct)
+                .is_ok_and(|plain| plain == self.drive_id),
+        }
     }
 
     pub fn decode(data: &[u8]) -> Result<Self> {
@@ -443,15 +632,43 @@ impl VaultDescriptor {
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let used = *data.get(off).ok_or_else(|| state_err("descriptor নষ্ট"))? != 0;
+            let used_byte = *data.get(off).ok_or_else(|| state_err("descriptor নষ্ট"))?;
+            if used_byte > 1 {
+                return Err(state_err("descriptor নষ্ট"));
+            }
             off += 1;
             let wrapped = read_wrapped(data, &mut off)?;
-            entries.push(RecoveryEntry { wrapped, used });
+            entries.push(RecoveryEntry {
+                wrapped,
+                used: used_byte == 1,
+            });
+        }
+        // Verifier অংশ: পুরনো descriptor এ থাকেই না।
+        let verifier = match data.get(off) {
+            None => None,
+            Some(0) => {
+                off += 1;
+                None
+            }
+            Some(1) => {
+                off += 1;
+                let nonce: [u8; 24] = take(data, &mut off, 24)?.try_into().unwrap();
+                let len = u32::from_be_bytes(take(data, &mut off, 4)?.try_into().unwrap()) as usize;
+                if len > 1024 {
+                    return Err(state_err("descriptor নষ্ট"));
+                }
+                Some((nonce, take(data, &mut off, len)?.to_vec()))
+            }
+            Some(_) => return Err(state_err("descriptor নষ্ট")),
+        };
+        if off != data.len() {
+            return Err(state_err("descriptor নষ্ট"));
         }
         Ok(Self {
             drive_id,
             passphrase_wrapped,
             recovery: RecoveryCodeSet { entries },
+            verifier,
         })
     }
 }
@@ -473,10 +690,33 @@ pub enum SetupState {
     Ready,
 }
 
+struct PendingPart {
+    meta: PartMeta,
+    caption: String,
+    /// Encrypted part এর অস্থায়ী file। Part RAM এ থাকে না,
+    /// 512MiB part ও নয়, পুরো file তো নয়ই।
+    path: PathBuf,
+}
+
 struct PendingUpload {
     entry: FileEntry,
-    parts: Vec<(PartMeta, Vec<u8>, String)>,
+    parts: Vec<PendingPart>,
     addresses: Vec<(u32, i64)>,
+    spool_dir: PathBuf,
+    /// Replace হলে যেই রূপের ওপর ভিত্তি করে লেখা: (content
+    /// hash, revision)। Finalize এ অন্য কেউ content বদলে
+    /// থাকলে চুপচাপ overwrite নয়, শুধু rename/move হলে
+    /// সেটা বাঁচিয়ে নতুন version বসবে।
+    base: Option<([u8; 32], u64)>,
+}
+
+impl PendingUpload {
+    fn cleanup_spool(&self) {
+        for part in &self.parts {
+            let _ = std::fs::remove_file(&part.path);
+        }
+        let _ = std::fs::remove_dir(&self.spool_dir);
+    }
 }
 
 pub struct Engine<T: ChannelTransport> {
@@ -502,7 +742,11 @@ pub struct Engine<T: ChannelTransport> {
     pub log: Vec<LogEntry>,
     descriptor: Option<VaultDescriptor>,
     dmk: Option<MasterKey>,
-    passphrase_memory: Option<String>,
+    /// Zeroizing: lock/reset এ drop হলেই memory মুছে যায় (H5)।
+    passphrase_memory: Option<zeroize::Zeroizing<String>>,
+    /// Recovery code দিয়ে ঢোকা হয়েছে, নতুন passphrase
+    /// বসানোর পথ খোলা আছে (M3)।
+    unlocked_via_recovery: bool,
     pending_codes: Vec<String>,
     pending: HashMap<u64, PendingUpload>,
     /// DMK দিয়ে মোড়ানো pending upload, unlock এর আগে খোলা যায় না।
@@ -515,8 +759,14 @@ pub struct Engine<T: ChannelTransport> {
     snapshot_created_unix: Option<i64>,
     /// আগের version গুলো, journal ইতিহাস থেকে তৈরি হয়।
     pub versions: VersionStore,
+    /// FilePurgeStarted গেছে কিন্তু FilePurged এখনো যায়নি এমন
+    /// file: part মোছা মাঝপথে আটকেছে। পরের purge এ শেষ হবে।
+    pending_purges: std::collections::BTreeSet<FileId>,
     /// অস্থায়ী cache folder, main বসায়। না থাকলে cache হয় না।
     pub cache_dir: Option<PathBuf>,
+    /// Upload এর encrypted part অস্থায়ীভাবে যেখানে থাকে।
+    /// না বসালে state dir এর ভিতরে।
+    pub spool_dir: Option<PathBuf>,
     pub last_error: Option<String>,
 }
 
@@ -557,6 +807,7 @@ impl<T: ChannelTransport> Engine<T> {
             descriptor: None,
             dmk: None,
             passphrase_memory: None,
+            unlocked_via_recovery: false,
             pending_codes: Vec::new(),
             pending: HashMap::new(),
             pending_sealed: None,
@@ -567,7 +818,9 @@ impl<T: ChannelTransport> Engine<T> {
             snapshot_hash: [0u8; 32],
             snapshot_created_unix: None,
             versions: VersionStore::new(),
+            pending_purges: Default::default(),
             cache_dir: None,
+            spool_dir: None,
             last_error: None,
         }
     }
@@ -594,6 +847,12 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn is_unlocked(&self) -> bool {
         self.dmk.is_some() && self.state == SetupState::Ready
+    }
+
+    fn spool_root(&self) -> PathBuf {
+        self.spool_dir
+            .clone()
+            .unwrap_or_else(|| state_dir().join("pending-spool"))
     }
 
     fn require_unlocked(&self) -> Result<&MasterKey> {
@@ -647,6 +906,34 @@ impl<T: ChannelTransport> Engine<T> {
 
     // ---- Channel বাছা ----
 
+    /// অন্য drive এ গেলে আগের drive এর অবস্থা ফেলে দেওয়া।
+    /// নইলে পুরনো index/queue/device নতুন drive এ গুলিয়ে যেত,
+    /// snapshot এর sequence/hash ও আগের drive এর থেকে যেত।
+    fn reset_drive_state(&mut self) {
+        self.index = DriveIndex::new();
+        self.queue = UploadQueue::new();
+        self.log.clear();
+        self.descriptor = None;
+        self.dmk = None;
+        self.passphrase_memory = None;
+        self.unlocked_via_recovery = false;
+        self.pending_codes.clear();
+        for pending in self.pending.values() {
+            pending.cleanup_spool();
+        }
+        self.pending.clear();
+        self.pending_sealed = None;
+        self.devices = DeviceRegistry::new();
+        self.selected_device = None;
+        self.admins.clear();
+        self.snapshot_sequence = 0;
+        self.snapshot_hash = [0u8; 32];
+        self.snapshot_created_unix = None;
+        self.versions = VersionStore::new();
+        self.pending_purges.clear();
+        self.last_error = None;
+    }
+
     pub fn create_channel(&mut self, title: &str) -> Result<ChannelRef> {
         let channel = self.transport.create_private_channel(title)?;
         // নতুন channel এ app এর logo default ছবি। ব্যর্থ হলে
@@ -656,8 +943,8 @@ impl<T: ChannelTransport> Engine<T> {
             .set_channel_photo(channel.id, CHANNEL_LOGO_PNG)
             .err()
             .map(|e| e.to_string());
+        self.reset_drive_state();
         self.channel = Some(channel.clone());
-        self.descriptor = None;
         self.state = SetupState::NeedsPassphrase { existing: false };
         Ok(channel)
     }
@@ -718,7 +1005,7 @@ impl<T: ChannelTransport> Engine<T> {
 
     // ---- Session (keyring) আর device ----
 
-    fn register_self_device(&mut self, now: i64) {
+    fn register_self_device(&mut self, now: i64, via_passphrase: bool) {
         let name = std::env::var("COMPUTERNAME")
             .ok()
             .filter(|n| !n.trim().is_empty())
@@ -729,10 +1016,15 @@ impl<T: ChannelTransport> Engine<T> {
                     .filter(|n| !n.is_empty())
             })
             .unwrap_or_else(|| "This device".to_string());
+        if via_passphrase {
+            self.devices.allow_rejoin(&self.device_id);
+        }
         let is_new = self.devices.register(self.device_id, name.clone(), now);
-        // Revoked অবস্থা থেকে passphrase দিয়ে ঢুকলেই আবার সক্রিয়।
+        // Revoked অবস্থা থেকে শুধু passphrase দিয়ে ঢুকলেই আবার
+        // সক্রিয়। Keyring session দিয়ে ঢুকলে নয়, নইলে revoke
+        // করেও session থাকা device নিজে নিজে ফিরে আসত।
         // Blocked হলে হবে না, আগে unblock লাগবে।
-        let reactivated = self.devices.reactivate(&self.device_id, now);
+        let reactivated = via_passphrase && self.devices.reactivate(&self.device_id, now);
         if self.selected_device.is_none() {
             self.selected_device = Some(self.device_id);
         }
@@ -751,14 +1043,23 @@ impl<T: ChannelTransport> Engine<T> {
             && self.channel.is_some()
             && self.descriptor.is_some()
         {
-            let _ = self.journal(
+            // ফিরে আসা (reactivated) হলে DeviceRejoined, শুধু
+            // সেটাই অন্য device এ revoke/remove তুলবে। নতুন
+            // device হলে DeviceSeen, ওটা revoke উল্টায় না (H6)।
+            let record = if reactivated {
+                JournalRecord::DeviceRejoined {
+                    id: self.device_id,
+                    name,
+                    at_unix: now,
+                }
+            } else {
                 JournalRecord::DeviceSeen {
                     id: self.device_id,
                     name,
                     at_unix: now,
-                },
-                now,
-            );
+                }
+            };
+            let _ = self.journal(record, now);
         }
     }
 
@@ -774,6 +1075,7 @@ impl<T: ChannelTransport> Engine<T> {
         if blocked {
             self.dmk = None;
             self.passphrase_memory = None;
+            self.unlocked_via_recovery = false;
             self.state = SetupState::Locked;
             return Err(state_err(
                 "এই device block করা আছে, অন্য device থেকে unblock করতে হবে",
@@ -868,10 +1170,41 @@ impl<T: ChannelTransport> Engine<T> {
         let Some(key) = unhex32(parts[3]) else {
             return Ok(false);
         };
-        self.dmk = Some(MasterKey(key));
-        self.load_index_from_channel()?;
+        let dmk = MasterKey(key);
+        // Verifier ছাড়া পুরনো descriptor এ session DMK যাচাই
+        // করা যায় না: ভুল key দিয়ে খালি drive খুলে তার ওপর
+        // লেখা ঠেকাতে passphrase দিয়ে একবার ঢুকতে হবে, তখন
+        // verifier বসে যাবে।
+        if descriptor.verifier.is_none() || !descriptor.verify_dmk(&dmk) {
+            // Session secret এই drive এর নয় বা নষ্ট। খালি drive
+            // খুলে তার ওপর লেখা হবে না, passphrase লাগবে।
+            return Ok(false);
+        }
+        self.dmk = Some(dmk);
+        if let Err(e) = self.load_index_from_channel() {
+            self.dmk = None;
+            return Err(e);
+        }
+        // Revoked/সরানো device session দিয়ে ঢুকতে পারবে না,
+        // passphrase দিয়ে আসতে হবে। Register করার আগেই যাচাই,
+        // নইলে সরানো device নতুন বলে আবার ঢুকে যেত।
+        if self.devices.removed.contains(&self.device_id) {
+            self.lock();
+            return Err(state_err("এই device তালিকা থেকে সরানো হয়েছে"));
+        }
+        if self
+            .devices
+            .devices
+            .get(&self.device_id)
+            .is_some_and(|d| d.state == DeviceState::Revoked)
+        {
+            self.lock();
+            return Err(state_err(
+                "এই device এর session বাতিল হয়েছে, passphrase দিয়ে আবার ঢুকুন",
+            ));
+        }
         self.state = SetupState::Ready;
-        self.register_self_device(now_unix());
+        self.register_self_device(now_unix(), false);
         self.ensure_self_not_blocked()?;
         self.restore_pending();
         Ok(true)
@@ -930,7 +1263,7 @@ impl<T: ChannelTransport> Engine<T> {
                 None => false,
             },
             "reactivate" => self.devices.reactivate(&id, now_unix()),
-            "remove" => self.devices.devices.remove(&id).is_some(),
+            "remove" => self.devices.remove(&id),
             _ => return Err(state_err("অজানা device নিয়ন্ত্রণ")),
         };
         if !done {
@@ -1010,16 +1343,13 @@ impl<T: ChannelTransport> Engine<T> {
     /// নেওয়া দিনের হিসাব)। Level -1 মানে ওই ঘরে দিন নেই।
     pub fn heatmap(&self, now: i64) -> (String, Vec<i32>, String, String, String) {
         let today = date_of(now, TZ_DHAKA_SECS);
-        let mut year = today.year;
-        let mut month = today.month as i32 + self.activity_month_offset;
-        while month < 1 {
-            month += 12;
-            year -= 1;
-        }
-        while month > 12 {
-            month -= 12;
-            year += 1;
-        }
+        let offset = self.activity_month_offset.clamp(-1200, 1200);
+        let total_months = (today.year as i64)
+            .saturating_mul(12)
+            .saturating_add(today.month as i64 - 1)
+            .saturating_add(offset as i64);
+        let year = total_months.div_euclid(12) as i32;
+        let month = (total_months.rem_euclid(12) + 1) as i32;
         let month = month as u32;
         let activity = month_activity(
             &self.log,
@@ -1098,15 +1428,78 @@ impl<T: ChannelTransport> Engine<T> {
     /// নতুন vault বসবে।
     pub fn choose_existing_channel(&mut self, channel: ChannelRef) -> Result<bool> {
         let messages = self.transport.scan_channel(channel.id)?;
-        let descriptor = messages.iter().rev().find_map(|m| {
-            if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
+        // সবচেয়ে নতুন descriptor টাই শেষ কথা। সেটা পড়া না গেলে
+        // পুরনো descriptor এ ফিরে যাওয়া যাবে না: পুরনো
+        // passphrase আর খরচ হওয়া recovery code আবার জীবন্ত
+        // হয়ে যেত। Descriptor caption থাকা মানেই vault আছে,
+        // খালি channel ধরে নতুন vault বসানোও যাবে না।
+        let newest_descriptor = messages
+            .iter()
+            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
+            .max_by_key(|m| m.message_id);
+        let descriptor = match newest_descriptor {
+            Some(m) => Some(
                 m.document
                     .as_deref()
                     .and_then(|d| VaultDescriptor::decode(d).ok())
-            } else {
-                None
+                    .ok_or_else(|| {
+                        state_err(
+                            "vault descriptor পড়া যায়নি, channel বা connection যাচাই করে আবার চেষ্টা করুন",
+                        )
+                    })?,
+            ),
+            None => {
+                // Descriptor message নেই, কিন্তু snapshot এর
+                // header এ descriptor এর copy থাকে (anchor)।
+                // সেটা পেলে পুরনো vault ই, নতুন বসানো নয় (H4)।
+                let anchored = messages
+                    .iter()
+                    .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot"))
+                    .filter_map(|m| {
+                        let descriptor = m
+                            .document
+                            .as_deref()
+                            .and_then(extract_snapshot_descriptor)
+                            .and_then(|d| VaultDescriptor::decode(&d).ok())?;
+                        Some((m.message_id, descriptor))
+                    })
+                    .max_by_key(|(message_id, _)| *message_id)
+                    .map(|(_, descriptor)| descriptor);
+                match anchored {
+                    Some(d) => Some(d),
+                    None => {
+                        // Descriptor নেই অথচ Tele Stash এর
+                        // part/record পড়ে আছে: এটা অনাথ data।
+                        // নতুন vault বসালে ওই file গুলো চিরদিন
+                        // অকেজো হয়ে যেত, তাই স্পষ্টভাবে আটকানো।
+                        let orphan = messages.iter().any(|m| {
+                            m.caption.starts_with("TD1.")
+                                || m.caption.starts_with(RECORD_CAPTION_PREFIX)
+                        });
+                        if orphan {
+                            return Err(state_err(
+                                "এই channel এ আগের Tele Stash data আছে কিন্তু vault descriptor পাওয়া যায়নি। নতুন vault বসালে আগের file গুলো আর খুলবে না, তাই বসানো হয়নি। Descriptor থাকা channel বাছুন, বা সত্যিই খালি নতুন channel বানান।",
+                            ));
+                        }
+                        None
+                    }
+                }
             }
-        });
+        };
+        // Startup এ আগের channel আবার বাছলে local queue/log
+        // থাকবে, অন্য channel এ গেলে আগের drive এর অবস্থা যাবে।
+        if self
+            .channel
+            .as_ref()
+            .is_some_and(|old| old.id != channel.id)
+        {
+            self.reset_drive_state();
+        } else if self.dmk.is_some() {
+            // একই channel আবার বাছা মানে নতুন করে unlock এর
+            // ধাপ, আগের DMK ধরে রাখা যাবে না।
+            self.dmk = None;
+            self.passphrase_memory = None;
+        }
         self.channel = Some(channel);
         match descriptor {
             Some(d) => {
@@ -1128,29 +1521,57 @@ impl<T: ChannelTransport> Engine<T> {
     /// দিয়ে মোড়ক, descriptor channel এ, তারপর code তালিকা
     /// দেখানোর অবস্থা। Code গুলো ফেরত আসে একবার দেখানোর জন্য।
     pub fn set_passphrase(&mut self, passphrase: &str) -> Result<Vec<String>> {
+        // শুধু নতুন vault বসানোর ধাপেই। Existing vault এর ওপর
+        // এটা চললে নতুন DMK বসে পুরনো file সব অকেজো হয়ে যেত।
+        if self.state != (SetupState::NeedsPassphrase { existing: false })
+            || self.descriptor.is_some()
+        {
+            return Err(state_err(
+                "এই channel এ আগেই vault আছে, passphrase দিয়ে খুলুন",
+            ));
+        }
         let channel = self
             .channel
             .clone()
             .ok_or_else(|| state_err("আগে channel বাছতে হবে"))?;
-        if passphrase.split_whitespace().count() < 3 && passphrase.chars().count() < 16 {
-            return Err(state_err("passphrase আরও লম্বা হতে হবে, পাঁচ-সাত শব্দ ভালো"));
+        if !passphrase_strong_enough(passphrase) {
+            return Err(state_err(
+                "passphrase যথেষ্ট শক্ত নয়: পাঁচ-সাতটা আলাদা শব্দের বাক্য দিন, একই শব্দ বারবার নয়",
+            ));
+        }
+        // বাছার পর channel এ অন্য কেউ vault/data বসিয়ে
+        // থাকলে তার ওপর নতুন vault নয় (H4)। Scan ব্যর্থ হলে
+        // এগোনো নয়, যাচাই ছাড়া বসানো যাবে না।
+        let messages = self.transport.scan_channel(channel.id)?;
+        if messages
+            .iter()
+            .any(|m| m.caption.starts_with("TD1.") || m.caption.starts_with(RECORD_CAPTION_PREFIX))
+        {
+            return Err(state_err(
+                "এই channel এ আগেই Tele Stash data আছে, নতুন vault বসানো হয়নি। আগের passphrase দিয়ে খুলুন।",
+            ));
         }
         let dmk = MasterKey::generate();
         let (recovery, codes) = RecoveryCodeSet::generate(&dmk, self.kdf)?;
-        let descriptor = VaultDescriptor {
+        let mut descriptor = VaultDescriptor {
             drive_id: random_id(),
             passphrase_wrapped: wrap_master_key(passphrase.as_bytes(), &dmk, self.kdf)?,
             recovery,
+            verifier: None,
         };
+        descriptor.ensure_verifier(&dmk);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
         self.dmk = Some(dmk);
-        self.passphrase_memory = Some(passphrase.to_string());
+        self.passphrase_memory = Some(zeroize::Zeroizing::new(passphrase.to_string()));
         self.index = DriveIndex::new();
         self.pending_codes = codes.clone();
         self.state = SetupState::ShowingRecoveryCodes;
-        self.post_snapshot(now_unix())?;
+        // Snapshot ব্যর্থ হলেও code গুলো দেখাতেই হবে, নইলে
+        // ব্যবহারকারী code না দেখেই আটকে যাবেন। Journal/caption
+        // থেকে index ফেরে, snapshot পরে আবার উঠবে।
+        self.post_snapshot_best_effort(now_unix());
         Ok(codes)
     }
 
@@ -1169,7 +1590,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         self.pending_codes.clear();
         self.state = SetupState::Ready;
-        self.register_self_device(now_unix());
+        self.register_self_device(now_unix(), true);
         self.save_session();
         Ok(())
     }
@@ -1187,15 +1608,114 @@ impl<T: ChannelTransport> Engine<T> {
             .ok_or_else(|| state_err("vault descriptor নেই, আগে channel বাছুন"))?;
         let dmk = unwrap_master_key(passphrase.as_bytes(), &descriptor.passphrase_wrapped)
             .map_err(|_| state_err("passphrase ভুল"))?;
+        if !descriptor.verify_dmk(&dmk) {
+            return Err(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
+        }
         self.dmk = Some(dmk);
-        self.passphrase_memory = Some(passphrase.to_string());
-        self.load_index_from_channel()?;
+        self.passphrase_memory = Some(zeroize::Zeroizing::new(passphrase.to_string()));
+        if let Err(e) = self.load_index_from_channel() {
+            self.dmk = None;
+            self.passphrase_memory = None;
+            return Err(e);
+        }
+        self.unlocked_via_recovery = false;
         self.state = SetupState::Ready;
-        self.register_self_device(now_unix());
+        self.register_self_device(now_unix(), true);
         self.ensure_self_not_blocked()?;
         self.restore_pending();
         self.save_session();
+        self.upgrade_descriptor_verifier();
         Ok(())
+    }
+
+    /// পুরনো descriptor এ verifier না থাকলে এখন বসিয়ে channel
+    /// এ তোলা। ব্যর্থ হলে unlock আটকায় না, পরেরবার আবার হবে।
+    fn upgrade_descriptor_verifier(&mut self) {
+        let (Some(channel), Some(mut descriptor), Some(dmk)) = (
+            self.channel.clone(),
+            self.descriptor.clone(),
+            self.dmk.clone(),
+        ) else {
+            return;
+        };
+        if descriptor.verifier.is_some() {
+            return;
+        }
+        descriptor.ensure_verifier(&dmk);
+        if self
+            .transport
+            .post_record(channel.id, "descriptor", &descriptor.encode())
+            .is_ok()
+        {
+            self.descriptor = Some(descriptor);
+        }
+    }
+
+    /// Descriptor বদলের পর পুরনো copy মোছা। পুরনো descriptor
+    /// message আর পুরনো snapshot এর header এ আগের passphrase /
+    /// খরচ হওয়া recovery code এর মোড়ক থেকে যায়: app নতুনটাই
+    /// বাছে বলে স্বাভাবিক পথে পুরনোটা চলে না, কিন্তু channel
+    /// পড়তে পারা কেউ পুরনো copy থেকে DMK খুলতে পারত। তাই
+    /// নতুন descriptor ওঠার পর পুরনো descriptor message মোছা
+    /// হয়, আর বর্তমান descriptor থাকা snapshot থাকলে বাকি
+    /// snapshot ও মোছা হয়। মোছা ব্যর্থ হলে (যেমন PostOnly
+    /// uploader) বদলটা তবু থাকে, কারণ last_error এ জানানো হয়।
+    /// ডাকার আগে index ঠিক অবস্থায় থাকতে হবে, কারণ ভিতরে
+    /// বর্তমান descriptor দিয়ে নতুন snapshot ওঠে।
+    fn cleanup_superseded_descriptors(&mut self) {
+        let (Some(channel), Some(descriptor)) = (self.channel.clone(), self.descriptor.clone())
+        else {
+            return;
+        };
+        // বর্তমান descriptor থাকা snapshot আগে, নইলে পুরনো
+        // snapshot মুছলে fallback anchor হারাত।
+        self.post_snapshot_best_effort(now_unix());
+        let messages = match self.transport.scan_channel(channel.id) {
+            Ok(m) => m,
+            Err(e) => {
+                self.last_error = Some(format!("পুরনো descriptor যাচাই হয়নি: {e}"));
+                return;
+            }
+        };
+        let current = descriptor.encode();
+        let descriptor_ids: Vec<i64> = messages
+            .iter()
+            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
+            .map(|m| m.message_id)
+            .collect();
+        let newest_descriptor = descriptor_ids.iter().max().copied();
+        let mut delete: Vec<i64> = descriptor_ids
+            .into_iter()
+            .filter(|id| Some(*id) != newest_descriptor)
+            .collect();
+        let snapshots: Vec<&ScannedMessage> = messages
+            .iter()
+            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot"))
+            .collect();
+        let has_current_snapshot = snapshots.iter().any(|m| {
+            m.document
+                .as_deref()
+                .and_then(extract_snapshot_descriptor)
+                .is_some_and(|d| d == current)
+        });
+        if has_current_snapshot {
+            for m in snapshots {
+                let embedded = m.document.as_deref().and_then(extract_snapshot_descriptor);
+                if embedded.as_deref() != Some(current.as_slice()) {
+                    delete.push(m.message_id);
+                }
+            }
+        }
+        if delete.is_empty() {
+            return;
+        }
+        delete.sort_unstable();
+        delete.dedup();
+        if let Err(e) = self.transport.delete_messages(channel.id, &delete) {
+            self.last_error = Some(format!(
+                "পুরনো descriptor copy মোছা যায়নি ({e}), owner account দিয়ে আবার চেষ্টা করুন"
+            ));
+        }
     }
 
     /// Recovery code দিয়ে খোলা। Code Used হয়ে descriptor আবার
@@ -1205,23 +1725,81 @@ impl<T: ChannelTransport> Engine<T> {
             .channel
             .clone()
             .ok_or_else(|| state_err("আগে channel বাছতে হবে"))?;
-        let mut descriptor = self
+        let original = self
             .descriptor
             .clone()
             .ok_or_else(|| state_err("vault descriptor নেই"))?;
+        let mut descriptor = original.clone();
         let dmk = descriptor.recovery.redeem(code)?;
-        self.transport
+        if !descriptor.verify_dmk(&dmk) {
+            return Err(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
+        }
+        descriptor.ensure_verifier(&dmk);
+        let posted = self
+            .transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
         self.dmk = Some(dmk);
         self.passphrase_memory = None;
-        self.load_index_from_channel()?;
+        if let Err(e) = self.load_index_from_channel() {
+            // Index পড়া যায়নি বলে code টা খরচ হয়ে যাবে না:
+            // Used চিহ্নের descriptor message টা মুছে আগের
+            // descriptor ফিরিয়ে আনা হয়।
+            let _ = self.transport.delete_messages(channel.id, &[posted]);
+            self.descriptor = Some(original);
+            self.dmk = None;
+            self.state = SetupState::NeedsPassphrase { existing: true };
+            return Err(e);
+        }
+        self.unlocked_via_recovery = true;
         self.state = SetupState::Ready;
-        self.register_self_device(now_unix());
+        self.register_self_device(now_unix(), true);
         self.ensure_self_not_blocked()?;
         self.restore_pending();
         self.save_session();
+        // খরচ হওয়া code এর পুরনো মোড়ক থাকা copy মোছা।
+        self.cleanup_superseded_descriptors();
         Ok(())
+    }
+
+    /// Recovery code দিয়ে ঢোকার পর নতুন passphrase বসানো
+    /// (M3)। পুরনো passphrase জানা নেই বলেই code ব্যবহার
+    /// হয়েছে, তাই পুরনোটা চাওয়া হয় না; DMK নতুন passphrase
+    /// দিয়ে আবার মোড়া হয়, বাকি recovery code আগের মতোই
+    /// চলে। শুধু recovery দিয়ে ঢোকা অবস্থাতেই চলবে।
+    pub fn reset_passphrase_after_recovery(&mut self, new: &str) -> Result<()> {
+        if !self.unlocked_via_recovery {
+            return Err(state_err(
+                "নতুন passphrase বসাতে recovery code দিয়ে ঢুকতে হবে, নয়তো পুরনো passphrase দিয়ে বদলান",
+            ));
+        }
+        let channel = self
+            .channel
+            .clone()
+            .ok_or_else(|| state_err("channel নেই"))?;
+        let dmk = self.require_unlocked()?.clone();
+        let mut descriptor = self
+            .descriptor
+            .clone()
+            .ok_or_else(|| state_err("vault নেই"))?;
+        if !passphrase_strong_enough(new) {
+            return Err(state_err(
+                "passphrase যথেষ্ট শক্ত নয়: পাঁচ-সাতটা আলাদা শব্দের বাক্য দিন, একই শব্দ বারবার নয়",
+            ));
+        }
+        descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
+        descriptor.ensure_verifier(&dmk);
+        self.transport
+            .post_record(channel.id, "descriptor", &descriptor.encode())?;
+        self.descriptor = Some(descriptor);
+        self.passphrase_memory = Some(zeroize::Zeroizing::new(new.to_string()));
+        self.unlocked_via_recovery = false;
+        self.cleanup_superseded_descriptors();
+        Ok(())
+    }
+
+    pub fn needs_passphrase_reset(&self) -> bool {
+        self.unlocked_via_recovery && self.is_unlocked()
     }
 
     pub fn lock(&mut self) {
@@ -1232,7 +1810,10 @@ impl<T: ChannelTransport> Engine<T> {
         // MasterKey drop হলেই memory মুছে যায় (ZeroizeOnDrop)।
         self.dmk = None;
         self.passphrase_memory = None;
+        self.unlocked_via_recovery = false;
         self.pending_codes.clear();
+        // Plaintext cache lock এর পর পড়ে থাকবে না (H5)।
+        let _ = self.clear_cache();
         if self.descriptor.is_some() {
             self.state = SetupState::Locked;
         }
@@ -1241,7 +1822,7 @@ impl<T: ChannelTransport> Engine<T> {
     /// শুধু unlock অবস্থায়, Account page এর চোখের বোতামের জন্য।
     pub fn reveal_passphrase(&self) -> Option<&str> {
         if self.is_unlocked() {
-            self.passphrase_memory.as_deref()
+            self.passphrase_memory.as_ref().map(|p| p.as_str())
         } else {
             None
         }
@@ -1258,10 +1839,12 @@ impl<T: ChannelTransport> Engine<T> {
             .clone()
             .ok_or_else(|| state_err("vault নেই"))?;
         let code = descriptor.recovery.add_code(&dmk, self.kdf)?;
+        descriptor.ensure_verifier(&dmk);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
         self.pending_codes = vec![code.clone()];
+        self.cleanup_superseded_descriptors();
         Ok(code)
     }
 
@@ -1278,17 +1861,25 @@ impl<T: ChannelTransport> Engine<T> {
             .descriptor
             .clone()
             .ok_or_else(|| state_err("vault নেই"))?;
-        // পুরনো passphrase ঠিক কিনা মোড়ক খুলে যাচাই।
-        unwrap_master_key(old.as_bytes(), &descriptor.passphrase_wrapped)
+        // পুরনো passphrase ঠিক কিনা মোড়ক খুলে যাচাই, আর সেটা
+        // এই drive এরই DMK কিনা।
+        let old_dmk = unwrap_master_key(old.as_bytes(), &descriptor.passphrase_wrapped)
             .map_err(|_| state_err("পুরনো passphrase ভুল"))?;
-        if new.split_whitespace().count() < 3 && new.chars().count() < 16 {
-            return Err(state_err("passphrase আরও লম্বা হতে হবে, পাঁচ-সাত শব্দ ভালো"));
+        if old_dmk.0 != dmk.0 {
+            return Err(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
+        }
+        if !passphrase_strong_enough(new) {
+            return Err(state_err(
+                "passphrase যথেষ্ট শক্ত নয়: পাঁচ-সাতটা আলাদা শব্দের বাক্য দিন, একই শব্দ বারবার নয়",
+            ));
         }
         descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
+        descriptor.ensure_verifier(&dmk);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
-        self.passphrase_memory = Some(new.to_string());
+        self.passphrase_memory = Some(zeroize::Zeroizing::new(new.to_string()));
+        self.cleanup_superseded_descriptors();
         Ok(())
     }
 
@@ -1330,7 +1921,9 @@ impl<T: ChannelTransport> Engine<T> {
             .as_ref()
             .ok_or_else(|| state_err("locked"))?
             .clone();
+        let drive_id = self.descriptor.as_ref().map(|d| d.drive_id);
         let messages = self.transport.scan_channel(channel.id)?;
+        let mut warnings: Vec<String> = Vec::new();
 
         let snapshot_blobs: Vec<Vec<u8>> = messages
             .iter()
@@ -1339,32 +1932,101 @@ impl<T: ChannelTransport> Engine<T> {
             .collect();
         // সব journal record, sequence অনুযায়ী। Device তালিকা আর
         // version ইতিহাস পুরো journal থেকেই তৈরি হয়, snapshot এর
-        // আগের ঘটনাও বাদ যায় না।
+        // আগের ঘটনাও বাদ যায় না। পড়া না যাওয়া batch চুপচাপ
+        // বাদ নয়, সতর্কতা থাকবে।
         let mut all_records: Vec<JournalEnvelope> = Vec::new();
+        let mut unreadable_journals = 0usize;
         for m in messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}journal"))
         {
-            if let Some(blob) = &m.document {
-                if let Ok(batch) = open_journal_batch(&dmk, blob) {
-                    all_records.extend(batch);
-                }
+            match &m.document {
+                Some(blob) => match open_journal_batch(&dmk, blob) {
+                    Ok(batch) => all_records.extend(batch),
+                    Err(_) => unreadable_journals += 1,
+                },
+                None => unreadable_journals += 1,
             }
         }
-        all_records.sort_by_key(|r| r.sequence);
-        all_records.dedup_by_key(|r| r.sequence);
+        if unreadable_journals > 0 {
+            warnings.push(format!("{unreadable_journals} journal record পড়া যায়নি"));
+        }
+        // ক্রম timestamp/device/counter। Dedup শুধু হুবহু একই
+        // record এ; একই counter অন্য device থেকে আলাদা
+        // record, দুটোই থাকবে, revoke হারাবে না (H1)। একই
+        // (device, counter) এ আলাদা record হলে দুটোই রাখা
+        // হয় device হিসাবের জন্য, index replay দ্বিতীয়টাকে
+        // conflict বলে দেখাবে।
+        all_records.sort_by(td_core::index::journal_order);
+        let mut deduped: Vec<JournalEnvelope> = Vec::with_capacity(all_records.len());
+        let mut seen_identities: std::collections::HashSet<([u8; 16], u64)> =
+            std::collections::HashSet::new();
+        for record in all_records {
+            // সাজানো বলে হুবহু একই record পাশাপাশি থাকে।
+            if deduped.last() == Some(&record) {
+                continue;
+            }
+            if !seen_identities.insert((record.device_id, record.sequence)) {
+                warnings.push(format!(
+                    "journal record {} একই device থেকে দুই রকম, দুটোই রাখা হয়েছে",
+                    record.sequence
+                ));
+            }
+            deduped.push(record);
+        }
+        let all_records = deduped;
+        let journal_record_count = all_records.len();
         self.rebuild_versions_and_devices(&all_records);
 
-        if let Some(snapshot) = choose_latest_valid_snapshot(&snapshot_blobs, &dmk) {
+        let snapshot = choose_latest_valid_snapshot_for(&snapshot_blobs, &dmk, drive_id.as_ref());
+        if snapshot.is_none() && !snapshot_blobs.is_empty() {
+            warnings.push("কোনো snapshot পড়া যায়নি, caption থেকে তালিকা ফেরানো হয়েছে".into());
+        }
+        if let Some(snapshot) = snapshot {
             self.snapshot_sequence = snapshot.meta.sequence;
             self.snapshot_hash = snapshot.meta.hash;
             self.snapshot_created_unix = Some(snapshot.created_unix);
+            let legacy = snapshot.meta.version < 3;
+            let legacy_sequence = snapshot.journal_sequence;
             self.index = snapshot.index;
+            if legacy && legacy_sequence > 0 {
+                // পুরনো snapshot এ per-device হিসাব নেই, শুধু
+                // scalar। ওই পর্যন্ত record snapshot এ আছে ধরে
+                // চিহ্ন দেওয়া হয়, তবে একই counter এ দুই device
+                // এর সংঘর্ষ থাকলে সেই record গুলো আবার replay
+                // হয়: আগের code একটা ফেলে দিয়েছিল, সেটা
+                // ফেরানোর চেষ্টা, conflict হলে দেখা যাবে।
+                let mut colliding: Vec<JournalEnvelope> = Vec::new();
+                for record in all_records.iter().filter(|r| r.sequence <= legacy_sequence) {
+                    let collision = all_records.iter().any(|other| {
+                        other.sequence == record.sequence && other.device_id != record.device_id
+                    });
+                    if collision {
+                        colliding.push(record.clone());
+                    } else {
+                        self.index
+                            .journal_mark_applied(&record.device_id, record.sequence);
+                    }
+                }
+                if !colliding.is_empty() {
+                    warnings.push(format!(
+                        "পুরনো journal এ {} record এর counter সংঘর্ষ ছিল, আবার মেলানো হয়েছে",
+                        colliding.len()
+                    ));
+                    let report = self.index.replay_journal(colliding);
+                    if !report.conflicts.is_empty() {
+                        warnings.push(format!("{} journal record মেলেনি", report.conflicts.len()));
+                    }
+                }
+            }
             let records: Vec<JournalEnvelope> = all_records
                 .into_iter()
-                .filter(|r| r.sequence > self.index.last_journal_sequence)
+                .filter(|r| !self.index.journal_applied(&r.device_id, r.sequence))
                 .collect();
-            self.index.replay_journal(records);
+            let report = self.index.replay_journal(records);
+            if !report.conflicts.is_empty() {
+                warnings.push(format!("{} journal record মেলেনি", report.conflicts.len()));
+            }
         } else {
             let scanned: Vec<ScannedCaption> = messages
                 .iter()
@@ -1375,9 +2037,53 @@ impl<T: ChannelTransport> Engine<T> {
                 })
                 .collect();
             let report = rebuild_from_captions(&dmk, &scanned);
+            if !report.conflicts.is_empty() {
+                warnings.push(format!(
+                    "caption থেকে ফেরাতে {} জায়গায় অমিল",
+                    report.conflicts.len()
+                ));
+            }
+            if !report.incomplete_files.is_empty() {
+                warnings.push(format!(
+                    "{} file এর সব part পাওয়া যায়নি",
+                    report.incomplete_files.len()
+                ));
+            }
             self.index = report.index;
             if !all_records.is_empty() {
-                self.index.replay_journal(all_records);
+                let replay = self.index.replay_journal(all_records);
+                if !replay.conflicts.is_empty() {
+                    warnings.push(format!("{} journal record মেলেনি", replay.conflicts.len()));
+                }
+            }
+        }
+        // Purge মাঝপথে আটকে থাকা file তালিকায় ফিরবে না,
+        // caption rebuild এ উঠে এলেও নয়। Part বাকি থাকলে
+        // পরের purge চালালে মোছা শেষ হবে।
+        for id in &self.pending_purges {
+            self.index.files.remove(id);
+        }
+        if !self.pending_purges.is_empty() {
+            warnings.push(format!(
+                "{} file এর purge অসম্পূর্ণ, trash purge আবার চালালে শেষ হবে",
+                self.pending_purges.len()
+            ));
+        }
+        self.last_error = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        };
+        // Compaction (M5): journal অনেক বড় হলে নতুন snapshot
+        // বসিয়ে পরের load এর replay ছোট রাখা। পুরনো journal
+        // message মোছা হয় না: device/version ইতিহাস ওখান
+        // থেকেই আসে, আর মোছা অন্য device এর হিসাব ভাঙতে
+        // পারত। Snapshot ব্যর্থ হলে load ব্যর্থ নয়।
+        if journal_record_count >= 500 {
+            let warnings_text = self.last_error.clone();
+            self.post_snapshot_best_effort(now_unix());
+            if warnings_text.is_some() {
+                self.last_error = warnings_text;
             }
         }
         Ok(())
@@ -1389,6 +2095,7 @@ impl<T: ChannelTransport> Engine<T> {
     /// ঘটনা শুধু যেটা বলে সেটাই বদলায়।
     fn rebuild_versions_and_devices(&mut self, records: &[JournalEnvelope]) {
         self.versions = VersionStore::new();
+        self.pending_purges.clear();
         let mut current: HashMap<FileId, (FileEntry, i64)> = HashMap::new();
         for env in records {
             match &env.record {
@@ -1406,17 +2113,35 @@ impl<T: ChannelTransport> Engine<T> {
                     }
                     current.insert(entry.id, ((**entry).clone(), env.timestamp_unix));
                 }
+                JournalRecord::FilePurgeStarted { id, .. } => {
+                    self.pending_purges.insert(*id);
+                }
                 JournalRecord::FilePurged { id, .. } => {
+                    self.pending_purges.remove(id);
                     current.remove(id);
                     self.versions.remove_file(id);
                 }
                 JournalRecord::DeviceSeen { id, name, at_unix } => {
+                    // DeviceSeen শুধু পরিচয়/নাম। Revoke বা
+                    // remove এটা উল্টাবে না, পুরনো record আবার
+                    // পড়লেও নয় (H6)। সরানো device register
+                    // হয় না, চিহ্ন থাকে।
                     let is_new = self.devices.register(*id, name.clone(), *at_unix);
                     if !is_new {
                         if let Some(d) = self.devices.devices.get_mut(id) {
                             d.name = name.clone();
-                            // ফিরে আসার খবর মানে revoked থেকে সক্রিয়,
-                            // blocked হলে নয়।
+                            d.last_active_unix = (*at_unix).max(d.last_active_unix);
+                        }
+                    }
+                }
+                JournalRecord::DeviceRejoined { id, name, at_unix } => {
+                    // Passphrase দিয়ে ফেরা: সরানো চিহ্ন সরবে,
+                    // revoked থেকে সক্রিয়, blocked হলে নয়।
+                    self.devices.allow_rejoin(id);
+                    let is_new = self.devices.register(*id, name.clone(), *at_unix);
+                    if !is_new {
+                        if let Some(d) = self.devices.devices.get_mut(id) {
+                            d.name = name.clone();
                             if d.state == DeviceState::Revoked {
                                 d.state = DeviceState::Active;
                             }
@@ -1446,7 +2171,7 @@ impl<T: ChannelTransport> Engine<T> {
                     }
                 }
                 JournalRecord::DeviceRemoved { id } => {
-                    self.devices.devices.remove(id);
+                    self.devices.remove(id);
                 }
                 _ => {}
             }
@@ -1467,20 +2192,30 @@ impl<T: ChannelTransport> Engine<T> {
             .as_ref()
             .ok_or_else(|| state_err("locked"))?
             .clone();
-        self.snapshot_sequence += 1;
+        let sequence = self.snapshot_sequence.saturating_add(1);
         let (meta, blob) = make_snapshot(
             &self.index,
             descriptor.drive_id,
             &dmk,
-            self.snapshot_sequence,
+            sequence,
             self.snapshot_hash,
             now,
             &descriptor.encode(),
         );
         self.transport.post_record(channel.id, "snapshot", &blob)?;
+        self.snapshot_sequence = sequence;
         self.snapshot_hash = meta.hash;
         self.snapshot_created_unix = Some(now);
         Ok(())
+    }
+
+    /// Snapshot শুধু তাড়াতাড়ি ফেরার জন্য, journal আর caption
+    /// ই আসল হিসাব। Snapshot উঠতে ব্যর্থ হলে মূল কাজটা ব্যর্থ
+    /// বলে দেখানো হবে না, কারণটা last_error এ থাকবে।
+    fn post_snapshot_best_effort(&mut self, now: i64) {
+        if let Err(e) = self.post_snapshot(now) {
+            self.last_error = Some(format!("snapshot ওঠেনি: {e}"));
+        }
     }
 
     fn journal(&mut self, record: JournalRecord, now: i64) -> Result<()> {
@@ -1490,23 +2225,79 @@ impl<T: ChannelTransport> Engine<T> {
             .ok_or_else(|| state_err("channel নেই"))?;
         let dmk = self.require_unlocked()?.clone();
         let env = JournalEnvelope {
-            sequence: self.index.last_journal_sequence + 1,
+            // Per-device counter: অন্য device এর counter এর
+            // সাথে মিললেও পরিচয় আলাদা (H1)।
+            sequence: self.index.next_journal_counter(&self.device_id),
             device_id: self.device_id,
             timestamp_unix: now,
+            // Lamport: দেখা সব record এর পরে, causal ক্রম
+            // একই second হলেও ঠিক থাকে।
+            lamport: self.index.journal_lamport.saturating_add(1),
             record,
         };
-        self.index
-            .apply_journal(&env)
-            .map_err(|c| state_err(&format!("journal conflict: {:?}", c.kind)))?;
+        // আগে স্থানীয়ভাবে প্রয়োগ করে যাচাই, channel এ পাঠানো
+        // ব্যর্থ হলে আগের অবস্থা ফিরিয়ে আনা। নইলে স্থানীয় index
+        // channel থেকে এগিয়ে গিয়ে দুই device দুই রকম দেখত।
+        let backup = self.index.clone();
+        if let Err(c) = self.index.apply_journal(&env) {
+            // SequenceGap মানে record প্রয়োগ হয়েছে, শুধু
+            // মাঝে আগের counter conflict হয়ে আছে। সেটা
+            // ব্যর্থতা নয়, record channel এ যাবে।
+            if !matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. }) {
+                self.index = backup;
+                return Err(state_err(&format!("journal conflict: {:?}", c.kind)));
+            }
+        }
         let blob = seal_journal_batch(&dmk, &[env]);
-        self.transport.post_record(channel.id, "journal", &blob)?;
+        if let Err(e) = self.transport.post_record(channel.id, "journal", &blob) {
+            self.index = backup;
+            return Err(e);
+        }
         Ok(())
     }
 
     // ---- Folder, trash ----
 
+    /// নাম চলবে কিনা আর ওই folder এ নামটা ফাঁকা কিনা।
+    fn check_name_available(
+        &self,
+        folder: &FolderId,
+        name: &str,
+        exclude_file: Option<&FileId>,
+        exclude_folder: Option<&FolderId>,
+    ) -> Result<()> {
+        validate_name(name).map_err(|_| {
+            state_err("এই নাম চলবে না: খালি, শেষে dot/space, CON জাতীয় সংরক্ষিত নাম, বা / \\ : * ? \" < > | থাকলে হয় না")
+        })?;
+        let taken = self.index.files.values().any(|f| {
+            !f.trashed
+                && &f.folder == folder
+                && Some(&f.id) != exclude_file
+                && names_collide(&f.name, name)
+        }) || self.index.folders.values().any(|f| {
+            !f.trashed
+                && f.parent.as_ref() == Some(folder)
+                && Some(&f.id) != exclude_folder
+                && names_collide(&f.name, name)
+        });
+        if taken {
+            return Err(state_err("একই নামে আগেই আছে, নাম বদলে আবার চেষ্টা করুন"));
+        }
+        Ok(())
+    }
+
+    fn check_folder_usable(&self, folder: &FolderId) -> Result<()> {
+        match self.index.folders.get(folder) {
+            Some(f) if !f.trashed => Ok(()),
+            Some(_) => Err(state_err("folder টা trash এ আছে")),
+            None => Err(state_err("folder নেই")),
+        }
+    }
+
     pub fn create_folder(&mut self, parent: FolderId, name: &str, now: i64) -> Result<FolderId> {
         self.require_unlocked()?;
+        self.check_folder_usable(&parent)?;
+        self.check_name_available(&parent, name, None, None)?;
         self.authorize_self(DeviceAction::Modify, Some(&parent), now)?;
         let id = random_id();
         let entry = FolderEntry {
@@ -1532,13 +2323,16 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn trash_file(&mut self, id: FileId, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, None, now)?;
-        let base = self
+        let file = self
             .index
             .files
             .get(&id)
-            .map(|f| f.revision)
             .ok_or_else(|| state_err("file নেই"))?;
+        if file.trashed {
+            return Err(state_err("file আগেই trash এ আছে"));
+        }
+        let (base, folder) = (file.revision, file.folder);
+        self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileTrashed {
                 id,
@@ -1551,13 +2345,18 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn restore_file(&mut self, id: FileId, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, None, now)?;
-        let base = self
+        let file = self
             .index
             .files
             .get(&id)
-            .map(|f| f.revision)
             .ok_or_else(|| state_err("file নেই"))?;
+        if !file.trashed {
+            return Err(state_err("file trash এ নেই"));
+        }
+        let (base, folder, name) = (file.revision, file.folder, file.name.clone());
+        self.check_folder_usable(&folder)?;
+        self.check_name_available(&folder, &name, Some(&id), None)?;
+        self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileRestored {
                 id,
@@ -1569,16 +2368,14 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn rename_file(&mut self, id: FileId, name: &str, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, None, now)?;
-        if name.trim().is_empty() {
-            return Err(state_err("নাম খালি হতে পারে না"));
-        }
-        let base = self
+        let file = self
             .index
             .files
             .get(&id)
-            .map(|f| f.revision)
             .ok_or_else(|| state_err("file নেই"))?;
+        let (base, folder) = (file.revision, file.folder);
+        self.check_name_available(&folder, name, Some(&id), None)?;
+        self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileRenamed {
                 id,
@@ -1601,16 +2398,15 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn move_file(&mut self, id: FileId, folder: FolderId, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
-        if !self.index.folders.contains_key(&folder) {
-            return Err(state_err("folder নেই"));
-        }
-        let base = self
+        self.check_folder_usable(&folder)?;
+        let file = self
             .index
             .files
             .get(&id)
-            .map(|f| f.revision)
             .ok_or_else(|| state_err("file নেই"))?;
+        let (base, name) = (file.revision, file.name.clone());
+        self.check_name_available(&folder, &name, Some(&id), None)?;
+        self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileMoved {
                 id,
@@ -1633,20 +2429,112 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn rename_folder(&mut self, id: FolderId, name: &str, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, None, now)?;
-        if name.trim().is_empty() {
-            return Err(state_err("নাম খালি হতে পারে না"));
+        if id == ROOT_FOLDER_ID {
+            return Err(state_err("root folder এর নাম বদলানো যাবে না"));
         }
-        let base = self
+        let folder = self
             .index
             .folders
             .get(&id)
-            .map(|f| f.revision)
             .ok_or_else(|| state_err("folder নেই"))?;
+        let (base, parent) = (folder.revision, folder.parent);
+        if let Some(parent) = parent {
+            self.check_name_available(&parent, name, None, Some(&id))?;
+        } else {
+            validate_name(name).map_err(|_| state_err("এই নাম চলবে না"))?;
+        }
+        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
         self.journal(
             JournalRecord::FolderRenamed {
                 id,
                 name: name.to_string(),
+                base_revision: base,
+            },
+            now,
+        )
+    }
+
+    pub fn trash_folder(&mut self, id: FolderId, now: i64) -> Result<()> {
+        self.require_unlocked()?;
+        if id == ROOT_FOLDER_ID {
+            return Err(state_err("root folder মোছা যাবে না"));
+        }
+        let folder = self
+            .index
+            .folders
+            .get(&id)
+            .ok_or_else(|| state_err("folder নেই"))?;
+        if folder.trashed {
+            return Err(state_err("folder আগেই trash এ আছে"));
+        }
+        let (base, parent) = (folder.revision, folder.parent);
+        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
+        self.journal(
+            JournalRecord::FolderTrashed {
+                id,
+                at_unix: now,
+                base_revision: base,
+            },
+            now,
+        )
+    }
+
+    pub fn restore_folder(&mut self, id: FolderId, now: i64) -> Result<()> {
+        self.require_unlocked()?;
+        let folder = self
+            .index
+            .folders
+            .get(&id)
+            .ok_or_else(|| state_err("folder নেই"))?;
+        if !folder.trashed {
+            return Err(state_err("folder trash এ নেই"));
+        }
+        let (base, parent, name) = (folder.revision, folder.parent, folder.name.clone());
+        if let Some(parent) = parent {
+            self.check_folder_usable(&parent)?;
+            self.check_name_available(&parent, &name, None, Some(&id))?;
+        }
+        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
+        self.journal(
+            JournalRecord::FolderRestored {
+                id,
+                base_revision: base,
+            },
+            now,
+        )
+    }
+
+    pub fn move_folder(&mut self, id: FolderId, parent: FolderId, now: i64) -> Result<()> {
+        self.require_unlocked()?;
+        if id == ROOT_FOLDER_ID {
+            return Err(state_err("root folder সরানো যাবে না"));
+        }
+        self.check_folder_usable(&parent)?;
+        let folder = self
+            .index
+            .folders
+            .get(&id)
+            .ok_or_else(|| state_err("folder নেই"))?;
+        let (base, name) = (folder.revision, folder.name.clone());
+        // নিজের ভিতরে নিজেকে ঢোকানো যাবে না।
+        let mut cursor = Some(parent);
+        let mut hops = 0;
+        while let Some(current) = cursor {
+            if current == id {
+                return Err(state_err("folder নিজের ভিতরে সরানো যাবে না"));
+            }
+            hops += 1;
+            if hops > self.index.folders.len() + 1 {
+                return Err(state_err("folder কাঠামো নষ্ট"));
+            }
+            cursor = self.index.folders.get(&current).and_then(|f| f.parent);
+        }
+        self.check_name_available(&parent, &name, None, Some(&id))?;
+        self.authorize_self(DeviceAction::Modify, Some(&parent), now)?;
+        self.journal(
+            JournalRecord::FolderMoved {
+                id,
+                parent,
                 base_revision: base,
             },
             now,
@@ -1663,7 +2551,7 @@ impl<T: ChannelTransport> Engine<T> {
         data: &[u8],
         now: i64,
     ) -> Result<u64> {
-        self.enqueue_inner(folder, name, data, now, None)
+        self.enqueue_inner(folder, name, Cursor::new(data), now, None)
     }
 
     /// একই file এর নতুন version তোলা। আগের রূপ version হিসেবে
@@ -1686,38 +2574,118 @@ impl<T: ChannelTransport> Engine<T> {
         self.enqueue_inner(
             current.folder,
             &current.name.clone(),
-            data,
+            Cursor::new(data),
             now,
             Some(current),
         )
     }
 
-    fn enqueue_inner(
+    /// Disk এর file থেকে নতুন version, পুরোটা RAM এ না তুলে।
+    pub fn enqueue_replace_upload_file(
+        &mut self,
+        file_id: FileId,
+        path: &Path,
+        now: i64,
+    ) -> Result<u64> {
+        let current = self
+            .index
+            .files
+            .get(&file_id)
+            .cloned()
+            .ok_or_else(|| state_err("file নেই"))?;
+        if current.trashed {
+            return Err(state_err("trash এ থাকা file বদলানো যাবে না, আগে restore করুন"));
+        }
+        let file = std::fs::File::open(path)?;
+        self.enqueue_inner(
+            current.folder,
+            &current.name.clone(),
+            file,
+            now,
+            Some(current),
+        )
+    }
+
+    fn enqueue_inner<R: Read>(
         &mut self,
         folder: FolderId,
         name: &str,
-        data: &[u8],
+        reader: R,
         now: i64,
         replacing: Option<FileEntry>,
     ) -> Result<u64> {
-        self.authorize_self(DeviceAction::Upload, Some(&folder), now)?;
         let dmk = self.require_unlocked()?.clone();
+        self.check_folder_usable(&folder)?;
+        if replacing.is_none() {
+            self.check_name_available(&folder, name, None, None)?;
+        } else {
+            validate_name(name).map_err(|_| state_err("এই নাম চলবে না"))?;
+        }
+        self.authorize_self(DeviceAction::Upload, Some(&folder), now)?;
         let descriptor = self
             .descriptor
             .clone()
             .ok_or_else(|| state_err("vault নেই"))?;
         let file_id = replacing.as_ref().map(|e| e.id).unwrap_or_else(random_id);
+        // একই file এর অসমাপ্ত job থাকলে দ্বিতীয়টা আগেরটার
+        // pending মুছে দিত, তাই আগেই আটকানো।
+        if self.pending.values().any(|p| p.entry.id == file_id)
+            || self
+                .queue
+                .jobs
+                .iter()
+                .any(|j| j.file_id == file_id && !j.is_finished())
+        {
+            return Err(state_err("এই file এর upload আগেই queue তে আছে"));
+        }
+        // Encrypted part গুলো disk এ spool হয়, RAM এ শুধু একটা
+        // chunk আর একটা part এর ciphertext থাকে split এর সময়,
+        // তারপর সেটাও disk এ। বড় file এ RAM ভরবে না।
+        let spool_dir = self.spool_root().join(hex(&random_id()[..8]));
+        std::fs::create_dir_all(&spool_dir)?;
+        let result = self.enqueue_spooled(
+            folder,
+            name,
+            reader,
+            now,
+            replacing,
+            &dmk,
+            &descriptor,
+            file_id,
+            &spool_dir,
+        );
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&spool_dir);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_spooled<R: Read>(
+        &mut self,
+        folder: FolderId,
+        name: &str,
+        reader: R,
+        now: i64,
+        replacing: Option<FileEntry>,
+        dmk: &MasterKey,
+        descriptor: &VaultDescriptor,
+        file_id: FileId,
+        spool_dir: &Path,
+    ) -> Result<u64> {
         let file_key = FileKey::generate();
-        let mut collected: Vec<(PartMeta, Vec<u8>)> = Vec::new();
+        let mut spooled: Vec<(PartMeta, PathBuf)> = Vec::new();
         let manifest = split_and_encrypt(
-            Cursor::new(data.to_vec()),
+            reader,
             file_id,
             &file_key,
             self.part_size,
             // Chunk part এর চেয়ে বড় হলে ছোট part মাপ কাজ করে না।
             td_core::crypto::CHUNK_SIZE.min(self.part_size as usize),
             |meta, bytes| {
-                collected.push((meta.clone(), bytes.to_vec()));
+                let path = spool_dir.join(format!("part-{}.bin", meta.index));
+                std::fs::write(&path, bytes)?;
+                spooled.push((meta.clone(), path));
                 Ok(())
             },
         )?;
@@ -1754,53 +2722,93 @@ impl<T: ChannelTransport> Engine<T> {
         }) {
             return Err(state_err("একই file queue তেই আছে, আবার তোলা হলো না"));
         }
+        let total_len = manifest.total_plaintext_len;
         let entry = FileEntry {
             id: file_id,
             folder,
             name: name.to_string(),
             manifest,
-            wrapped_file_key: wrap_file_key(&dmk, &file_key),
-            revision: replacing.as_ref().map(|e| e.revision + 1).unwrap_or(1),
+            wrapped_file_key: wrap_file_key(dmk, &file_key),
+            revision: replacing
+                .as_ref()
+                .map(|e| e.revision.saturating_add(1))
+                .unwrap_or(1),
             trashed: false,
             trashed_unix: None,
             part_addresses: Vec::new(),
             missing_parts: Vec::new(),
         };
         let mut parts = Vec::new();
-        for (meta, bytes) in collected {
+        for (meta, path) in spooled {
             let caption = make_caption(
-                &dmk,
+                dmk,
                 &PartCaption::from_entry(descriptor.drive_id, &entry, &meta),
             )?;
-            parts.push((meta, bytes, caption));
+            parts.push(PendingPart {
+                meta,
+                caption,
+                path,
+            });
         }
         let parts_total = parts.len() as u32;
-        let job_id = self.queue.enqueue(
-            file_id,
-            name.to_string(),
-            data.len() as u64,
-            parts_total,
-            now,
-        );
+        let job_id = self
+            .queue
+            .enqueue(file_id, name.to_string(), total_len, parts_total, now);
         self.pending.insert(
             job_id,
             PendingUpload {
                 entry,
                 parts,
                 addresses: Vec::new(),
+                spool_dir: spool_dir.to_path_buf(),
+                base: replacing
+                    .as_ref()
+                    .map(|old| (old.manifest.plaintext_blake3, old.revision)),
             },
         );
         Ok(job_id)
     }
 
+    /// Disk এর file queue তে, পুরোটা RAM এ না তুলে। নাম file
+    /// এর নিজের নামটাই।
     pub fn enqueue_upload_file(&mut self, folder: FolderId, path: &Path, now: i64) -> Result<u64> {
-        let mut data = Vec::new();
-        std::fs::File::open(path)?.read_to_end(&mut data)?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".to_string());
-        self.enqueue_upload(folder, &name, &data, now)
+            .ok_or_else(|| state_err("file এর নাম পাওয়া যায়নি"))?;
+        self.enqueue_upload_file_as(folder, path, &name, now)
+    }
+
+    /// Disk এর file নির্দিষ্ট নামে queue তে। Mount staging এর
+    /// জন্য: staging file টা আসল নামে কপি করার দরকার নেই,
+    /// কপি করতে গিয়ে একই নামের অন্য file মুছে যেত।
+    pub fn enqueue_upload_file_as(
+        &mut self,
+        folder: FolderId,
+        path: &Path,
+        name: &str,
+        now: i64,
+    ) -> Result<u64> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(state_err("এটা file নয়"));
+        }
+        let file = std::fs::File::open(path)?;
+        self.enqueue_inner(folder, name, file, now, None)
+    }
+
+    /// Queue থেকে job বাতিল, spool file সহ পরিষ্কার।
+    pub fn cancel_upload(&mut self, job_id: u64) -> bool {
+        let cancelled = self.queue.cancel_job(job_id);
+        // Done job cancel হয়নি মানে pending টা finalize এর
+        // অপেক্ষায় আছে, সেটা মুছলে উঠে যাওয়া file তালিকায়
+        // আর ঢুকত না।
+        if cancelled {
+            if let Some(pending) = self.pending.remove(&job_id) {
+                pending.cleanup_spool();
+            }
+        }
+        cancelled
     }
 
     /// Queue র এক ধাপ: একটা part ওঠা, নয়তো শেষ job এর journal
@@ -1814,7 +2822,8 @@ impl<T: ChannelTransport> Engine<T> {
             .clone()
             .ok_or_else(|| state_err("channel নেই"))?;
         // সব part উঠে গেছে কিন্তু index এ ঢোকেনি এমন job থাকলে
-        // আগে সেটা শেষ করা (restart এর পরের অবস্থা)।
+        // আগে সেটা শেষ করা (restart এর পরের অবস্থা)। এটা শুধু
+        // journal লেখা, pause থাকলেও শেষ করা নিরাপদ।
         let unfinalized = self
             .queue
             .jobs
@@ -1824,6 +2833,10 @@ impl<T: ChannelTransport> Engine<T> {
         if let Some(job_id) = unfinalized {
             self.finalize_upload(job_id, now)?;
             return Ok(true);
+        }
+        // Pause মানে pause: চলমান job এর পরের part ও উঠবে না।
+        if self.queue.paused_all || self.queue.metered_pause {
+            return Ok(false);
         }
         // চলমান job থাকলে সেটাই, নইলে সারির পরেরটা।
         let active = self
@@ -1851,25 +2864,51 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let next_part = self.queue.job(job_id).and_then(|j| j.next_part());
         if let Some(part_index) = next_part {
-            let (opaque, bytes, caption) = {
+            let (opaque, path, caption, meta) = {
                 let pending = self.pending.get(&job_id).unwrap();
-                let (meta, bytes, caption) = pending
+                let part = pending
                     .parts
                     .iter()
-                    .find(|(m, _, _)| m.index == part_index)
+                    .find(|part| part.meta.index == part_index)
                     .ok_or_else(|| state_err("pending part নেই"))?;
                 (
-                    format!("part-{}-{}", hex8(&pending.entry.id), meta.index),
-                    bytes.clone(),
-                    caption.clone(),
+                    format!("part-{}-{}", hex8(&pending.entry.id), part.meta.index),
+                    part.path.clone(),
+                    part.caption.clone(),
+                    part.meta.clone(),
                 )
             };
+            // Spool file নষ্ট/বদলানো হলে সেটা channel এ তুলে
+            // file টা চিরদিনের জন্য নষ্ট করা যাবে না: hash আর
+            // মাপ manifest এর সাথে মিললেই upload।
+            match hash_file(&path) {
+                Ok((hash, len)) if hash == meta.blake3 && len == meta.ciphertext_len => {}
+                _ => {
+                    self.queue.mark_failed(
+                        job_id,
+                        now,
+                        "spool file হারিয়ে গেছে বা নষ্ট, file টা আবার যোগ করতে হবে".into(),
+                    );
+                    return Ok(true);
+                }
+            }
             match self
                 .transport
-                .upload_part(channel.id, &opaque, &bytes, &caption)
+                .upload_part_file(channel.id, &opaque, &path, &caption)
             {
+                Ok(message_id) if message_id <= 0 => {
+                    // ভুয়া ঠিকানা নিয়ে Done করা যাবে না, finalize
+                    // এ গিয়ে job আটকে থাকত।
+                    self.queue.mark_failed(
+                        job_id,
+                        now,
+                        "upload এর উত্তর ঠিক নেই, আবার চেষ্টা হবে".into(),
+                    );
+                    return Ok(self.queue.has_unfinished_work());
+                }
                 Ok(message_id) => {
                     if let Some(pending) = self.pending.get_mut(&job_id) {
+                        pending.addresses.retain(|(index, _)| *index != part_index);
                         pending.addresses.push((part_index, message_id));
                     }
                     self.queue.mark_part_done(job_id, part_index);
@@ -1884,56 +2923,174 @@ impl<T: ChannelTransport> Engine<T> {
                     return Ok(true);
                 }
                 Err(e) => {
+                    // এই job টা retry তে গেল, কিন্তু সারির বাকি
+                    // তৈরি job থামবে না।
                     self.queue.mark_failed(job_id, now, e.to_string());
-                    return Ok(false);
+                    return Ok(self.queue.has_unfinished_work());
                 }
             }
         }
+        // সব part ওঠা অথচ job Done নয় (retry এর পরের অবস্থা):
+        // Done করে finalize, নইলে এই ধাপ অনন্ত ঘুরত।
+        if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.state = td_core::queue::JobState::Done;
+            job.next_retry_unix = None;
+        }
+        self.finalize_upload(job_id, now)?;
         Ok(true)
     }
 
     /// সব part ওঠার পর file টা index এ ঢোকানো: journal এ
     /// FileAdded, log, snapshot। এটা না হলে part channel এ
     /// থাকলেও file তালিকায় আসে না।
+    /// Finalize আটকে গেলে job Failed চিহ্নিত, যাতে Done+pending
+    /// অবস্থায় পুরো queue চিরদিন আটকে না থাকে। Pending থাকে,
+    /// ব্যবহারকারী দেখে সিদ্ধান্ত নিতে পারবে।
+    fn fail_finalize(&mut self, job_id: u64, message: &str) {
+        if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.state = td_core::queue::JobState::Failed;
+            job.next_retry_unix = None;
+            job.last_error = Some(message.to_string());
+        }
+        self.last_error = Some(message.to_string());
+    }
+
     fn finalize_upload(&mut self, job_id: u64, now: i64) -> Result<()> {
-        let mut entry = {
+        // Part ঠিকানা যাচাই finalize এর আগেই: প্রতিটা part এর
+        // ঠিক একটা বৈধ message id, duplicate index এ আলাদা
+        // ঠিকানা হলে দ্বন্দ্ব, চুপচাপ একটা বেছে নেওয়া নয় (H3)।
+        let addresses_complete = self.pending.get(&job_id).is_some_and(|pending| {
+            let mut by_index: std::collections::BTreeMap<u32, i64> =
+                std::collections::BTreeMap::new();
+            for (index, message_id) in &pending.addresses {
+                if *message_id <= 0 || *message_id > i32::MAX as i64 {
+                    return false;
+                }
+                match by_index.get(index) {
+                    Some(existing) if existing != message_id => return false,
+                    Some(_) => {}
+                    None => {
+                        by_index.insert(*index, *message_id);
+                    }
+                }
+            }
+            let got: Vec<u32> = by_index.keys().copied().collect();
+            got == pending
+                .entry
+                .manifest
+                .parts
+                .iter()
+                .map(|m| m.index)
+                .collect::<Vec<_>>()
+        });
+        if !addresses_complete {
+            let message = "সব part এর ঠিকানা নেই, upload আবার চেষ্টা করতে হবে";
+            self.fail_finalize(job_id, message);
+            return Err(state_err(message));
+        }
+        let (mut entry, base) = {
             let pending = self
                 .pending
                 .get(&job_id)
                 .ok_or_else(|| state_err("pending upload নেই"))?;
             let mut entry = pending.entry.clone();
+            let base = pending.base;
             let mut addresses = pending.addresses.clone();
             addresses.sort_by_key(|(index, _)| *index);
+            addresses.dedup_by_key(|(index, _)| *index);
+            // সব part এর ঠিকানা না থাকলে file তালিকায় ঢুকবে না,
+            // আধা file দেখানোর চেয়ে job টা আটকে থাকা ভালো।
+            let expected: Vec<u32> = entry.manifest.parts.iter().map(|m| m.index).collect();
+            let got: Vec<u32> = addresses.iter().map(|(index, _)| *index).collect();
+            if got != expected {
+                return Err(state_err("সব part এর ঠিকানা নেই, upload আবার চেষ্টা করতে হবে"));
+            }
             entry.part_addresses = addresses;
-            entry
+            (entry, base)
         };
         entry.missing_parts.clear();
         let bytes = entry.manifest.total_plaintext_len;
-        let name = entry.name.clone();
         let file_id = entry.id;
+        // Idempotent finalize (H2): journal আগেই channel এ
+        // গেছে কিন্তু pending পরিষ্কার হওয়ার আগে app বন্ধ
+        // হয়েছিল, restart এ আবার finalize ডাকলে একই
+        // revision+manifest+ঠিকানা দেখে done, দ্বিতীয় journal
+        // বা revision বাড়ানো নয়।
+        if let Some(old) = self.index.files.get(&file_id) {
+            let same_content = old.manifest == entry.manifest
+                && old.part_addresses == entry.part_addresses
+                && !old.trashed;
+            let already_final = same_content
+                && (old.revision == entry.revision
+                    || base.is_some_and(|(_, base_revision)| {
+                        old.revision == base_revision.saturating_add(1)
+                    }));
+            if already_final {
+                if let Some(pending) = self.pending.remove(&job_id) {
+                    pending.cleanup_spool();
+                }
+                self.post_snapshot_best_effort(now);
+                return Ok(());
+            }
+        }
         // আগের রূপ থাকলে এটা নতুন version: পুরনোটা version
         // হিসেবে রেখে FileUpdated journal।
-        if let Some(old) = self.index.files.get(&file_id).cloned() {
-            if entry.revision != old.revision + 1 {
-                return Err(state_err("version revision মিলছে না, আবার চেষ্টা করুন"));
+        let journal_result = if let Some(old) = self.index.files.get(&file_id).cloned() {
+            if old.trashed {
+                let message = "file টা trash এ গেছে, upload বসানো হয়নি";
+                self.fail_finalize(job_id, message);
+                return Err(state_err(message));
             }
-            self.versions.record_current(&old, now, now, self.device_id);
-            self.journal(
+            if let Some((base_hash, _)) = base {
+                if old.manifest.plaintext_blake3 != base_hash {
+                    // মাঝখানে অন্য version উঠেছে: চুপচাপ সেটা
+                    // মুছে এইটা বসানো যাবে না।
+                    let message = "মাঝখানে file এর নতুন version উঠেছে, upload বসানো হয়নি";
+                    self.fail_finalize(job_id, message);
+                    return Err(state_err(message));
+                }
+            } else if entry.revision != old.revision.saturating_add(1) {
+                let message = "version revision মিলছে না, আবার চেষ্টা করুন";
+                self.fail_finalize(job_id, message);
+                return Err(state_err(message));
+            }
+            // শুধু rename/move হয়ে থাকলে সেটা বাঁচবে, content
+            // নতুনটাই বসবে।
+            entry.name = old.name.clone();
+            entry.folder = old.folder;
+            entry.revision = old.revision.saturating_add(1);
+            let result = self.journal(
                 JournalRecord::FileUpdated {
-                    entry: Box::new(entry),
+                    entry: Box::new(entry.clone()),
                     base_revision: old.revision,
                 },
                 now,
-            )?;
+            );
+            if result.is_ok() {
+                self.versions.record_current(&old, now, now, self.device_id);
+            }
+            result
         } else {
             self.journal(
                 JournalRecord::FileAdded {
-                    entry: Box::new(entry),
+                    entry: Box::new(entry.clone()),
                 },
                 now,
-            )?;
+            )
+        };
+        if let Err(e) = journal_result {
+            // অবস্থার দ্বন্দ্ব (নাম দখল, folder trash) হলে আবার
+            // চেষ্টায় সারবে না, job Failed। Transport ব্যর্থতা
+            // হলে Done+pending থেকে পরের ধাপে আবার চেষ্টা হবে।
+            if matches!(e, EngineError::State(_)) {
+                self.fail_finalize(job_id, &e.to_string());
+            }
+            return Err(e);
         }
-        self.pending.remove(&job_id);
+        let name = entry.name.clone();
+        if let Some(pending) = self.pending.remove(&job_id) {
+            pending.cleanup_spool();
+        }
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -1943,7 +3100,7 @@ impl<T: ChannelTransport> Engine<T> {
             bytes,
             success: true,
         });
-        self.post_snapshot(now)?;
+        self.post_snapshot_best_effort(now);
         Ok(())
     }
 
@@ -1976,39 +3133,84 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     pub fn download_file(&mut self, id: FileId, now: i64) -> Result<Vec<u8>> {
-        self.authorize_self(DeviceAction::Download, None, now)?;
+        let mut out = Vec::new();
+        self.download_to_writer(id, &mut out, now)?;
+        Ok(out)
+    }
+
+    /// File নামিয়ে সরাসরি writer এ, part ধরে ধরে। পুরো file
+    /// বা সব part একসাথে RAM এ থাকে না। Log সফল হলেই যায়।
+    pub fn download_to_writer<W: std::io::Write>(
+        &mut self,
+        id: FileId,
+        writer: &mut W,
+        now: i64,
+    ) -> Result<u64> {
         let dmk = self.require_unlocked()?.clone();
-        let channel = self
-            .channel
-            .clone()
-            .ok_or_else(|| state_err("channel নেই"))?;
         let entry = self
             .index
             .files
             .get(&id)
             .cloned()
             .ok_or_else(|| state_err("file নেই"))?;
+        self.authorize_self(DeviceAction::Download, Some(&entry.folder), now)?;
+        let channel = self
+            .channel
+            .clone()
+            .ok_or_else(|| state_err("channel নেই"))?;
         if !entry.missing_parts.is_empty() {
             return Err(state_err("file এর কিছু part channel এ নেই"));
         }
         let file_key = unwrap_file_key(&dmk, &entry.wrapped_file_key.0, &entry.wrapped_file_key.1)?;
-        let mut parts: HashMap<u32, Vec<u8>> = HashMap::new();
-        for (index, message_id) in &entry.part_addresses {
-            let bytes = self.transport.download_part(channel.id, *message_id)?;
-            parts.insert(*index, bytes);
+        let mut addresses = entry.part_addresses.clone();
+        addresses.sort_by_key(|(index, _)| *index);
+        addresses.dedup_by_key(|(index, _)| *index);
+        if addresses.len() != entry.manifest.parts.len() {
+            return Err(state_err("file এর সব part এর ঠিকানা নেই"));
         }
-        let mut out = Vec::new();
-        reassemble_and_decrypt(&entry.manifest, &file_key, &parts, &mut out)?;
+        let mut decryptor = td_core::parts::PartDecryptor::new(&entry.manifest, &file_key)?;
+        // প্রতিটা part অস্থায়ী file এ নামে, সেখান থেকে টুকরো
+        // ধরে decrypt হয়। 512MiB part ও RAM এ ওঠে না।
+        let spool = self.spool_root();
+        std::fs::create_dir_all(&spool)?;
+        for (index, message_id) in &addresses {
+            let expected = entry
+                .manifest
+                .parts
+                .iter()
+                .find(|m| m.index == *index)
+                .map(|m| m.ciphertext_len)
+                .unwrap_or(0);
+            let tmp = spool.join(format!("download-{}", hex(&random_id()[..8])));
+            let result = (|| -> Result<()> {
+                let mut file = std::fs::File::create(&tmp)?;
+                let got =
+                    self.transport
+                        .download_part_to_writer(channel.id, *message_id, &mut file)?;
+                file.sync_all()?;
+                drop(file);
+                if got != expected {
+                    return Err(state_err("part এর মাপ মিলছে না, channel এর file নষ্ট হতে পারে"));
+                }
+                let mut file = std::fs::File::open(&tmp)?;
+                decryptor.decrypt_part_reader(&mut file, writer)?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(&tmp);
+            result?;
+        }
+        let written = decryptor.finish(writer)?;
+        writer.flush()?;
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
             kind: LogKind::Download,
             file_id: Some(id),
             name: Some(entry.name.clone()),
-            bytes: out.len() as u64,
+            bytes: written,
             success: true,
         });
-        Ok(out)
+        Ok(written)
     }
 
     // ---- Trash purge, version, health, cache, auto sync ----
@@ -2036,15 +3238,22 @@ impl<T: ChannelTransport> Engine<T> {
     /// grace period শেষ, ব্যবহারকারীর স্পষ্ট অনুমতি
     /// (`owner_confirmed`), আর এই account channel এর creator
     /// (owner)। PostOnly uploader দিয়ে মোছা যাবে না, সেটাই
-    /// নকশা। মোছা হলে journal এ FilePurged যায়, অন্য device
-    /// sync করলে তালিকা থেকেও সরে।
+    /// নকশা। দুই ধাপে হয়: আগে FilePurgeStarted journal
+    /// (restore বন্ধ), তারপর part মোছা, শেষে FilePurged।
+    /// মাঝে crash হলে pending purge পরেরবার শেষ হয়।
     pub fn purge_trash(&mut self, now: i64, owner_confirmed: bool) -> Result<usize> {
         self.require_unlocked()?;
         self.authorize_self(DeviceAction::Modify, None, now)?;
         if !owner_confirmed {
             return Err(state_err("আসল মোছার আগে owner এর স্পষ্ট অনুমতি লাগবে"));
         }
-        let candidates = self.index.purge_candidates(now);
+        // নতুন candidate আর আগের অসম্পূর্ণ purge দুটোই।
+        let mut candidates = self.index.purge_candidates(now);
+        for id in &self.pending_purges {
+            if !candidates.contains(id) {
+                candidates.push(*id);
+            }
+        }
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -2064,6 +3273,7 @@ impl<T: ChannelTransport> Engine<T> {
             .channel
             .clone()
             .ok_or_else(|| state_err("channel নেই"))?;
+        let dmk = self.require_unlocked()?.clone();
         // অন্য file/version যেসব part ব্যবহার করছে সেগুলো নয়।
         let candidate_set: std::collections::BTreeSet<FileId> =
             candidates.iter().copied().collect();
@@ -2078,41 +3288,90 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         let mut purged = 0;
+        let mut deleted: std::collections::BTreeSet<i64> = Default::default();
+        let mut errors: Vec<String> = Vec::new();
         for id in candidates {
-            let Some(entry) = self.index.files.get(&id).cloned() else {
-                continue;
+            let entry = self.index.files.get(&id).cloned();
+            let (name, base_revision, bytes) = match &entry {
+                Some(e) => (e.name.clone(), e.revision, e.manifest.total_plaintext_len),
+                None => (String::new(), 0, 0),
             };
-            let mut message_ids: Vec<i64> = entry.part_addresses.iter().map(|(_, m)| *m).collect();
+            // ধাপ ১: intent record আগে। এটা গেলেই file তালিকা
+            // থেকে সরে, restore বন্ধ। এটা ব্যর্থ হলে part ছোঁয়া
+            // হয় না, file আগের মতোই trash এ থাকে।
+            if entry.is_some() && !self.pending_purges.contains(&id) {
+                if let Err(e) =
+                    self.journal(JournalRecord::FilePurgeStarted { id, base_revision }, now)
+                {
+                    errors.push(format!("{name}: {e}"));
+                    continue;
+                }
+                self.pending_purges.insert(id);
+            }
+            // ধাপ ২: আসল part মোছা। Index এ entry না থাকলে
+            // (আগের অসম্পূর্ণ purge) caption scan থেকে ঠিকানা।
+            let mut message_ids: Vec<i64> = Vec::new();
+            if let Some(e) = &entry {
+                message_ids.extend(e.part_addresses.iter().map(|(_, m)| *m));
+            }
             for v in self.versions.versions_of(&id) {
                 message_ids.extend(v.part_addresses.iter().map(|(_, m)| *m));
             }
-            message_ids.retain(|m| !keep.contains(m));
+            if entry.is_none() {
+                match self.transport.scan_channel(channel.id) {
+                    Ok(messages) => {
+                        for m in messages.iter().filter(|m| m.caption.starts_with("TD1.")) {
+                            if let Ok(caption) = parse_caption(&dmk, &m.caption) {
+                                if caption.file_id == id {
+                                    message_ids.push(m.message_id);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                }
+            }
+            message_ids.retain(|m| !keep.contains(m) && !deleted.contains(m));
             message_ids.sort_unstable();
             message_ids.dedup();
             if !message_ids.is_empty() {
-                self.transport.delete_messages(channel.id, &message_ids)?;
+                if let Err(e) = self.transport.delete_messages(channel.id, &message_ids) {
+                    // Intent record আছে, pending থাকল। পরের
+                    // purge এ বাকি part মুছে শেষ হবে, file
+                    // restore করা যাবে না।
+                    errors.push(format!("{name}: {e}"));
+                    continue;
+                }
+                deleted.extend(message_ids.iter().copied());
             }
-            self.journal(
-                JournalRecord::FilePurged {
-                    id,
-                    base_revision: entry.revision,
-                },
-                now,
-            )?;
+            // ধাপ ৩: completion record। এটা ব্যর্থ হলেও pending
+            // থাকে, পরের purge এ part আর নেই দেখে শুধু এই
+            // record টাই যাবে।
+            if let Err(e) = self.journal(JournalRecord::FilePurged { id, base_revision }, now) {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+            self.pending_purges.remove(&id);
             self.versions.remove_file(&id);
             self.log.push(LogEntry {
                 at_unix: now,
                 device_id: self.device_id,
                 kind: LogKind::TrashEmpty,
                 file_id: Some(id),
-                name: Some(entry.name.clone()),
-                bytes: entry.manifest.total_plaintext_len,
+                name: if name.is_empty() { None } else { Some(name) },
+                bytes,
                 success: true,
             });
             purged += 1;
         }
         if purged > 0 {
-            self.post_snapshot(now)?;
+            self.post_snapshot_best_effort(now);
+        }
+        if !errors.is_empty() {
+            self.last_error = Some(format!("purge এ সমস্যা: {}", errors.join("; ")));
         }
         Ok(purged)
     }
@@ -2154,8 +3413,6 @@ impl<T: ChannelTransport> Engine<T> {
             .versions
             .restore_entry(&current, revision)
             .ok_or_else(|| state_err("ওই version নেই"))?;
-        self.versions
-            .record_current(&current, now, now, self.device_id);
         self.journal(
             JournalRecord::FileUpdated {
                 entry: Box::new(restored),
@@ -2163,6 +3420,10 @@ impl<T: ChannelTransport> Engine<T> {
             },
             now,
         )?;
+        // Journal সফল হলেই বর্তমান রূপ version হিসেবে যাবে,
+        // ব্যর্থ হলে ইতিহাসে ভুয়া entry থাকবে না।
+        self.versions
+            .record_current(&current, now, now, self.device_id);
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -2172,7 +3433,7 @@ impl<T: ChannelTransport> Engine<T> {
             bytes: 0,
             success: true,
         });
-        self.post_snapshot(now)?;
+        self.post_snapshot_best_effort(now);
         Ok(())
     }
 
@@ -2199,9 +3460,11 @@ impl<T: ChannelTransport> Engine<T> {
         // Channel আর part উপস্থিতি এক scan এই।
         let mut present: std::collections::BTreeSet<i64> = Default::default();
         let mut descriptor_seen = false;
+        let mut scan_ok = false;
         match &channel {
             Some(ch) => match self.transport.scan_channel(ch.id) {
                 Ok(messages) => {
+                    scan_ok = true;
                     for m in &messages {
                         present.insert(m.message_id);
                         if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
@@ -2267,7 +3530,7 @@ impl<T: ChannelTransport> Engine<T> {
         for file in self.index.files.values() {
             for (_, message_id) in &file.part_addresses {
                 total_parts += 1;
-                if !present.is_empty() && !present.contains(message_id) {
+                if scan_ok && !present.contains(message_id) {
                     missing += 1;
                 }
             }
@@ -2351,6 +3614,21 @@ impl<T: ChannelTransport> Engine<T> {
             .map(|d| d.join(format!("{}-r{revision}.bin", hex(file_id))))
     }
 
+    /// Cache folder এ অন্য কিছু থাকলে সেটা আমাদের নয়, মোছা
+    /// বা হিসাব কোনোটাতেই ধরা হবে না।
+    fn is_cache_file_name(name: &str) -> bool {
+        let Some(stem) = name.strip_suffix(".bin") else {
+            return false;
+        };
+        let Some((id, revision)) = stem.split_once("-r") else {
+            return false;
+        };
+        id.len() == 32
+            && id.chars().all(|c| c.is_ascii_hexdigit())
+            && !revision.is_empty()
+            && revision.chars().all(|c| c.is_ascii_digit())
+    }
+
     pub fn cache_used_bytes(&self) -> u64 {
         let Some(dir) = &self.cache_dir else {
             return 0;
@@ -2359,6 +3637,7 @@ impl<T: ChannelTransport> Engine<T> {
             .map(|entries| {
                 entries
                     .flatten()
+                    .filter(|e| Self::is_cache_file_name(&e.file_name().to_string_lossy()))
                     .filter_map(|e| e.metadata().ok())
                     .filter(|m| m.is_file())
                     .map(|m| m.len())
@@ -2369,6 +3648,10 @@ impl<T: ChannelTransport> Engine<T> {
 
     /// সীমা পেরোলে সবচেয়ে পুরনো cache আগে যাবে।
     pub fn prune_cache(&self) -> Result<u64> {
+        self.prune_cache_except(None)
+    }
+
+    fn prune_cache_except(&self, keep: Option<&Path>) -> Result<u64> {
         let Some(dir) = &self.cache_dir else {
             return Ok(0);
         };
@@ -2376,6 +3659,9 @@ impl<T: ChannelTransport> Engine<T> {
         let mut files: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
+                if !Self::is_cache_file_name(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_file() {
                         files.push((
@@ -2394,6 +3680,9 @@ impl<T: ChannelTransport> Engine<T> {
             if total <= limit {
                 break;
             }
+            if Some(path.as_path()) == keep {
+                continue;
+            }
             if std::fs::remove_file(&path).is_ok() {
                 total -= len;
                 removed += len;
@@ -2409,6 +3698,9 @@ impl<T: ChannelTransport> Engine<T> {
         let mut removed = 0u64;
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
+                if !Self::is_cache_file_name(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
                         removed += meta.len();
@@ -2422,29 +3714,46 @@ impl<T: ChannelTransport> Engine<T> {
     /// File cache এ নামানো, আগের cache থাকলে hash মিলিয়ে
     /// সেটাই। Cache নষ্ট হলে আবার নামে, ভুল file খোলে না।
     pub fn download_to_cache(&mut self, id: FileId, now: i64) -> Result<PathBuf> {
+        // Cache hit হলেও lock/অনুমতি যাচাই আগে: lock অবস্থায়
+        // plaintext cache এর path ফেরত দেওয়া যাবে না।
+        self.require_unlocked()?;
         let entry = self
             .index
             .files
             .get(&id)
             .cloned()
             .ok_or_else(|| state_err("file নেই"))?;
+        self.authorize_self(DeviceAction::Download, Some(&entry.folder), now)?;
         let path = self
             .cache_path(&id, entry.revision)
             .ok_or_else(|| state_err("cache folder বসানো নেই"))?;
-        if let Ok(bytes) = std::fs::read(&path) {
-            if *blake3::hash(&bytes).as_bytes() == entry.manifest.plaintext_blake3
-                && bytes.len() as u64 == entry.manifest.total_plaintext_len
-            {
+        if path.exists() {
+            if file_matches_hash(&path, &entry.manifest) {
                 return Ok(path);
             }
             let _ = std::fs::remove_file(&path);
         }
-        let bytes = self.download_file(id, now)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, &bytes)?;
-        self.prune_cache()?;
+        // অস্থায়ী file এ নামিয়ে তারপর rename: মাঝপথে বন্ধ হলে
+        // আধা cache file আসল বলে চলবে না।
+        let tmp = path.with_extension(format!("part-{}", hex(&random_id()[..4])));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            self.download_to_writer(id, &mut file, now)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+        // সদ্য নামানো file টা prune এ যাবে না, সেটা একাই সীমার
+        // চেয়ে বড় হলেও নয়, নইলে ফেরত দেওয়া path মিথ্যা হতো।
+        self.prune_cache_except(Some(&path))?;
         Ok(path)
     }
 
@@ -2456,6 +3765,7 @@ impl<T: ChannelTransport> Engine<T> {
     /// queue তে গেল। আসল ওঠা queue worker এর কাজ।
     pub fn sync_folder_once(&mut self, folder: FolderId, dir: &Path, now: i64) -> Result<usize> {
         self.require_unlocked()?;
+        self.check_folder_usable(&folder)?;
         let mut queued = 0;
         let mut entries: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -2465,6 +3775,7 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         entries.sort();
+        let mut errors: Vec<String> = Vec::new();
         for path in entries {
             let name = path
                 .file_name()
@@ -2473,24 +3784,55 @@ impl<T: ChannelTransport> Engine<T> {
             if name.is_empty() || name.starts_with('.') {
                 continue;
             }
-            let data = std::fs::read(&path)?;
             let existing = self
                 .index
                 .files
                 .values()
-                .find(|f| !f.trashed && f.folder == folder && f.name == name)
-                .map(|f| f.id);
+                .find(|f| !f.trashed && f.folder == folder && names_collide(&f.name, &name))
+                .map(|f| {
+                    (
+                        f.id,
+                        f.manifest.plaintext_blake3,
+                        f.manifest.total_plaintext_len,
+                    )
+                });
+            // আগে শুধু hash মিলিয়ে দেখা: একই content হলে
+            // encrypt/spool কিছুই হবে না। প্রতি sync এ পুরো
+            // folder আবার encrypt করা আগের আচরণ ছিল।
+            if let Some((_, hash, len)) = existing {
+                match hash_file(&path) {
+                    Ok((file_hash, file_len)) if file_hash == hash && file_len == len => {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        errors.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                }
+            }
+            if self
+                .pending
+                .values()
+                .any(|p| p.entry.folder == folder && names_collide(&p.entry.name, &name))
+            {
+                continue;
+            }
             let result = match existing {
-                Some(id) => self.enqueue_replace_upload(id, &data, now),
-                None => self.enqueue_upload(folder, &name, &data, now),
+                Some((id, _, _)) => self.enqueue_replace_upload_file(id, &path, now),
+                None => self.enqueue_upload_file(folder, &path, now),
             };
             match result {
                 Ok(_) => queued += 1,
                 // একই content বা queue তে আগেই আছে, এটা ব্যর্থতা
                 // নয়, sync এর স্বাভাবিক অবস্থা।
                 Err(e) if e.to_string().contains("একই") => {}
-                Err(e) => return Err(e),
+                // একটা file আটকালে বাকিগুলো থামবে না।
+                Err(e) => errors.push(format!("{name}: {e}")),
             }
+        }
+        if !errors.is_empty() {
+            self.last_error = Some(format!("sync এ সমস্যা: {}", errors.join("; ")));
         }
         Ok(queued)
     }
@@ -2557,6 +3899,10 @@ impl<T: ChannelTransport> Engine<T> {
             out.extend_from_slice(&(b.len() as u32).to_be_bytes());
             out.extend_from_slice(b);
         };
+        // V3: part এর byte নয়, spool file এর path, সাথে
+        // replace এর base hash/revision। Save করা blob ছোট
+        // থাকে, বারবার লিখলেও খরচ কম।
+        plain.extend_from_slice(b"TDP3");
         put_u32(&mut plain, self.pending.len() as u32);
         for (job_id, pending) in &self.pending {
             put_u64(&mut plain, *job_id);
@@ -2582,16 +3928,25 @@ impl<T: ChannelTransport> Engine<T> {
             plain.extend_from_slice(&e.wrapped_file_key.0);
             put_bytes(&mut plain, &e.wrapped_file_key.1);
             put_u64(&mut plain, e.revision);
+            match &pending.base {
+                Some((hash, revision)) => {
+                    plain.push(1);
+                    plain.extend_from_slice(hash);
+                    put_u64(&mut plain, *revision);
+                }
+                None => plain.push(0),
+            }
             put_u32(&mut plain, pending.addresses.len() as u32);
             for (index, message_id) in &pending.addresses {
                 put_u32(&mut plain, *index);
                 plain.extend_from_slice(&message_id.to_be_bytes());
             }
+            put_bytes(&mut plain, pending.spool_dir.to_string_lossy().as_bytes());
             put_u32(&mut plain, pending.parts.len() as u32);
-            for (meta, bytes, caption) in &pending.parts {
-                put_u32(&mut plain, meta.index);
-                put_bytes(&mut plain, bytes);
-                put_bytes(&mut plain, caption.as_bytes());
+            for part in &pending.parts {
+                put_u32(&mut plain, part.meta.index);
+                put_bytes(&mut plain, part.path.to_string_lossy().as_bytes());
+                put_bytes(&mut plain, part.caption.as_bytes());
             }
         }
         let (nonce, ciphertext) =
@@ -2601,8 +3956,47 @@ impl<T: ChannelTransport> Engine<T> {
         Some(out)
     }
 
+    /// Pending এ নেই এমন spool folder মোছা: crash এর পর
+    /// পড়ে থাকা encrypted part, কোনো job এর নয় (Low)।
+    /// শুধু restore_pending এর পর ডাকা হয়, যখন কোনটা
+    /// জীবন্ত pending তা জানা আছে।
+    fn cleanup_orphan_spool(&self) {
+        // Spool root স্পষ্ট বসানো না থাকলে default জায়গায়
+        // হাত নয়, ওটা অন্য instance এর হতে পারে।
+        if self.spool_dir.is_none() {
+            return;
+        }
+        let root = self.spool_root();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let live: std::collections::BTreeSet<PathBuf> = self
+            .pending
+            .values()
+            .map(|pending| pending.spool_dir.clone())
+            .collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !live.contains(&path) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if path.is_file() {
+                // Download এর অস্থায়ী part ও এখানেই থাকে,
+                // পড়ে থাকলে সেটা orphan।
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     fn restore_pending(&mut self) {
-        let (Some(sealed), Some(dmk)) = (self.pending_sealed.take(), self.dmk.clone()) else {
+        // সফল না হলে sealed blob ফেলা হয় না: ভুল drive এ
+        // unlock বা pending আগেই থাকলে আসল pending হারাত।
+        let (Some(sealed), Some(dmk)) = (self.pending_sealed.clone(), self.dmk.clone()) else {
+            // Sealed pending নেই মানে জীবন্ত spool ও নেই,
+            // পড়ে থাকা সবই orphan। DMK না থাকলে (locked)
+            // কিছু মোছা নয়, pending আছে কিনা জানা নেই।
+            if self.pending_sealed.is_none() && self.dmk.is_some() && self.pending.is_empty() {
+                self.cleanup_orphan_spool();
+            }
             return;
         };
         if sealed.len() < 24 || !self.pending.is_empty() {
@@ -2617,7 +4011,9 @@ impl<T: ChannelTransport> Engine<T> {
         ) else {
             return;
         };
-        let mut off = 0usize;
+        let v3 = plain.starts_with(b"TDP3");
+        let v2 = v3 || plain.starts_with(b"TDP2");
+        let mut off = if v2 { 4 } else { 0 };
         let mut take = |n: usize| -> Option<&[u8]> {
             let slice = plain.get(off..off + n)?;
             off += n;
@@ -2708,6 +4104,19 @@ impl<T: ChannelTransport> Engine<T> {
             };
             let wrapped_ct = bytes_at!();
             let revision = u64_at!();
+            let base = if v3 {
+                match take(1) {
+                    Some([1]) => {
+                        let hash = arr32!();
+                        let base_revision = u64_at!();
+                        Some((hash, base_revision))
+                    }
+                    Some([0]) => None,
+                    _ => return,
+                }
+            } else {
+                None
+            };
             let address_count = u32_at!();
             let mut addresses = Vec::new();
             for _ in 0..address_count {
@@ -2718,16 +4127,73 @@ impl<T: ChannelTransport> Engine<T> {
                 };
                 addresses.push((index, message_id));
             }
+            let spool_dir = if v2 {
+                PathBuf::from(String::from_utf8_lossy(&bytes_at!()).to_string())
+            } else {
+                self.spool_root().join(format!("restored-{job_id}"))
+            };
             let stored_count = u32_at!();
             let mut parts = Vec::new();
             for _ in 0..stored_count {
                 let index = u32_at!();
-                let bytes = bytes_at!();
+                let stored = bytes_at!();
                 let caption = String::from_utf8_lossy(&bytes_at!()).to_string();
                 let Some(meta) = manifest_parts.iter().find(|m| m.index == index).cloned() else {
                     return;
                 };
-                parts.push((meta, bytes, caption));
+                let path = if v2 {
+                    PathBuf::from(String::from_utf8_lossy(&stored).to_string())
+                } else {
+                    // পুরনো format এ part byte ভিতরেই ছিল, spool
+                    // file এ নামিয়ে দেওয়া হয়।
+                    if std::fs::create_dir_all(&spool_dir).is_err() {
+                        return;
+                    }
+                    let path = spool_dir.join(format!("part-{index}.bin"));
+                    if std::fs::write(&path, &stored).is_err() {
+                        return;
+                    }
+                    path
+                };
+                parts.push(PendingPart {
+                    meta,
+                    caption,
+                    path,
+                });
+            }
+            // গঠন যাচাই: নষ্ট pending দিয়ে ভুয়া entry, অন্য
+            // file এর spool path মুছে ফেলা, বা অর্ধেক part নিয়ে
+            // finalize আটকে থাকা চলবে না।
+            let manifest = td_core::parts::Manifest {
+                file_id,
+                total_plaintext_len,
+                part_size,
+                chunk_size,
+                nonce_prefix,
+                plaintext_blake3,
+                parts: manifest_parts,
+            };
+            let mut address_indexes = std::collections::BTreeSet::new();
+            let mut part_indexes = std::collections::BTreeSet::new();
+            if file_id != id
+                || validate_name(&name).is_err()
+                || manifest.validate().is_err()
+                || wrapped_ct.len() != 48
+                || parts.len() != manifest.parts.len()
+                || addresses.iter().any(|(index, message_id)| {
+                    *message_id <= 0
+                        || *index as usize >= manifest.parts.len()
+                        || !address_indexes.insert(*index)
+                })
+                || parts.iter().any(|part| {
+                    !part_indexes.insert(part.meta.index)
+                        || part.path.parent() != Some(spool_dir.as_path())
+                })
+                || restored.contains_key(&job_id)
+                || restored.values().any(|p: &PendingUpload| p.entry.id == id)
+            {
+                self.last_error = Some("pending upload এর হিসাব নষ্ট, ফেরানো যায়নি".into());
+                return;
             }
             restored.insert(
                 job_id,
@@ -2736,15 +4202,7 @@ impl<T: ChannelTransport> Engine<T> {
                         id,
                         folder,
                         name,
-                        manifest: td_core::parts::Manifest {
-                            file_id,
-                            total_plaintext_len,
-                            part_size,
-                            chunk_size,
-                            nonce_prefix,
-                            plaintext_blake3,
-                            parts: manifest_parts,
-                        },
+                        manifest,
                         wrapped_file_key: (wrapped_nonce, wrapped_ct),
                         revision,
                         trashed: false,
@@ -2754,34 +4212,55 @@ impl<T: ChannelTransport> Engine<T> {
                     },
                     parts,
                     addresses,
+                    spool_dir,
+                    base,
                 },
             );
         }
         self.pending = restored;
+        self.pending_sealed = None;
+        self.cleanup_orphan_spool();
     }
 
-    pub fn save_local_state(&self, dir: &Path) -> Result<()> {
+    /// Save ব্যর্থ হলে error last_error এও থাকে, caller
+    /// ফলাফল না দেখলেও চুপচাপ হারায় না (H3)।
+    pub fn save_local_state(&mut self, dir: &Path) -> Result<()> {
+        match self.save_local_state_inner(dir) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.last_error = Some(format!("local state save হয়নি: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn save_local_state_inner(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         self.settings.save(&dir.join("settings.txt"))?;
-        std::fs::write(dir.join("queue.bin"), self.queue.encode())?;
-        std::fs::write(
-            dir.join("log.bin"),
-            td_core::activity::encode_log(&self.log),
+        write_atomic(&dir.join("queue.bin"), &self.queue.encode())?;
+        write_atomic(
+            &dir.join("log.bin"),
+            &td_core::activity::encode_log(&self.log),
         )?;
         if let Some(channel) = &self.channel {
-            std::fs::write(
-                dir.join("channel.txt"),
-                format!("{}\n{}\n", channel.id, channel.title),
+            write_atomic(
+                &dir.join("channel.txt"),
+                format!(
+                    "{}\n{}\n",
+                    channel.id,
+                    channel.title.replace(['\n', '\r'], " ")
+                )
+                .as_bytes(),
             )?;
         }
-        std::fs::write(dir.join("device-id.txt"), hex(&self.device_id))?;
+        write_atomic(&dir.join("device-id.txt"), hex(&self.device_id).as_bytes())?;
         // Device তালিকা: নাম, অবস্থা, read-only, সীমা। গোপন কিছু নয়।
         let mut devices_text = String::new();
         for d in self.devices.devices.values() {
             devices_text.push_str(&format!(
-                "{}|{}|{:?}|{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 hex(&d.id),
-                d.name.replace('|', " "),
+                d.name.replace(['|', '\n', '\r'], " "),
                 d.state,
                 d.read_only,
                 d.first_seen_unix,
@@ -2795,23 +4274,101 @@ impl<T: ChannelTransport> Engine<T> {
                 d.monthly_limit_bytes
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
+                d.allowed_folders
+                    .as_ref()
+                    .map(|folders| folders.iter().map(|f| hex(f)).collect::<Vec<_>>().join(","))
+                    .unwrap_or_else(|| "*".to_string()),
+                d.recovery_codes_allowed,
+                self.devices
+                    .recovery_folder_id
+                    .map(|f| hex(&f))
+                    .unwrap_or_default(),
             ));
         }
-        std::fs::write(dir.join("devices.txt"), devices_text)?;
+        // সরানো device এর চিহ্নও থাকবে, restart এর পর journal
+        // না পড়া পর্যন্ত সেটা আবার ঢুকতে পারবে না।
+        for id in &self.devices.removed {
+            devices_text.push_str(&format!("#removed:{}\n", hex(id)));
+        }
+        write_atomic(&dir.join("devices.txt"), devices_text.as_bytes())?;
         // Pending upload DMK দিয়ে মোড়ানো। Locked অবস্থায় আগের
         // মোড়ানো file যেমন আছে তেমনই থাকবে, খালি দিয়ে মুছবে না।
         if self.dmk.is_some() {
             match self.encode_pending() {
-                Some(sealed) => std::fs::write(dir.join("pending.bin"), sealed)?,
-                None => {
+                Some(sealed) => write_atomic(&dir.join("pending.bin"), &sealed)?,
+                // এখনো খোলা হয়নি এমন sealed pending থাকলে
+                // file টা মোছা যাবে না।
+                None if self.pending_sealed.is_none() => {
                     let _ = std::fs::remove_file(dir.join("pending.bin"));
                 }
+                None => {}
             }
         }
+        // Generation commit সবার শেষে: সব file লেখা শেষ
+        // হলেই এই marker বসে, ভিতরে প্রতিটা file এর hash।
+        // মাঝপথে power গেলে পরের load এ hash মিলবে না,
+        // অর্ধেক লেখা state চুপচাপ বিশ্বাস করা হবে না (H3)।
+        // Channel ই আসল হিসাব, local state শুধু cache/queue।
+        let generation = std::fs::read_to_string(dir.join("state-commit.txt"))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .next()?
+                    .strip_prefix("generation=")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut commit = format!("generation={generation}\n");
+        for name in [
+            "settings.txt",
+            "queue.bin",
+            "log.bin",
+            "channel.txt",
+            "device-id.txt",
+            "devices.txt",
+            "pending.bin",
+        ] {
+            match std::fs::read(dir.join(name)) {
+                Ok(bytes) => commit.push_str(&format!(
+                    "{name}={}\n",
+                    hex(blake3::hash(&bytes).as_bytes())
+                )),
+                Err(_) => commit.push_str(&format!("{name}=-\n")),
+            }
+        }
+        write_atomic(&dir.join("state-commit.txt"), commit.as_bytes())?;
         Ok(())
     }
 
     pub fn load_local_state(&mut self, dir: &Path) {
+        // Generation commit যাচাই: hash না মিললে আগের save
+        // মাঝপথে থেমেছিল। Tolerant load চলবে, কিন্তু
+        // সতর্কতা থাকবে, queue/pending গুলিয়ে থাকতে পারে।
+        if let Ok(commit) = std::fs::read_to_string(dir.join("state-commit.txt")) {
+            let mut mismatched = Vec::new();
+            for line in commit.lines().skip(1) {
+                let Some((name, expected)) = line.split_once('=') else {
+                    continue;
+                };
+                if name.contains('/') || name.contains('\\') {
+                    continue;
+                }
+                let actual = std::fs::read(dir.join(name))
+                    .map(|bytes| hex(blake3::hash(&bytes).as_bytes()))
+                    .unwrap_or_else(|_| "-".to_string());
+                if actual != expected {
+                    mismatched.push(name.to_string());
+                }
+            }
+            if !mismatched.is_empty() {
+                self.last_error = Some(format!(
+                    "local state অর্ধেক লেখা অবস্থায় পাওয়া গেছে ({}), channel থেকে হিসাব মিলিয়ে নেওয়া হবে",
+                    mismatched.join(", ")
+                ));
+            }
+        }
         self.settings = Settings::load(&dir.join("settings.txt"));
         if let Ok(bytes) = std::fs::read(dir.join("queue.bin")) {
             if let Some(queue) = UploadQueue::decode(&bytes) {
@@ -2830,6 +4387,12 @@ impl<T: ChannelTransport> Engine<T> {
         }
         if let Ok(text) = std::fs::read_to_string(dir.join("devices.txt")) {
             for line in text.lines() {
+                if let Some(hex_id) = line.strip_prefix("#removed:") {
+                    if let Some(id) = unhex16(hex_id.trim()) {
+                        self.devices.removed.insert(id);
+                    }
+                    continue;
+                }
                 let f: Vec<&str> = line.split('|').collect();
                 if f.len() < 9 {
                     continue;
@@ -2850,6 +4413,17 @@ impl<T: ChannelTransport> Engine<T> {
                     d.upload_limit_bps = f[6].parse().ok();
                     d.download_limit_bps = f[7].parse().ok();
                     d.monthly_limit_bytes = f[8].parse().ok();
+                    if f.len() > 9 && f[9] != "*" {
+                        d.allowed_folders = Some(f[9].split(',').filter_map(unhex16).collect());
+                    }
+                    if f.len() > 10 {
+                        d.recovery_codes_allowed = f[10] == "true";
+                    }
+                    if f.len() > 11 {
+                        if let Some(folder) = unhex16(f[11]) {
+                            self.devices.recovery_folder_id = Some(folder);
+                        }
+                    }
                 }
             }
         }
@@ -2929,6 +4503,7 @@ mod tests {
         next_message: i64,
         messages: Vec<(i64, i64, String, Vec<u8>)>, // channel, id, caption, bytes
         fail_uploads: bool,
+        fail_records: bool,
         admins: Vec<AdminRef>,
     }
 
@@ -3007,6 +4582,9 @@ mod tests {
                 .ok_or_else(|| EngineError::Transport("message নেই".into()))
         }
         fn post_record(&mut self, channel_id: i64, kind: &str, bytes: &[u8]) -> Result<i64> {
+            if self.fail_records {
+                return Err(EngineError::Transport("record যায়নি".into()));
+            }
             Ok(self.post(
                 channel_id,
                 format!("{RECORD_CAPTION_PREFIX}{kind}"),
@@ -3052,8 +4630,12 @@ mod tests {
     }
 
     fn setup_engine() -> (Engine<FakeTransport>, Vec<String>) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut engine =
             Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.spool_dir =
+            Some(std::env::temp_dir().join(format!("td-spool-test-{}-{n}", std::process::id())));
         engine.login_phone("+8801000000000").unwrap();
         assert_eq!(engine.state, SetupState::NeedsCode);
         engine.login_code("12345").unwrap();
@@ -3273,6 +4855,80 @@ mod tests {
     }
 
     #[test]
+    fn journal_failure_rolls_back_and_guards_hold() {
+        let (mut engine, _codes) = setup_engine();
+        // Vault থাকা অবস্থায় আবার set_passphrase চলবে না।
+        assert!(engine
+            .set_passphrase("another passphrase here now")
+            .is_err());
+        // নামের নিয়ম।
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "CON", 100).is_err());
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "a/b", 100).is_err());
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).is_ok());
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "photos", 100).is_err());
+        assert!(engine.rename_folder(ROOT_FOLDER_ID, "Root", 100).is_err());
+        // Journal channel এ না গেলে স্থানীয় index বদলাবে না।
+        let before = engine.index.folders.len();
+        engine.transport.fail_records = true;
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "Videos", 100).is_err());
+        assert_eq!(engine.index.folders.len(), before);
+        engine.transport.fail_records = false;
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "Videos", 100).is_ok());
+    }
+
+    #[test]
+    fn pause_stops_active_job_too() {
+        let (mut engine, _codes) = setup_engine();
+        let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 241) as u8).collect();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "big.bin", &data, 100)
+            .unwrap();
+        assert!(engine.run_queue_step(100).unwrap());
+        engine.pause_queue();
+        assert!(!engine.run_queue_step(100).unwrap());
+        engine.resume_queue();
+        assert_eq!(engine.run_queue(100).unwrap(), 1);
+    }
+
+    #[test]
+    fn cache_prune_keeps_fresh_download_and_foreign_files() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep-me.txt"), b"not cache").unwrap();
+        engine.cache_dir = Some(dir.clone());
+        engine.settings.cache_limit_mb = 0;
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello cache", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let path = engine.download_to_cache(file_id, 200).unwrap();
+        assert!(path.exists(), "সদ্য নামানো cache prune এ যাবে না");
+        assert!(dir.join("keep-me.txt").exists(), "অন্যের file মোছা হবে না");
+        engine.clear_cache().unwrap();
+        assert!(!path.exists());
+        assert!(dir.join("keep-me.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_dmk_session_does_not_unlock() {
+        let (mut engine, _codes) = setup_engine();
+        let channel = engine.channel.clone().unwrap();
+        let transport = std::mem::take(&mut engine.transport);
+        let mut store = MemorySessionStore::default();
+        store.save(&hex(&[9u8; 32])).unwrap();
+        let mut fresh = Engine::new(transport, Settings::default())
+            .with_test_params()
+            .with_session_store(Box::new(store));
+        fresh.choose_existing_channel(channel).unwrap();
+        assert!(!fresh.restore_session().unwrap());
+        assert!(!fresh.is_unlocked());
+    }
+
+    #[test]
     fn device_control_blocks_self_and_heatmap_real_data() {
         let (mut engine, _codes) = setup_engine();
         let now = 1_700_000_000;
@@ -3313,5 +4969,193 @@ mod tests {
             .enqueue_upload(ROOT_FOLDER_ID, "c.bin", b"x", now)
             .is_err());
         assert!(engine.unlock("river lantern mango bridge cloud").is_err());
+    }
+
+    #[test]
+    fn finalize_upload_is_idempotent() {
+        // H2: finalize হয়ে যাওয়া upload আবার finalize ডাকলে
+        // done, দ্বিতীয় journal/revision নয়।
+        let (mut engine, _codes) = setup_engine();
+        let job = engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello idempotent", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let revision = engine.index.files[&file_id].revision;
+        let messages_before = engine.transport.messages.len();
+        // Pending আবার বসানো, যেন restart এ pending.bin থেকে
+        // ফিরেছে কিন্তু journal আগেই গেছে।
+        let entry = engine.index.files[&file_id].clone();
+        engine.pending.insert(
+            job,
+            PendingUpload {
+                addresses: entry.part_addresses.clone(),
+                entry,
+                parts: Vec::new(),
+                spool_dir: engine.spool_root().join("idempotent-test"),
+                base: None,
+            },
+        );
+        engine.finalize_upload(job, 200).unwrap();
+        assert_eq!(engine.index.files[&file_id].revision, revision);
+        assert!(!engine.pending.contains_key(&job));
+        // Snapshot যেতে পারে, journal নয়।
+        let journals = engine.transport.messages[messages_before..]
+            .iter()
+            .filter(|(_, _, caption, _)| caption.ends_with("journal"))
+            .count();
+        assert_eq!(journals, 0);
+    }
+
+    #[test]
+    fn orphan_channel_refuses_new_vault() {
+        // H4: descriptor নেই কিন্তু TD1. part আছে এমন channel
+        // এ নতুন vault নয়।
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"data", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let channel = engine.channel.clone().unwrap();
+        // Descriptor message মুছে ফেলা অবস্থা।
+        engine
+            .transport
+            .messages
+            .retain(|(_, _, caption, _)| !caption.ends_with("descriptor"));
+        // Snapshot anchor থাকলে সেটা দিয়েই পুরনো vault চেনা
+        // যাবে, নতুন বসানো নয়।
+        let transport = std::mem::take(&mut engine.transport);
+        let mut fresh = Engine::new(transport, Settings::default()).with_test_params();
+        assert!(fresh.choose_existing_channel(channel.clone()).unwrap());
+        assert_eq!(fresh.state, SetupState::NeedsPassphrase { existing: true });
+        fresh.unlock("river lantern mango bridge cloud").unwrap();
+        assert_eq!(fresh.index.files.len(), 1);
+        // Snapshot ও মুছলে অনাথ data: স্পষ্ট error, নতুন
+        // vault এর ধাপ নয়।
+        fresh
+            .transport
+            .messages
+            .retain(|(_, _, caption, _)| !caption.ends_with("snapshot"));
+        let transport = std::mem::take(&mut fresh.transport);
+        let mut orphan = Engine::new(transport, Settings::default()).with_test_params();
+        let err = orphan.choose_existing_channel(channel).unwrap_err();
+        assert!(err.to_string().contains("descriptor"), "{err}");
+    }
+
+    #[test]
+    fn passphrase_strength_and_recovery_reset() {
+        assert!(!passphrase_strong_enough("aaaaaaaaaaaaaaaaaaaa"));
+        assert!(!passphrase_strong_enough("wrong wrong wrong wrong"));
+        assert!(!passphrase_strong_enough("password123456789012"));
+        assert!(!passphrase_strong_enough("three word phrase"));
+        assert!(passphrase_strong_enough("river lantern mango bridge cloud"));
+        assert!(passphrase_strong_enough("another passphrase here now"));
+        assert!(passphrase_strong_enough("Xk9!mQ2#vL8$pR4&nW7z"));
+
+        let (mut engine, codes) = setup_engine();
+        let channel = engine.channel.clone().unwrap();
+        let transport = std::mem::take(&mut engine.transport);
+        let mut fresh = Engine::new(transport, Settings::default()).with_test_params();
+        fresh.choose_existing_channel(channel).unwrap();
+        // Recovery ছাড়া reset নয়।
+        assert!(fresh
+            .reset_passphrase_after_recovery("new river lantern mango cloud")
+            .is_err());
+        fresh.unlock_with_recovery_code(&codes[1]).unwrap();
+        assert!(fresh.needs_passphrase_reset());
+        fresh
+            .reset_passphrase_after_recovery("new river lantern mango cloud")
+            .unwrap();
+        assert!(!fresh.needs_passphrase_reset());
+        fresh.lock();
+        assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
+        fresh.unlock("new river lantern mango cloud").unwrap();
+    }
+
+    #[test]
+    fn device_seen_does_not_undo_revoke() {
+        // H6: DeviceSeen revoke/remove উল্টাবে না, শুধু
+        // DeviceRejoined (passphrase দিয়ে ফেরা) পারবে।
+        let (mut engine, _codes) = setup_engine();
+        let other = [42u8; 16];
+        let env = |sequence: u64, record: JournalRecord| JournalEnvelope {
+            sequence,
+            device_id: other,
+            timestamp_unix: 100 + sequence as i64,
+            lamport: sequence,
+            record,
+        };
+        engine.rebuild_versions_and_devices(&[
+            env(
+                1,
+                JournalRecord::DeviceSeen {
+                    id: other,
+                    name: "Other".into(),
+                    at_unix: 100,
+                },
+            ),
+            env(
+                2,
+                JournalRecord::DeviceChanged {
+                    id: other,
+                    state_code: 1,
+                    read_only: false,
+                    upload_limit_bps: None,
+                    download_limit_bps: None,
+                    monthly_limit_bytes: None,
+                    at_unix: 101,
+                },
+            ),
+            env(
+                3,
+                JournalRecord::DeviceSeen {
+                    id: other,
+                    name: "Other".into(),
+                    at_unix: 102,
+                },
+            ),
+        ]);
+        assert_eq!(engine.devices.devices[&other].state, DeviceState::Revoked);
+        engine.rebuild_versions_and_devices(&[env(
+            4,
+            JournalRecord::DeviceRejoined {
+                id: other,
+                name: "Other".into(),
+                at_unix: 103,
+            },
+        )]);
+        assert_eq!(engine.devices.devices[&other].state, DeviceState::Active);
+        // Remove এর পর DeviceSeen দিয়ে ফেরা নয়।
+        engine.rebuild_versions_and_devices(&[
+            env(5, JournalRecord::DeviceRemoved { id: other }),
+            env(
+                6,
+                JournalRecord::DeviceSeen {
+                    id: other,
+                    name: "Other".into(),
+                    at_unix: 104,
+                },
+            ),
+        ]);
+        assert!(!engine.devices.devices.contains_key(&other));
+        assert!(engine.devices.removed.contains(&other));
+    }
+
+    #[test]
+    fn lock_clears_plaintext_cache() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-lock-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.cache_dir = Some(dir.clone());
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello cache", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let path = engine.download_to_cache(file_id, 200).unwrap();
+        assert!(path.exists());
+        engine.lock();
+        assert!(!path.exists(), "lock এর পর plaintext cache থাকবে না");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
