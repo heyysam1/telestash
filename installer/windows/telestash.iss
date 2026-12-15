@@ -308,11 +308,18 @@ begin
   Result := ServiceStateCode = 4;
 end;
 
-procedure StopServiceAndWait;
+{ True only when the service is really stopped (or absent).
+  A timeout must abort the caller: copying or deleting files
+  while the service still runs leaves a half-upgraded install
+  with a locked exe and a drive pointing at mixed versions. }
+function StopServiceAndWait: Boolean;
 var
   I: Integer;
 begin
+  Result := True;
   if not ServiceExists then
+    Exit;
+  if ServiceStateCode = 1 then
     Exit;
   ExecSc('stop {#ServiceName}');
   { sc stop only asks; wait until it really stopped so the
@@ -323,6 +330,9 @@ begin
       Exit;
     Sleep(500);
   end;
+  Result := ServiceStateCode = 1;
+  if not Result then
+    Log('Tele Stash service did not stop within 30 seconds.');
 end;
 
 { Explorer drive icon/label for one letter, backing up any
@@ -401,8 +411,15 @@ begin
     Exit;
   end;
   { Upgrade/reinstall: stop the running service first, or its
-    exe and the WinFsp dll stay locked and files fail to copy. }
-  StopServiceAndWait;
+    exe and the WinFsp dll stay locked and files fail to copy.
+    If it will not stop, abort before touching any file
+    instead of half-installing over a running service. }
+  if not StopServiceAndWait then
+  begin
+    Result := 'The Tele Stash drive service could not be stopped.' + #13#10 +
+      'Please restart Windows and run Setup again.';
+    Exit;
+  end;
   Result := '';
 end;
 
@@ -575,8 +592,18 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     Letter := ReadDriveLetter;
-    { Stop and really wait, then delete, before files go. }
-    StopServiceAndWait;
+    { Stop and really wait, then delete, before files go. If
+      the service will not stop, abort the uninstall here,
+      before any file is deleted, rather than deleting files
+      under a running service and leaving a broken drive. }
+    if not StopServiceAndWait then
+    begin
+      if not UninstallSilent then
+        MsgBox('The Tele Stash drive service could not be stopped.' + #13#10 +
+          'Please restart Windows and uninstall again.', mbError, MB_OK);
+      RaiseException('The Tele Stash drive service could not be stopped. ' +
+        'Restart Windows and uninstall again.');
+    end;
     if ServiceExists and not ExecSc('delete {#ServiceName}') then
     begin
       Log('Service delete failed during uninstall.');
