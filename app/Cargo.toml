@@ -10,6 +10,9 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 blake3 = "1"
 chacha20poly1305 = "0.10"
+# Cipher state (key copy) drop এ zeroize: chacha20poly1305 নিজে
+# feature টা দেয় না, chacha20 দিয়ে চালু হয় (feature unification)।
+chacha20 = { version = "0.9", features = ["zeroize"] }
 argon2 = "0.5"
 getrandom = "0.3"
 zeroize = { version = "1", features = ["derive"] }
