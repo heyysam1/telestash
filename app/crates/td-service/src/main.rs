@@ -2,54 +2,158 @@
 
 //! Tele Stash ছোট service।
 //!
-//! দায়িত্ব একটাই: T: drive টা Explorer এ সবসময় ধরে রাখা, খুব কম
+//! দায়িত্ব একটাই: drive টা Explorer এ সবসময় ধরে রাখা, খুব কম
 //! RAM এ। মূল app চললে named pipe IPC দিয়ে আসল file দেখায়,
 //! মূল app বন্ধ বা lock থাকলে ভিতরে একটাই "app বন্ধ আছে" লেখা
 //! file। UI, Telegram, encryption কিছুই এতে নেই, সব মূল app এ।
 //!
+//! কোন letter এ mount হবে আর drive চালু আছে কিনা, তার আসল
+//! জায়গা HKLM\SOFTWARE\TeleStash registry key (DriveLetter,
+//! DriveEnabled), app Settings থেকে ওখানেই লেখে। Service
+//! প্রতিবার start এ ওখান থেকে পড়ে, তাই letter বদল মানে
+//! service restart, binPath বদল নয়। Registry তে কিছু না
+//! থাকলে `--mount` এর মান, সেটাও না থাকলে T:। DriveEnabled
+//! 0 থাকলে service সঙ্গে সঙ্গে পরিষ্কারভাবে বন্ধ হয়ে যায়,
+//! যাতে Settings এ Remove drive করার পর reboot এ auto-start
+//! drive ফিরিয়ে না আনে।
+//!
 //! চালানো: `td-service [--mount T:]`। Installer এটাকে আসল
 //! Windows service হিসেবে বসায় (SCM dispatcher সহ, RUNNING
 //! report করে), যাতে `sc start` সঙ্গে সঙ্গে ফেরে আর installer
-//! আটকে না থাকে। হাতে চালালে console mode এ চলে।
+//! আটকে না থাকে। হাতে চালালে console mode এ চলে, তখন
+//! DriveEnabled উপেক্ষা করা হয় (পরীক্ষার জন্য)।
+
+#[cfg(windows)]
+mod registry {
+    use std::ffi::c_void;
+
+    // windows-sys এর Registry feature এই crate এ নেই, আর শুধু
+    // দুটো string পড়তে নতুন dependency নয়: advapi32 সরাসরি।
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: *mut c_void,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut c_void,
+            data_len: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// HKLM\SOFTWARE\TeleStash এর একটা REG_SZ মান।
+    pub fn read_string(value_name: &str) -> Option<String> {
+        let sub_key = wide(r"SOFTWARE\TeleStash");
+        let value = wide(value_name);
+        let mut buf = [0u16; 64];
+        let mut len = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                sub_key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let units = (len as usize / 2).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..units]);
+        let text = text.trim_end_matches('\0').trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Registry তে বসানো letter, যেমন "X"। অবৈধ মান হলে None,
+    /// caller fallback letter ব্যবহার করবে।
+    pub fn drive_letter() -> Option<String> {
+        let text = read_string("DriveLetter")?;
+        let letter = text.chars().next()?;
+        if letter.is_ascii_alphabetic() && text.trim_end_matches(':').len() == 1 {
+            Some(format!("{}:", letter.to_ascii_uppercase()))
+        } else {
+            None
+        }
+    }
+
+    /// Drive চালু আছে কিনা। মান না থাকলে চালু ধরা হয়
+    /// (পুরনো install এ key টাই ছিল না)।
+    pub fn drive_enabled() -> bool {
+        match read_string("DriveEnabled").as_deref() {
+            Some("0") | Some("false") => false,
+            _ => true,
+        }
+    }
+}
 
 #[cfg(windows)]
 mod win_service {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     static STOP: AtomicBool = AtomicBool::new(false);
-    static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = std::ptr::null_mut();
-    static mut MOUNT_POINT: String = String::new();
+    static STATUS_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
+    static MOUNT_POINT: OnceLock<String> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     unsafe fn report(state: u32) {
+        report_exit(state, 0);
+    }
+
+    unsafe fn report_exit(state: u32, exit_code: u32) {
+        let pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: if state == SERVICE_RUNNING {
-                SERVICE_ACCEPT_STOP
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
             } else {
                 0
             },
-            dwWin32ExitCode: 0,
+            dwWin32ExitCode: exit_code,
             dwServiceSpecificExitCode: 0,
-            dwCheckPoint: 0,
-            dwWaitHint: 0,
+            dwCheckPoint: if pending {
+                CHECKPOINT.fetch_add(1, Ordering::SeqCst) + 1
+            } else {
+                0
+            },
+            dwWaitHint: if pending { 10_000 } else { 0 },
         };
-        SetServiceStatus(STATUS_HANDLE, &status);
+        let handle = STATUS_HANDLE.load(Ordering::SeqCst) as SERVICE_STATUS_HANDLE;
+        if !handle.is_null() {
+            SetServiceStatus(handle, &status);
+        }
     }
 
     unsafe extern "system" fn control_handler(control: u32) {
-        if control == SERVICE_CONTROL_STOP {
+        if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
             report(SERVICE_STOP_PENDING);
             STOP.store(true, Ordering::SeqCst);
         }
@@ -57,12 +161,24 @@ mod win_service {
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let name = wide("TeleStashService");
-        STATUS_HANDLE = RegisterServiceCtrlHandlerW(name.as_ptr(), Some(control_handler));
-        if STATUS_HANDLE.is_null() {
+        let handle = RegisterServiceCtrlHandlerW(name.as_ptr(), Some(control_handler));
+        if handle.is_null() {
             return;
         }
+        STATUS_HANDLE.store(handle as _, Ordering::SeqCst);
         report(SERVICE_START_PENDING);
-        let mount_point = MOUNT_POINT.clone();
+        // Settings এ drive সরানো থাকলে mount নয়, পরিষ্কার
+        // বন্ধ। Exit code 0, তাই recovery action ও চলবে না।
+        if !super::registry::drive_enabled() {
+            report(SERVICE_STOPPED);
+            return;
+        }
+        // Registry র letter ই আসল; binPath এর --mount শুধু
+        // registry খালি থাকলে fallback (upgrade এ installer
+        // binPath আবার T: লিখে দিলেও letter বদল টিকে থাকে)।
+        let mount_point = super::registry::drive_letter()
+            .or_else(|| MOUNT_POINT.get().cloned())
+            .unwrap_or_else(|| "T:".to_string());
         let host = td_mount::win::mount_drive(&mount_point);
         match host {
             Ok(_host) => {
@@ -73,7 +189,10 @@ mod win_service {
                 drop(_host);
                 report(SERVICE_STOPPED);
             }
-            Err(_) => report(SERVICE_STOPPED),
+            // Mount ব্যর্থ হলে exit code শূন্য নয়। Installer
+            // failureflag বসায়, তাই SCM recovery restart চালায়
+            // (letter ফাঁকা হলেই drive নিজে ফিরে আসে)।
+            Err(_) => report_exit(SERVICE_STOPPED, 1),
         }
     }
 
@@ -81,8 +200,8 @@ mod win_service {
     /// dispatcher ব্যর্থ হয় (1063), তখন false, caller console
     /// mode এ mount করে।
     pub fn run_as_service(mount_point: &str) -> bool {
+        let _ = MOUNT_POINT.set(mount_point.to_string());
         unsafe {
-            MOUNT_POINT = mount_point.to_string();
             let name = wide("TeleStashService");
             let table = [
                 SERVICE_TABLE_ENTRYW {
@@ -105,12 +224,12 @@ mod win_service {
 
 #[cfg(windows)]
 fn main() {
-    let mut mount_point = "T:".to_string();
+    let mut mount_arg: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mount" => match args.next() {
-                Some(value) => mount_point = value,
+                Some(value) => mount_arg = Some(value),
                 None => {
                     eprintln!("td-service: --mount এর পরে drive letter লাগবে, যেমন T:");
                     std::process::exit(2);
@@ -118,7 +237,7 @@ fn main() {
             },
             "--help" | "-h" => {
                 println!("td-service [--mount T:]");
-                println!("Tele Stash এর T: drive ধরে রাখে। মূল app না চললে ভিতরে বন্ধের লেখা দেখায়।");
+                println!("Tele Stash drive ধরে রাখে। Letter HKLM\\SOFTWARE\\TeleStash এর DriveLetter থেকে আসে, --mount শুধু fallback।");
                 return;
             }
             other => {
@@ -128,14 +247,36 @@ fn main() {
         }
     }
 
+    // Drive letter আকার যাচাই, ভুল মান WinFsp এ যাবে না।
+    let fallback = match &mount_arg {
+        Some(value) => {
+            let valid = value.len() == 2
+                && value.as_bytes()[0].is_ascii_alphabetic()
+                && value.as_bytes()[1] == b':';
+            if !valid {
+                eprintln!("td-service: mount point হতে হবে একটা drive letter, যেমন T:");
+                std::process::exit(2);
+            }
+            format!("{}:", value.as_bytes()[0] as char).to_uppercase()
+        }
+        None => "T:".to_string(),
+    };
+
     // আসল Windows service: SCM কে RUNNING report না করলে
     // `sc start` ১-২ মিনিট আটকে থাকে, installer ও সেই সাথে
     // আটকে যায়। Dispatcher সফল হলে এখানেই শেষ।
-    if win_service::run_as_service(&mount_point) {
+    if win_service::run_as_service(&fallback) {
         return;
     }
 
-    // Console mode (হাতে চালানো, পরীক্ষা)।
+    // Console mode (হাতে চালানো, পরীক্ষা)। --mount স্পষ্ট
+    // দিলে সেটাই, নইলে registry র letter, DriveEnabled
+    // এখানে উপেক্ষা করা হয়।
+    let mount_point = if mount_arg.is_some() {
+        fallback
+    } else {
+        registry::drive_letter().unwrap_or(fallback)
+    };
     let _host = match td_mount::win::mount_drive(&mount_point) {
         Ok(host) => host,
         Err(err) => {
