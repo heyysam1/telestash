@@ -43,6 +43,42 @@ pub struct Node {
     pub name: String,
 }
 
+/// Windows directory pattern মেলানো (`dir *.txt`,
+/// `FindFirstFile("T:\\*.pdf")`): `*` যেকোনো দৈর্ঘ্যের,
+/// `?` ঠিক একটা অক্ষর, বাকি অক্ষর case-insensitive।
+/// WinFsp pattern টা adapter কেই দেয়, ছাঁকনির দায় adapter এর:
+/// pattern ফেলে দিলে সব entry ফিরত, pattern ধরে খোঁজা
+/// program ভুল তালিকা পেত।
+pub fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
+    let name: Vec<char> = name.chars().flat_map(|c| c.to_lowercase()).collect();
+    // DP: dp[j] = pattern এর এ পর্যন্ত অংশ name[..j] মেলায় কিনা।
+    let mut dp = vec![false; name.len() + 1];
+    dp[0] = true;
+    for p in pattern {
+        let mut next = vec![false; name.len() + 1];
+        match p {
+            '*' => {
+                let mut seen = false;
+                for (j, cell) in next.iter_mut().enumerate() {
+                    seen = seen || dp[j];
+                    *cell = seen;
+                }
+            }
+            '?' => {
+                next[1..].copy_from_slice(&dp[..name.len()]);
+            }
+            c => {
+                for j in 1..=name.len() {
+                    next[j] = dp[j - 1] && name[j - 1] == c;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[name.len()]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VfsError {
     NotFound,
@@ -755,6 +791,23 @@ mod tests {
             vfs.create_file(ROOT_INO, "doc.txt"),
             Err(VfsError::AlreadyExists)
         );
+    }
+
+    #[test]
+    fn wildcard_pattern_matching() {
+        assert!(wildcard_match("*.txt", "note.TXT"));
+        assert!(wildcard_match("*.txt", ".txt"));
+        assert!(!wildcard_match("*.txt", "note.txt.bak"));
+        assert!(!wildcard_match("*.pdf", "note.txt"));
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(!wildcard_match("a?c", "ac"));
+        assert!(!wildcard_match("a?c", "abbc"));
+        assert!(wildcard_match("doc*", "Document"));
+        assert!(!wildcard_match("doc*", "my-doc"));
+        assert!(!wildcard_match("*.*", "noext"));
+        assert!(wildcard_match("exact", "EXACT"));
+        assert!(!wildcard_match("exact", "exact2"));
     }
 
     #[test]

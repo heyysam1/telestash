@@ -610,8 +610,20 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         let to = join_path(&self.path_of(new_parent)?, new_name);
         self.with(|b| b.rename(&from, &to, replace))?;
         // Ino map এ path prefix বদল, folder সরলে ভিতরের সব।
+        // গন্তব্যে আগে থাকা file/folder এর ino বাতিল: replace
+        // এর পর ওই ino একই path দেখালে পুরনো handle নতুন
+        // file পড়ত/মুছত। Source subtree এর entry বাদে
+        // গন্তব্য path এর সব entry সরানো হয় আগে।
         let prefix = format!("{from}/");
+        let dest_prefix = format!("{to}/");
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if from != to {
+            paths.retain(|_, path| {
+                let in_source = *path == from || path.starts_with(&prefix);
+                let in_dest = *path == to || path.starts_with(&dest_prefix);
+                in_source || !in_dest
+            });
+        }
         for path in paths.values_mut() {
             if *path == from {
                 *path = to.clone();
@@ -1027,7 +1039,7 @@ mod backend_tests {
             }
             let data = self.files.get(path).ok_or(VfsError::NotFound)?;
             Ok(Node {
-                ino: 20,
+                ino: 20 + path.bytes().map(u64::from).sum::<u64>(),
                 kind: NodeKind::RegularFile,
                 size: data.len() as u64,
                 name: path.rsplit('/').next().unwrap_or("").to_string(),
@@ -1129,6 +1141,23 @@ mod backend_tests {
         let listed = fs.readdir_ino(ROOT_INO).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "renamed.txt");
+    }
+
+    #[test]
+    fn backend_fs_rename_replace_invalidates_dest_ino() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        let src = fs.create_ino(ROOT_INO, "a.txt", false).unwrap();
+        fs.write_ino(src.ino, 0, b"new").unwrap();
+        let dst = fs.create_ino(ROOT_INO, "b.txt", false).unwrap();
+        fs.write_ino(dst.ino, 0, b"old").unwrap();
+        assert_ne!(src.ino, dst.ino);
+        fs.rename_ino(ROOT_INO, "a.txt", ROOT_INO, "b.txt", true)
+            .unwrap();
+        // Source ino নতুন path এ চলবে, dest ino বাতিল।
+        assert_eq!(fs.read_ino(src.ino, 0, 3).unwrap(), b"new");
+        assert_eq!(fs.getattr_ino(dst.ino), Err(VfsError::NotFound));
+        assert_eq!(fs.read_ino(dst.ino, 0, 3), Err(VfsError::NotFound));
     }
 
     #[test]

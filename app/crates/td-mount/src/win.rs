@@ -32,7 +32,7 @@ use crate::ipc::{
     normalize_path, pipe_name_for_sid, pipe_sid_from_name, AppOffBackend, AppState, DriveBackend,
     IpcClient, PIPE_NAME_PREFIX,
 };
-use crate::{Node, NodeKind, VfsError};
+use crate::{wildcard_match, Node, NodeKind, VfsError};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -725,25 +725,32 @@ impl FileSystemContext for WinFs {
     fn read_directory(
         &self,
         context: &Self::FileContext,
-        _pattern: Option<&U16CStr>,
+        pattern: Option<&U16CStr>,
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> Result<u32> {
         if marker.is_none() {
+            // Pattern থাকলে শুধু মেলা entry ই ফিরবে (`dir *.txt`
+            // জাতীয় খোঁজ): WinFsp ছাঁকে না, adapter এর দায়।
+            let pattern = pattern.map(|p| p.to_string_lossy());
+            let matches = |name: &str| match &pattern {
+                None => true,
+                Some(pattern) => wildcard_match(pattern, name),
+            };
             let entries = self
                 .read_op(|backend| backend.readdir(&context.path()))
                 .map_err(fsp_error)?;
             let lock = context.dir_buffer.acquire(true, None)?;
             // "." আর ".." Explorer আশা করে, root ছাড়া।
             if context.path() != "/" {
-                for name in [".", ".."] {
+                for name in [".", ".."].into_iter().filter(|name| matches(name)) {
                     let mut info = DirInfo::<255>::new();
                     info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
                     info.set_name(name)?;
                     lock.write(&mut info)?;
                 }
             }
-            for entry in &entries {
+            for entry in entries.iter().filter(|entry| matches(&entry.name)) {
                 let mut info = DirInfo::<255>::new();
                 fill_info(info.file_info_mut(), entry, false);
                 // একটা লম্বা নামের জন্য পুরো folder ব্যর্থ নয়।
