@@ -97,11 +97,14 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 [Registry]
 ; Drive state the service reads at start. Authenticated Users
 ; get modify on this one key so Settings can change the letter
-; or remove the drive without admin. createvalueifnotexists
-; keeps the user's letter/on-off choice across upgrades.
+; or remove the drive without admin. The DriveLetter and
+; DriveEnabled values themselves are written by
+; EnsureDriveStateDefaults in [Code], only when missing, so an
+; upgrade keeps the user's letter/on-off choice. (There is no
+; [Registry] flag for that in the Inno Setup version CI uses,
+; and a plain value entry here would overwrite on upgrade.)
+; Uninstall deletes the whole key in CurUninstallStepChanged.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: authusers-modify; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveLetter"; ValueData: "T"; Flags: createvalueifnotexists uninsdeletevalue
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveEnabled"; ValueData: "1"; Flags: createvalueifnotexists uninsdeletevalue
 ; No HKLM DriveIcons grant: the icon/label live under the
 ; per-user HKCU DriveIcons key (Explorer reads it), so no
 ; signed-in user gets modify rights over every drive's icon.
@@ -206,6 +209,21 @@ begin
   if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
     if (S = '0') or (LowerCase(S) = 'false') then
       Result := False;
+end;
+
+{ Write the drive-state defaults only when the values are
+  missing: a fresh install gets T:/enabled, an upgrade keeps
+  whatever letter and on/off choice the user already made in
+  Settings. A value of the wrong type also fails the query
+  and is repaired to the default. }
+procedure EnsureDriveStateDefaults;
+var
+  S: String;
+begin
+  if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then
+    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T');
+  if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
+    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
 end;
 
 { ExecAndCaptureOutput (Inno Setup 6.4+) fills a TExecOutput
@@ -493,6 +511,10 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    { Before InstallService reads DriveEnabled and the icon
+      code reads DriveLetter: fill in defaults on a fresh
+      install, preserve the user's values on upgrade. }
+    EnsureDriveStateDefaults;
     InstallWinFsp;
     InstallService;
     Letter := ReadDriveLetter;
