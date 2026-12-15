@@ -5489,8 +5489,10 @@ dependencies = [
  "slint",
  "slint-build",
  "td-core",
+ "td-mount",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.59.0",
  "winres",
  "zeroize",
 ]
@@ -5512,7 +5514,9 @@ name = "td-mount"
 version = "0.1.0"
 dependencies = [
  "fuser",
+ "getrandom 0.3.4",
  "td-core",
+ "windows-sys 0.59.0",
  "winfsp",
 ]
 
