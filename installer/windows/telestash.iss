@@ -386,8 +386,7 @@ begin
       '" start= auto DisplayName= "Tele Stash Service"') then
   begin
     if not WizardSilent then
-      MsgBox('The Tele Stash drive service could not be installed.' +
-        #13#10 + 'Please restart Windows and run Setup again.',
+      MsgBox('The Tele Stash drive service could not be installed.' + #13#10 + 'Please restart Windows and run Setup again.',
         mbError, MB_OK);
     Exit;
   end;
@@ -514,8 +513,7 @@ begin
       end;
       if DirExists(StateDir) then
       begin
-        if MsgBox('Also delete local sign-in, settings and unfinished uploads?' +
-                  #13#10 + 'You will need your passphrase or a recovery code ' +
+        if MsgBox('Also delete local sign-in, settings and unfinished uploads?' + #13#10 + 'You will need your passphrase or a recovery code ' +
                   'to open the drive again. Files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
           DelTree(StateDir, True, True, True);
