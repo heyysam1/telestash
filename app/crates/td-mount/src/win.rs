@@ -41,7 +41,83 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// ভুয়া app এর কাছে যেত। তাই SECURITY_IDENTIFICATION QoS
 /// দিয়ে জুড়ে server PID বের করে যাচাই: server exe হতে হবে
 /// service এর পাশের TeleStash.exe। মিল না হলে connection বাদ।
-fn connect_verified_pipe() -> io::Result<File> {
+/// Process এর user SID আর তৈরির সময়। Drive শুধু app owner
+/// user এর: অন্য interactive user (IU) একই PC তে login করে
+/// থাকলেও owner এর file পাবে না।
+fn process_user_sid(pid: u32) -> Option<(String, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let times_ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
+        let mut token: *mut c_void = std::ptr::null_mut();
+        let token_ok = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        CloseHandle(process);
+        if times_ok == 0 || token_ok == 0 || token.is_null() {
+            if !token.is_null() {
+                CloseHandle(token);
+            }
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut sid_string: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string) == 0 || sid_string.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
+        LocalFree(sid_string as _);
+        let created = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        Some((sid, created))
+    }
+}
+
+fn connect_verified_pipe() -> io::Result<(File, String)> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -105,7 +181,13 @@ fn connect_verified_pipe() -> io::Result<File> {
                 "pipe server Tele Stash app নয়",
             ));
         }
-        Ok(file)
+        let Some((owner_sid, _)) = process_user_sid(pid) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server এর user যাচাই হয়নি",
+            ));
+        };
+        Ok((file, owner_sid))
     }
 }
 
@@ -137,45 +219,48 @@ pub struct WinFs {
     /// আবার চেষ্টা হয়। Cleanup এর error ফেরত দেওয়ার পথ
     /// WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয় (M7)।
     pending_deletes: Mutex<Vec<(String, bool)>>,
+    /// যাচাই করা app process এর owner user SID। একবার জানা
+    /// হলে drive শুধু ওই user আর SYSTEM এর, অন্য interactive
+    /// user এর নয়। App বন্ধ হলেও থাকে।
+    owner_sid: Mutex<Option<String>>,
+    sd_cache: Mutex<Option<(String, Vec<u8>)>>,
 }
 
-/// Drive এর security descriptor: SYSTEM full, interactive
-/// (logged-on) user শুধু পড়া/লেখা/execute/delete, full
+/// Drive এর security descriptor: SYSTEM full, app owner
+/// user শুধু পড়া/লেখা/execute/delete, full
 /// access নয়, Authenticated Users (network/service account
 /// সহ) বা Everyone নয়। WinFsp এর default descriptor এর
 /// ওপর ভরসা না করে নিজেরটা দেওয়া হয় (M7)। Persistent
 /// ACL নেই, প্রতিটা file এই একই descriptor পায়; আসল
 /// অনুমতি মূল app এর lock/device হিসাবেই, pipe DACL ও
 /// শুধু owner আর SYSTEM কে ঢুকতে দেয়।
-fn security_descriptor() -> &'static [u8] {
-    use std::sync::OnceLock;
-    static SD: OnceLock<Vec<u8>> = OnceLock::new();
-    SD.get_or_init(|| {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-        };
-        use windows_sys::Win32::Security::GetSecurityDescriptorLength;
-        let sddl: Vec<u16> = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FRFWFXSD;;;IU)\0"
-            .encode_utf16()
-            .collect();
-        unsafe {
-            let mut descriptor: *mut c_void = std::ptr::null_mut();
-            let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            );
-            if ok == 0 || descriptor.is_null() {
-                return Vec::new();
-            }
-            let len = GetSecurityDescriptorLength(descriptor) as usize;
-            let bytes = std::slice::from_raw_parts(descriptor as *const u8, len).to_vec();
-            LocalFree(descriptor as _);
-            bytes
+fn build_security_descriptor(owner_sid: Option<&str>) -> Vec<u8> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::GetSecurityDescriptorLength;
+    // Owner জানা থাকলে শুধু owner user, না জানা থাকলে app-off
+    // notice এর জন্য interactive user। SYSTEM সবসময় full।
+    let trustee = owner_sid.unwrap_or("IU");
+    let sddl_text = format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FRFWFXSD;;;{trustee})\0");
+    let sddl: Vec<u16> = sddl_text.encode_utf16().collect();
+    unsafe {
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 || descriptor.is_null() {
+            return Vec::new();
         }
-    })
+        let len = GetSecurityDescriptorLength(descriptor) as usize;
+        let bytes = std::slice::from_raw_parts(descriptor as *const u8, len).to_vec();
+        LocalFree(descriptor as _);
+        bytes
+    }
 }
 
 impl Default for WinFs {
@@ -190,6 +275,8 @@ impl WinFs {
             backend: Mutex::new(Backend::Off(AppOffBackend { locked: false })),
             last_connect_try: Mutex::new(None),
             pending_deletes: Mutex::new(Vec::new()),
+            owner_sid: Mutex::new(None),
+            sd_cache: Mutex::new(None),
         }
     }
 
@@ -210,7 +297,8 @@ impl WinFs {
             if due {
                 *last = Some(std::time::Instant::now());
                 drop(last);
-                if let Ok(file) = connect_verified_pipe() {
+                if let Ok((file, owner_sid)) = connect_verified_pipe() {
+                    *self.owner_sid.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner_sid);
                     if let Ok(client) = IpcClient::connect(file) {
                         *backend = match client.state {
                             AppState::Ready => Backend::App(client),
@@ -240,11 +328,58 @@ impl WinFs {
         pending.retain(|(path, directory)| backend.as_mut().remove(path, *directory).is_err());
     }
 
+    fn security_descriptor(&self) -> Vec<u8> {
+        let owner = self
+            .owner_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let key = owner.clone().unwrap_or_default();
+        let mut cache = self.sd_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, bytes)) = cache.as_ref() {
+            if *cached_key == key {
+                return bytes.clone();
+            }
+        }
+        let bytes = build_security_descriptor(owner.as_deref());
+        *cache = Some((key, bytes.clone()));
+        bytes
+    }
+
+    /// ডাক দেওয়া process টা owner user এর কিনা। Owner জানা
+    /// না থাকলে app-off notice, সবার জন্য খোলা। SYSTEM
+    /// (pid 4 / S-1-5-18) সবসময় পারবে। PID আবার ব্যবহার
+    /// হলে তৈরির সময় মিলিয়ে ধরা পড়ে।
+    fn caller_allowed(&self) -> bool {
+        let owner = self
+            .owner_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(owner) = owner else {
+            return true;
+        };
+        let pid = unsafe { winfsp_sys::FspFileSystemOperationProcessIdF() };
+        if pid == 4 {
+            return true;
+        }
+        if pid == 0 {
+            return false;
+        }
+        let Some((sid, _created)) = process_user_sid(pid) else {
+            return false;
+        };
+        sid == owner || sid == "S-1-5-18"
+    }
+
     fn read_op<T>(
         &self,
         op: impl Fn(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         let mut backend = self.ensure_backend();
+        if !backend.is_off() && !self.caller_allowed() {
+            return Err(VfsError::ReadOnly);
+        }
         self.retry_pending_deletes(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
@@ -259,6 +394,9 @@ impl WinFs {
         op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         let mut backend = self.ensure_backend();
+        if !backend.is_off() && !self.caller_allowed() {
+            return Err(VfsError::ReadOnly);
+        }
         self.retry_pending_deletes(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
@@ -340,7 +478,7 @@ impl FileSystemContext for WinFs {
         let node = self
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
-        let sd = security_descriptor();
+        let sd = self.security_descriptor();
         if sd.is_empty() {
             // Descriptor বানানো যায়নি: খালি descriptor দিলে
             // WinFsp default (সবার জন্য খোলা হতে পারে) বসাত।
