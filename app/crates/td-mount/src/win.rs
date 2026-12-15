@@ -36,6 +36,79 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 /// NtCreateFile এর FILE_DIRECTORY_FILE flag।
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 
+/// Pipe squatting ঠেকানো: অন্য process আগে pipe বানিয়ে বসলে
+/// service (LocalSystem) তার সাথে কথা বলত, Explorer এর লেখা
+/// ভুয়া app এর কাছে যেত। তাই SECURITY_IDENTIFICATION QoS
+/// দিয়ে জুড়ে server PID বের করে যাচাই: server exe হতে হবে
+/// service এর পাশের TeleStash.exe। মিল না হলে connection বাদ।
+fn connect_verified_pipe() -> io::Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let name: Vec<u16> = format!("{PIPE_NAME}\0").encode_utf16().collect();
+    unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_NONE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from_raw_handle(handle as _);
+        let mut pid: u32 = 0;
+        if GetNamedPipeServerProcessId(handle, &mut pid) == 0 || pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server যাচাই হয়নি",
+            ));
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server যাচাই হয়নি",
+            ));
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server যাচাই হয়নি",
+            ));
+        }
+        let server_exe = String::from_utf16_lossy(&buf[..len as usize]);
+        let expected = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("TeleStash.exe")));
+        let matches =
+            expected.is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(&server_exe));
+        if !matches {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server Tele Stash app নয়",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 enum Backend {
     Off(AppOffBackend),
     App(IpcClient<File>),
@@ -137,7 +210,7 @@ impl WinFs {
             if due {
                 *last = Some(std::time::Instant::now());
                 drop(last);
-                if let Ok(file) = OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+                if let Ok(file) = connect_verified_pipe() {
                     if let Ok(client) = IpcClient::connect(file) {
                         *backend = match client.state {
                             AppState::Ready => Backend::App(client),
