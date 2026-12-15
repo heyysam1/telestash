@@ -84,12 +84,12 @@ component ProgressBar inherits Rectangle {
         border-radius: 3px;
         background: @linear-gradient(90deg, #f23a1d, #ff6a2b);
         Rectangle {
-            x: parent.width - 5px;
+            x: Math.max(0px, parent.width - 5px);
             y: -2px;
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: Theme.text;
+            background: #f2efe9;
             border-width: 2px;
             border-color: Theme.accent;
         }
@@ -110,7 +110,7 @@ component Toggle inherits Rectangle {
         width: 20px;
         height: 20px;
         border-radius: 10px;
-        background: Theme.text;
+        background: #ffffff;
         animate x { duration: 120ms; }
     }
     TouchArea {
@@ -122,15 +122,15 @@ component NavPill inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 44px;
-    border-radius: 22px;
+    height: 50px;
+    border-radius: 25px;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.border;
     HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
-        BodyText { text: root.label; }
+        BodyText { text: root.label; font-weight: 600; }
         Rectangle { }
         Text {
             text: "›";
@@ -204,11 +204,12 @@ component BackHeader inherits VerticalLayout {
     in property <string> title;
     callback back;
     spacing: 28px;
+    padding-left: 4px;
     HorizontalLayout {
         alignment: start;
         Rectangle {
             width: 64px;
-            height: 20px;
+            height: 16px;
             Text {
                 text: "‹ Back";
                 color: Theme.muted;
@@ -226,16 +227,19 @@ component KVRow inherits VerticalLayout {
     in property <string> v;
     in property <bool> last: false;
     in property <bool> chevron: false;
+    in property <bool> muted-key: false;
+    in property <bool> small: false;
     callback clicked;
     HorizontalLayout {
-        padding-top: 12px;
-        padding-bottom: 12px;
+        padding-top: 14px;
+        padding-bottom: 14px;
         spacing: 12px;
-        BodyText { text: root.k; }
+        BodyText { text: root.k; color: root.muted-key ? Theme.muted : Theme.text; font-size: root.small ? 12px : 14px; }
         Rectangle { }
         BodyText {
             text: root.v;
-            color: Theme.muted;
+            color: root.muted-key ? Theme.text : Theme.muted;
+            font-size: root.small ? 12px : 14px;
             horizontal-alignment: right;
         }
         if root.chevron: Text {
@@ -252,27 +256,41 @@ component KVRow inherits VerticalLayout {
     TouchArea { clicked => { root.clicked(); } }
 }
 
+component LetterPill inherits Rectangle {
+    in property <string> letter;
+    in property <bool> selected: false;
+    callback clicked;
+    height: 32px;
+    horizontal-stretch: 1;
+    border-radius: 16px;
+    background: root.selected ? Theme.accent : Theme.high;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.border;
+    Text {
+        text: root.letter + ":";
+        color: root.selected ? Theme.on-accent : Theme.text;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
 component CheckRow inherits VerticalLayout {
     in property <string> label;
     in property <string> value: "";
     in property <bool> last: false;
     HorizontalLayout {
-        padding-top: 12px;
-        padding-bottom: 12px;
+        padding-top: 14px;
+        padding-bottom: 14px;
         spacing: 12px;
-        Rectangle {
-            width: 22px;
-            height: 22px;
-            border-radius: 11px;
-            background: Theme.accent;
-            Text {
-                text: "✓";
-                color: Theme.on-accent;
-                font-size: 13px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+        Text {
+            text: "✓";
+            color: #22c55e;
+            font-size: 18px;
+            font-weight: 700;
+            vertical-alignment: center;
         }
         BodyText { text: root.label; }
         Rectangle { }
@@ -290,14 +308,15 @@ component CodeList inherits Card {
     VerticalLayout {
         padding-left: 16px;
         padding-right: 16px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 6px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 0px;
         if root.codes-text == "": MutedText { text: "No recovery codes yet"; horizontal-alignment: center; }
         if root.codes-text != "": Text {
             text: root.codes-text;
             color: Theme.text;
-            font-size: 13px;
+            font-size: 14px;
+            line-height-factor: 2.55;
             wrap: word-wrap;
         }
     }
@@ -333,6 +352,68 @@ component PillInput inherits Rectangle {
     TouchArea { clicked => { edit.focus(); } }
 }
 
+component LockGlyph inherits Rectangle {
+    in property <length> size: 22px;
+    width: root.size;
+    height: root.size;
+    Rectangle {
+        x: parent.width * 0.18;
+        y: parent.height * 0.42;
+        width: parent.width * 0.64;
+        height: parent.height * 0.5;
+        border-radius: 3px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: parent.width * 0.3;
+        y: parent.height * 0.08;
+        width: parent.width * 0.4;
+        height: parent.height * 0.42;
+        border-radius: parent.width * 0.2;
+        border-width: 2px;
+        border-color: Theme.accent;
+        background: transparent;
+    }
+}
+
+// Recovery code দিয়ে unlock এর পর নতুন passphrase বসানোর card।
+// শুধু ওই অবস্থাতেই দেখা যায়, বাকি সময় design আগের মতোই।
+component ResetPassphraseCard inherits Card {
+    in property <string> status-text: "";
+    in-out property <string> input-text;
+    callback submit(string, string);
+    border-color: Theme.accent;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        BodyText {
+            text: "Set a new passphrase";
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        MutedText {
+            text: "You unlocked with a recovery code. Use five or more different words.";
+            wrap: word-wrap;
+        }
+        PillInput {
+            placeholder: "New passphrase";
+            dots: true;
+            text <=> root.input-text;
+            accepted(t) => { root.submit("reset-passphrase", t); }
+        }
+        PrimaryButton {
+            label: "Set passphrase";
+            clicked => { root.submit("reset-passphrase", root.input-text); }
+        }
+        if root.status-text != "": Text {
+            text: root.status-text;
+            color: Theme.accent;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // ---- Main window, uploading আর recent দুই অবস্থা ----
 
 component MainPage inherits VerticalLayout {
@@ -343,9 +424,14 @@ component MainPage inherits VerticalLayout {
     in property <string> channel-text: "No channel selected";
     in property <bool> drive-on: false;
     in property <bool> drive-present: true;
+    in property <string> account-initials: "";
+    in property <bool> needs-passphrase-reset: false;
+    in property <string> status-text: "";
+    in-out property <string> reset-input;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    callback submit(string, string);
+    padding: 16px;
     spacing: 12px;
 
     HorizontalLayout {
@@ -367,7 +453,7 @@ component MainPage inherits VerticalLayout {
             border-width: 1px;
             border-color: Theme.border;
             Text {
-                text: "";
+                text: root.account-initials;
                 color: Theme.text;
                 font-size: 11px;
                 font-weight: 600;
@@ -379,9 +465,18 @@ component MainPage inherits VerticalLayout {
     }
 
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
+            padding-right: 0px;
+            alignment: start;
+
+            if root.needs-passphrase-reset: ResetPassphraseCard {
+                status-text: root.status-text;
+                input-text <=> root.reset-input;
+                submit(kind, value) => { root.submit(kind, value); }
+            }
 
             if !root.drive-present: Card {
                 border-color: Theme.accent;
@@ -429,10 +524,9 @@ component MainPage inherits VerticalLayout {
             }
 
             Card {
-                height: 156px;
                 VerticalLayout {
-                    padding: 18px;
-                    spacing: 12px;
+                    padding: 16px;
+                    spacing: 6px;
                     HorizontalLayout {
                         SmallLabel {
                             text: root.uploading ? "UPLOADING" : "RECENT";
@@ -442,25 +536,35 @@ component MainPage inherits VerticalLayout {
                         ChevronCircle { width: 28px; height: 28px; border-radius: 14px; }
                     }
                     if root.uploading: VerticalLayout {
-                        spacing: 12px;
-                        MutedText { text: root.activity-text; }
+                        spacing: 8px;
+                        HorizontalLayout {
+                            BodyText { text: root.activity-text; }
+                            Rectangle { }
+                            Text {
+                                text: Math.round(root.progress * 100) + "%";
+                                color: Theme.accent;
+                                font-size: 20px;
+                                font-weight: 700;
+                            }
+                        }
                         ProgressBar { frac: root.progress; }
                     }
                     if !root.uploading: VerticalLayout {
                         spacing: 8px;
-                        MutedText { text: root.activity-text; wrap: word-wrap; }
+                        MutedText { text: root.activity-text; wrap: word-wrap; font-size: 12px; line-height-factor: 1.7; }
                     }
                 }
                 TouchArea { clicked => { root.navigate("queue"); } }
             }
 
             Card {
+                height: 74px;
                 HorizontalLayout {
                     padding: 16px;
                     spacing: 12px;
                     VerticalLayout {
                         spacing: 4px;
-                        BodyText { text: "Drive"; font-weight: 600; }
+                        BodyText { text: "Drive"; }
                         MutedText { text: root.channel-text; }
                     }
                     Rectangle { }
@@ -471,14 +575,17 @@ component MainPage inherits VerticalLayout {
                 }
             }
 
-            NavPill { label: "Upload queue"; clicked => { root.navigate("queue"); } }
-            NavPill { label: "Health check"; clicked => { root.navigate("health"); } }
-            NavPill { label: "Manage channel"; clicked => { root.navigate("channel"); } }
-            NavPill { label: "Recovery codes"; clicked => { root.navigate("codes"); } }
-            NavPill { label: "Trash"; clicked => { root.navigate("trash"); } }
-            NavPill { label: "Versions"; clicked => { root.navigate("versions"); } }
-            NavPill { label: "Settings"; clicked => { root.navigate("settings"); } }
-            NavPill { label: "Lock"; clicked => { root.action("lock"); } }
+            VerticalLayout {
+                spacing: 8px;
+                NavPill { label: "Upload queue"; clicked => { root.navigate("queue"); } }
+                NavPill { label: "Health check"; clicked => { root.navigate("health"); } }
+                NavPill { label: "Manage channel"; clicked => { root.navigate("channel"); } }
+                NavPill { label: "Recovery codes"; clicked => { root.navigate("codes"); } }
+                NavPill { label: "Trash"; clicked => { root.navigate("trash"); } }
+                NavPill { label: "Versions"; clicked => { root.navigate("versions"); } }
+                NavPill { label: "Settings"; clicked => { root.navigate("settings"); } }
+                NavPill { label: "Lock"; clicked => { root.action("lock"); } }
+            }
         }
     }
 }
@@ -494,8 +601,8 @@ component StoragePage inherits VerticalLayout {
     in property <string> trash-text: "0 B";
     in property <string> last-sync-text: "Never";
     callback navigate(string);
-    padding: 20px;
-    spacing: 16px;
+    padding: 16px;
+    spacing: 30px;
     BackHeader {
         title: "Storage details";
         back => { root.navigate("main"); }
@@ -503,7 +610,7 @@ component StoragePage inherits VerticalLayout {
     Card {
         VerticalLayout {
             padding: 16px;
-            spacing: 12px;
+            spacing: 8px;
             SmallLabel { text: "STORED IN TELEGRAM"; }
             Text {
                 text: root.storage-text;
@@ -521,12 +628,12 @@ component StoragePage inherits VerticalLayout {
             padding-right: 16px;
             padding-top: 6px;
             padding-bottom: 6px;
-            KVRow { k: "Uploaded this month"; v: root.uploaded-text; }
-            KVRow { k: "Downloaded this month"; v: root.downloaded-text; }
-            KVRow { k: "Folders"; v: root.folders-text; }
-            KVRow { k: "Files"; v: root.files-text; }
-            KVRow { k: "In trash"; v: root.trash-text; }
-            KVRow { k: "Last sync"; v: root.last-sync-text; last: true; }
+            KVRow { muted-key: true; k: "Uploaded this month"; v: root.uploaded-text; }
+            KVRow { muted-key: true; k: "Downloaded this month"; v: root.downloaded-text; }
+            KVRow { muted-key: true; k: "Folders"; v: root.folders-text; }
+            KVRow { muted-key: true; k: "Files"; v: root.files-text; }
+            KVRow { muted-key: true; k: "In trash"; v: root.trash-text; }
+            KVRow { muted-key: true; k: "Last sync"; v: root.last-sync-text; last: true; }
         }
     }
     NavPill {
@@ -541,9 +648,8 @@ component StoragePage inherits VerticalLayout {
 component HeatCell inherits Rectangle {
     in property <int> level: 0;
     in property <bool> selected: false;
-    width: 44px;
-    height: 30px;
-    border-radius: 8px;
+    height: 27px;
+    border-radius: 6px;
     background: level == 0 ? Theme.high
         : level == 1 ? #5a1a0e
         : level == 2 ? #8c2410
@@ -562,31 +668,31 @@ component ActivityPage inherits VerticalLayout {
     in property <int> filter: 0;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Activity";
         back => { root.navigate("storage"); }
     }
     HorizontalLayout {
-        spacing: 8px;
+        spacing: 4px;
         alignment: start;
         Rectangle {
-            width: 64px; height: 30px; border-radius: 15px;
+            width: 52px; height: 24px; border-radius: 12px;
             background: root.filter == 0 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "All"; color: root.filter == 0 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-0"); } }
         }
         Rectangle {
-            width: 84px; height: 30px; border-radius: 15px;
+            width: 76px; height: 24px; border-radius: 12px;
             background: root.filter == 1 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "Uploads"; color: root.filter == 1 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-1"); } }
         }
         Rectangle {
-            width: 96px; height: 30px; border-radius: 15px;
+            width: 92px; height: 24px; border-radius: 12px;
             background: root.filter == 2 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "Downloads"; color: root.filter == 2 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
@@ -616,9 +722,9 @@ component ActivityPage inherits VerticalLayout {
             spacing: 8px;
             // আসল activity data, level -1 মানে ওই ঘরে দিন নেই।
             for row in 5: HorizontalLayout {
-                spacing: 6px;
+                spacing: 4px;
                 for col in 7: Rectangle {
-                    width: 44px; height: 30px;
+                    height: 27px;
                     HeatCell {
                         level: root.levels[row * 7 + col] < 0 ? 0 : root.levels[row * 7 + col];
                         selected: false;
@@ -637,11 +743,11 @@ component ActivityPage inherits VerticalLayout {
                 spacing: 6px;
                 alignment: end;
                 MutedText { text: "Less"; }
-                HeatCell { level: 0; width: 16px; height: 16px; border-radius: 4px; }
-                HeatCell { level: 1; width: 16px; height: 16px; border-radius: 4px; }
-                HeatCell { level: 2; width: 16px; height: 16px; border-radius: 4px; }
-                HeatCell { level: 3; width: 16px; height: 16px; border-radius: 4px; }
-                HeatCell { level: 4; width: 16px; height: 16px; border-radius: 4px; }
+                HeatCell { level: 0; width: 10px; height: 10px; border-radius: 2px; }
+                HeatCell { level: 1; width: 10px; height: 10px; border-radius: 2px; }
+                HeatCell { level: 2; width: 10px; height: 10px; border-radius: 2px; }
+                HeatCell { level: 3; width: 10px; height: 10px; border-radius: 2px; }
+                HeatCell { level: 4; width: 10px; height: 10px; border-radius: 2px; }
                 MutedText { text: "More"; }
             }
         }
@@ -652,8 +758,8 @@ component ActivityPage inherits VerticalLayout {
             padding-right: 16px;
             padding-top: 6px;
             padding-bottom: 6px;
-            KVRow { k: "This month"; v: root.month-totals; }
-            KVRow { k: "Busiest day"; v: root.busiest-text; last: true; }
+            KVRow { muted-key: true; small: true; k: "This month"; v: root.month-totals; }
+            KVRow { muted-key: true; small: true; k: "Busiest day"; v: root.busiest-text; last: true; }
         }
     }
     Card {
@@ -661,7 +767,7 @@ component ActivityPage inherits VerticalLayout {
             padding: 16px;
             spacing: 6px;
             SmallLabel { text: "SELECTED DAY"; }
-            BodyText { text: root.selected-text; font-weight: 700; font-size: 16px; wrap: word-wrap; }
+            BodyText { text: root.selected-text; font-weight: 700; font-size: 15px; wrap: word-wrap; }
         }
     }
     Rectangle { }
@@ -675,37 +781,44 @@ component QueuePage inherits VerticalLayout {
     in property <float> progress: 0;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Upload queue";
         back => { root.navigate("main"); }
     }
-    SmallLabel { text: "UPLOADING NOW"; }
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
-            MutedText { text: root.queue-text; wrap: word-wrap; }
+            SmallLabel { text: "UPLOADING NOW"; }
+            HorizontalLayout {
+                BodyText { text: root.queue-text; wrap: word-wrap; }
+                Rectangle { }
+                Text {
+                    text: Math.round(root.progress * 100) + "%";
+                    color: Theme.accent;
+                    font-size: 20px;
+                    font-weight: 700;
+                }
+            }
             ProgressBar { frac: root.progress; }
         }
     }
     HorizontalLayout {
-        spacing: 12px;
+        spacing: 8px;
         SecondaryButton { label: "Pause"; clicked => { root.action("pause-queue"); } }
-        SecondaryButton { label: "Resume"; clicked => { root.action("resume-queue"); } }
+        PrimaryButton { label: "Resume"; clicked => { root.action("resume-queue"); } }
     }
-    SmallLabel { text: "RECENTLY DONE"; }
     Card {
         VerticalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
-            padding-top: 6px;
-            padding-bottom: 6px;
-            MutedText { text: root.done-text; wrap: word-wrap; }
+            padding: 16px;
+            spacing: 8px;
+            SmallLabel { text: "RECENTLY DONE"; }
+            MutedText { text: root.done-text; wrap: word-wrap; line-height-factor: 1.9; }
         }
     }
-    SecondaryButton { label: "View log ↗"; clicked => { root.action("view-log"); } }
+    NavPill { label: "View log"; clicked => { root.action("view-log"); } }
     Rectangle { }
 }
 
@@ -714,26 +827,35 @@ component QueuePage inherits VerticalLayout {
 component AccountPage inherits VerticalLayout {
     in property <string> devices-count: "0";
     in property <string> account-name: "Not signed in";
+    in property <string> account-initials: "";
     in property <string> channel-text: "—";
     in property <string> storage-text: "0 B";
     in property <string> passphrase-text: "Not set";
+    in property <bool> needs-passphrase-reset: false;
+    in property <string> status-text: "";
+    in-out property <string> reset-input;
     callback navigate(string);
     callback action(string);
+    callback submit(string, string);
     property <bool> show-pass: false;
-    padding: 20px;
+    property <bool> show-reset: true;
+    padding: 16px;
     spacing: 12px;
     BackHeader {
         title: "Account";
         back => { root.navigate("main"); }
     }
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
+            padding-right: 0px;
+            alignment: start;
             Card {
                 VerticalLayout {
                     padding: 16px;
-                    spacing: 12px;
+                    spacing: 10px;
                     alignment: center;
                     HorizontalLayout {
                         alignment: center;
@@ -745,7 +867,7 @@ component AccountPage inherits VerticalLayout {
                             border-width: 1px;
                             border-color: Theme.border;
                             Text {
-                                text: "";
+                                text: root.account-initials;
                                 color: Theme.text;
                                 font-size: 20px;
                                 font-weight: 700;
@@ -775,29 +897,28 @@ component AccountPage inherits VerticalLayout {
                     padding-right: 16px;
                     padding-top: 6px;
                     padding-bottom: 6px;
-                    KVRow { k: "Plan"; v: "—"; }
-                    KVRow { k: "Channel"; v: root.channel-text; }
-                    KVRow { k: "Role"; v: "—"; }
-                    KVRow { k: "Devices"; v: root.devices-count + " connected"; chevron: true; clicked => { root.navigate("devices"); } }
-                    KVRow { k: "Storage"; v: root.storage-text; }
+                    KVRow { muted-key: true; k: "Plan"; v: "—"; }
+                    KVRow { muted-key: true; k: "Channel"; v: root.channel-text; }
+                    KVRow { muted-key: true; k: "Role"; v: "—"; }
+                    KVRow { muted-key: true; k: "Devices"; v: root.devices-count + " connected"; chevron: true; clicked => { root.navigate("devices"); } }
+                    KVRow { muted-key: true; k: "Storage"; v: root.storage-text; }
                     HorizontalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         spacing: 12px;
-                        BodyText { text: "Two-step verification"; }
+                        BodyText { text: "Two-step verification"; color: Theme.muted; }
                         Rectangle { }
-                        BodyText { text: "Unknown"; color: Theme.muted; }
+                        BodyText { text: "Unknown"; }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
                     HorizontalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         spacing: 12px;
-                        BodyText { text: "Passphrase"; }
+                        BodyText { text: "Passphrase"; color: Theme.muted; }
                         Rectangle { }
                         BodyText {
                             text: root.show-pass ? root.passphrase-text : "••••••••••";
-                            color: Theme.muted;
                         }
                         Rectangle {
                             width: 32px; height: 24px;
@@ -813,10 +934,22 @@ component AccountPage inherits VerticalLayout {
                         }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
-                    KVRow { k: "Last login"; v: "Never"; last: true; }
+                    KVRow { muted-key: true; k: "Last login"; v: "Never"; last: true; }
                 }
             }
-            NavPill { label: "Change passphrase"; }
+            NavPill {
+                label: "Change passphrase";
+                clicked => {
+                    if root.needs-passphrase-reset {
+                        root.show-reset = !root.show-reset;
+                    }
+                }
+            }
+            if root.needs-passphrase-reset && root.show-reset: ResetPassphraseCard {
+                status-text: root.status-text;
+                input-text <=> root.reset-input;
+                submit(kind, value) => { root.submit(kind, value); }
+            }
             NavPill { label: "New recovery code"; clicked => { root.navigate("codes"); } }
             SecondaryButton { label: "Switch account"; clicked => { root.action("switch-account"); } }
             DangerButton { label: "Log out"; clicked => { root.action("log-out"); } }
@@ -831,7 +964,7 @@ component DevicesPage inherits VerticalLayout {
     in property <[string]> devices;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 24px;
     BackHeader {
         title: "Devices";
@@ -842,15 +975,23 @@ component DevicesPage inherits VerticalLayout {
             padding-top: 6px;
             padding-bottom: 6px;
             if root.devices.length == 0: MutedText { text: "No devices yet"; horizontal-alignment: center; }
-            for name[i] in root.devices: Rectangle {
-                height: 44px;
-                HorizontalLayout {
-                    padding-left: 16px; padding-right: 16px; spacing: 12px;
-                    BodyText { text: name; wrap: word-wrap; }
-                    Rectangle { }
-                    Text { text: "›"; color: Theme.muted; font-size: 18px; vertical-alignment: center; }
+            for name[i] in root.devices: VerticalLayout {
+                Rectangle {
+                    height: 62px;
+                    HorizontalLayout {
+                        padding-left: 16px; padding-right: 16px; spacing: 12px;
+                        Rectangle {
+                            width: 10px; height: 10px; border-radius: 5px;
+                            background: i == 0 ? Theme.accent : Theme.muted;
+                            y: 26px;
+                        }
+                        BodyText { text: name; wrap: word-wrap; }
+                        Rectangle { }
+                        Text { text: "›"; color: Theme.muted; font-size: 18px; vertical-alignment: center; }
+                    }
+                    TouchArea { clicked => { root.action("device-select-" + i); } }
                 }
-                TouchArea { clicked => { root.action("device-select-" + i); } }
+                if i < root.devices.length - 1: Rectangle { height: 1px; background: Theme.border; }
             }
         }
     }
@@ -865,43 +1006,49 @@ component DevicePage inherits VerticalLayout {
     in property <bool> paused: false;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 12px;
     BackHeader {
         title: "Device";
         back => { root.navigate("devices"); }
     }
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
-            HorizontalLayout {
-                spacing: 12px;
-                Card {
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 6px;
-                        SmallLabel { text: "TOTAL UPLOADED"; }
-                        Text { text: "0 B"; color: Theme.text; font-size: 24px; font-weight: 700; }
-                    }
-                }
-                Card {
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 6px;
-                        SmallLabel { text: "TOTAL DOWNLOADED"; }
-                        Text { text: "0 B"; color: Theme.text; font-size: 24px; font-weight: 700; }
-                    }
-                }
-            }
+            padding-right: 0px;
+            alignment: start;
             Card {
                 VerticalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
-                    KVRow { k: "This month"; v: "0 B up · 0 B down"; }
-                    KVRow { k: "Last active"; v: "Never"; last: true; }
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            SmallLabel { text: "TOTAL UPLOADED"; }
+                            Text { text: "0 B"; color: Theme.text; font-size: 20px; font-weight: 700; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            SmallLabel { text: "TOTAL DOWNLOADED"; }
+                            Text { text: "0 B"; color: Theme.text; font-size: 20px; font-weight: 700; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.border; }
+                    VerticalLayout {
+                        spacing: 4px;
+                        SmallLabel { text: "THIS MONTH"; }
+                        BodyText { text: "0 B up · 0 B down"; }
+                    }
+                    HorizontalLayout {
+                        MutedText { text: "Last active"; }
+                        Rectangle { }
+                        MutedText { text: "Never"; color: Theme.text; }
+                    }
                 }
             }
             Card {
@@ -928,16 +1075,16 @@ component DevicePage inherits VerticalLayout {
                     padding-top: 6px;
                     padding-bottom: 6px;
                     HorizontalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         BodyText { text: "Read only"; }
                         Rectangle { }
                         Toggle { on: root.read-only; toggled(on) => { root.action(on ? "device-read-only-on" : "device-read-only-off"); } }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
                     HorizontalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         BodyText { text: "Pause device"; }
                         Rectangle { }
                         Toggle { on: root.paused; toggled(on) => { root.action(on ? "device-pause" : "device-resume"); } }
@@ -966,34 +1113,47 @@ component ChannelPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Manage channel";
         back => { root.navigate("main"); }
     }
-    SmallLabel { text: "CHANNEL"; }
     Card {
-        VerticalLayout {
+        HorizontalLayout {
             padding: 16px;
-            spacing: 6px;
-            BodyText { text: root.channel-text; font-size: 16px; font-weight: 700; }
-            HorizontalLayout {
-                spacing: 8px;
-                Rectangle {
-                    width: 10px; height: 10px; border-radius: 5px;
-                    background: Theme.accent; y: 4px;
+            spacing: 12px;
+            VerticalLayout {
+                spacing: 4px;
+                SmallLabel { text: "CHANNEL"; }
+                BodyText { text: root.channel-text; font-size: 16px; font-weight: 700; }
+            }
+            Rectangle { }
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.card2;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: Theme.accent; y: 9px;
+                    }
+                    MutedText { text: root.status-text; color: Theme.text; }
                 }
-                MutedText { text: root.status-text; }
             }
         }
     }
-    SmallLabel { text: "ADMINS"; }
     Card {
         VerticalLayout {
             padding: 16px;
-            spacing: 6px;
-            MutedText { text: root.admins-text; wrap: word-wrap; }
+            spacing: 8px;
+            SmallLabel { text: "ADMINS"; }
+            MutedText { text: root.admins-text; wrap: word-wrap; font-size: 14px; color: Theme.text; line-height-factor: 2.0; }
         }
     }
     SecondaryButton { label: "Refresh admins"; clicked => { root.action("refresh-admins"); } }
@@ -1017,27 +1177,35 @@ component CodesPage inherits VerticalLayout {
     in property <string> status-text: "Codes are locked";
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Recovery codes";
         back => { root.navigate("main"); }
     }
-    Card {
-        HorizontalLayout {
-            padding: 16px;
-            spacing: 12px;
-            Text {
-                text: "🔒";
-                font-size: 16px;
-                vertical-alignment: center;
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            height: 26px;
+            border-radius: 13px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                LockGlyph { size: 12px; y: 7px; }
+                MutedText { text: root.status-text; }
             }
-            BodyText { text: root.status-text; font-weight: 600; }
         }
     }
     CodeList { codes-text: root.codes-text; }
-    SecondaryButton { label: "Download codes"; clicked => { root.action("download-codes"); } }
-    SecondaryButton { label: "Add code"; clicked => { root.action("add-code"); } }
+    VerticalLayout {
+        spacing: 8px;
+        SecondaryButton { label: "Download codes"; clicked => { root.action("download-codes"); } }
+        PrimaryButton { label: "Add code"; clicked => { root.action("add-code"); } }
+    }
     Rectangle { }
 }
 
@@ -1052,20 +1220,25 @@ component SettingsPage inherits VerticalLayout {
     in property <string> sync-text: "No folder chosen";
     in property <bool> sync-enabled: false;
     in property <bool> drive-present: true;
+    in property <string> status-text: "";
     in-out property <string> sync-input;
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 20px;
+    property <bool> show-letters: false;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Settings";
         back => { root.navigate("main"); }
     }
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
+            padding-right: 0px;
+            alignment: start;
             Card {
                 VerticalLayout {
                     padding-left: 16px;
@@ -1073,15 +1246,15 @@ component SettingsPage inherits VerticalLayout {
                     padding-top: 6px;
                     padding-bottom: 6px;
                     HorizontalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         spacing: 12px;
                         BodyText { text: "Theme"; }
                         Rectangle { }
                         Rectangle {
-                            width: 132px;
-                            height: 32px;
-                            border-radius: 16px;
+                            width: 124px;
+                            height: 28px;
+                            border-radius: 14px;
                             background: Theme.high;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -1118,10 +1291,59 @@ component SettingsPage inherits VerticalLayout {
                         }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
-                    KVRow { k: "Drive letter"; v: root.drive-letter-text; chevron: true; }
-                    HorizontalLayout {
+                    KVRow {
+                        k: "Drive letter";
+                        v: root.drive-letter-text;
+                        chevron: true;
+                        clicked => { root.show-letters = !root.show-letters; }
+                    }
+                    if root.show-letters: VerticalLayout {
                         padding-top: 12px;
-                        padding-bottom: 12px;
+                        padding-bottom: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for letter in ["D", "E", "F", "G", "H", "I"]: LetterPill {
+                                letter: letter;
+                                selected: root.drive-letter-text == letter + ":";
+                                clicked => { root.action("drive-letter-" + letter); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for letter in ["J", "K", "L", "M", "N", "O"]: LetterPill {
+                                letter: letter;
+                                selected: root.drive-letter-text == letter + ":";
+                                clicked => { root.action("drive-letter-" + letter); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for letter in ["P", "Q", "R", "S", "T", "U"]: LetterPill {
+                                letter: letter;
+                                selected: root.drive-letter-text == letter + ":";
+                                clicked => { root.action("drive-letter-" + letter); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for letter in ["V", "W", "X", "Y", "Z"]: LetterPill {
+                                letter: letter;
+                                selected: root.drive-letter-text == letter + ":";
+                                clicked => { root.action("drive-letter-" + letter); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.status-text != "": Text {
+                            text: root.status-text;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-top: 14px;
+                        padding-bottom: 14px;
                         BodyText { text: "Start with Windows"; }
                         Rectangle { }
                         Toggle {
@@ -1184,7 +1406,7 @@ component HealthPage inherits VerticalLayout {
     in property <string> health-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Health check";
@@ -1200,7 +1422,8 @@ component HealthPage inherits VerticalLayout {
             if root.health-text != "": Text {
                 text: root.health-text;
                 color: Theme.text;
-                font-size: 13px;
+                font-size: 14px;
+                line-height-factor: 2.6;
                 wrap: word-wrap;
             }
         }
@@ -1217,19 +1440,19 @@ component TrashRow inherits VerticalLayout {
     in property <bool> last: false;
     callback clicked;
     HorizontalLayout {
-        padding-top: 12px;
-        padding-bottom: 12px;
+        padding-top: 14px;
+        padding-bottom: 14px;
         spacing: 12px;
         VerticalLayout {
             spacing: 4px;
-            BodyText { text: root.name; font-weight: 600; }
+            BodyText { text: root.name; }
             MutedText { text: root.left; }
         }
         Rectangle { }
         Rectangle {
             width: 76px;
-            height: 30px;
-            border-radius: 15px;
+            height: 26px;
+            border-radius: 13px;
             background: Theme.high;
             border-width: 1px;
             border-color: Theme.border;
@@ -1256,16 +1479,19 @@ component TrashPage inherits VerticalLayout {
     in property <string> status-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 20px;
-    spacing: 16px;
+    padding: 16px;
+    spacing: 24px;
     BackHeader {
         title: "Trash";
         back => { root.navigate("main"); }
     }
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
+            padding-right: 0px;
+            alignment: start;
             Card {
                 VerticalLayout {
                     padding-left: 16px;
@@ -1285,7 +1511,6 @@ component TrashPage inherits VerticalLayout {
                 text: "Files are deleted after 30 days. Deleting for good needs the channel owner.";
                 color: Theme.muted;
                 font-size: 12px;
-                horizontal-alignment: center;
                 wrap: word-wrap;
             }
             if root.status-text != "": MutedText {
@@ -1305,16 +1530,19 @@ component VersionsPage inherits VerticalLayout {
     in property <string> status-text: "";
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     BackHeader {
         title: "Versions";
         back => { root.navigate("main"); }
     }
     ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             spacing: 12px;
-            padding-right: 4px;
+            padding-right: 0px;
+            alignment: start;
             if root.items.length == 0: Card {
                 VerticalLayout {
                     padding: 16px;
@@ -1341,32 +1569,32 @@ component LockPage inherits VerticalLayout {
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
-    padding: 20px;
-    spacing: 20px;
+    padding: 16px;
+    padding-top: 24px;
+    padding-bottom: 24px;
+    spacing: 24px;
     alignment: center;
-    HorizontalLayout {
-        alignment: center;
-        Rectangle {
-            width: 48px;
-            height: 48px;
-            border-radius: 24px;
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.border;
-            Text {
-                text: "🔒";
-                font-size: 20px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+    VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: 24px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border;
+                LockGlyph { size: 22px; x: 13px; y: 13px; }
             }
         }
-    }
-    Text {
-        text: "Tele Stash is locked";
-        color: Theme.text;
-        font-size: 20px;
-        font-weight: 700;
-        horizontal-alignment: center;
+        Text {
+            text: "Tele Stash is locked";
+            color: Theme.text;
+            font-size: 20px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
     }
     Card {
         VerticalLayout {
@@ -1408,19 +1636,18 @@ component SetupLoginPage inherits VerticalLayout {
     in property <string> heading: "Welcome";
     in property <string> subheading: "Sign in with your Telegram account.";
     in property <string> field-label: "PHONE NUMBER";
-    in property <string> placeholder: "Phone number";
+    in property <string> placeholder: "+880 1XXX-XXXXXX";
     in property <string> button-label: "Continue";
     in property <string> hint: "We will send a code to Telegram.";
     in property <bool> secret: false;
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
-    padding: 20px;
-    padding-top: 28px;
-    spacing: 14px;
+    padding: 28px;
+    spacing: 16px;
     VerticalLayout {
         spacing: 4px;
-        Headline { text: root.heading; font-size: 24px; }
+        Headline { text: root.heading; }
         Text {
             text: root.subheading;
             color: Theme.muted;
@@ -1451,7 +1678,7 @@ component SetupLoginPage inherits VerticalLayout {
         font-size: 12px;
         horizontal-alignment: center;
     }
-    Rectangle { }
+    Rectangle { vertical-stretch: 1.35; }
 }
 
 // ---- Setup: channel ----
@@ -1462,7 +1689,7 @@ component SetupChannelPage inherits VerticalLayout {
     in property <bool> show-logo-prompt: false;
     callback navigate(string);
     callback action(string);
-    padding: 20px;
+    padding: 28px;
     spacing: 16px;
     VerticalLayout {
         spacing: 4px;
@@ -1471,11 +1698,12 @@ component SetupChannelPage inherits VerticalLayout {
             text: "Your files will live in a private channel. A new channel is named Tele Stash Cloud and carries the Tele Stash logo; you can rename it or change its photo anytime in Telegram.";
             color: Theme.muted;
             font-size: 14px;
+            wrap: word-wrap;
         }
     }
     Rectangle { }
     VerticalLayout {
-        spacing: 12px;
+        spacing: 8px;
         PrimaryButton {
             label: "Create new channel";
             clicked => { root.action("create-channel"); }
@@ -1518,7 +1746,7 @@ component SetupChannelPage inherits VerticalLayout {
             }
         }
     }
-    Rectangle { }
+    Rectangle { vertical-stretch: 1.35; }
 }
 
 // ---- Setup: recovery code ----
@@ -1530,10 +1758,10 @@ component SetupCodesPage inherits VerticalLayout {
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
-    padding: 20px;
+    padding: 16px;
     spacing: 16px;
     VerticalLayout {
-        spacing: 4px;
+        spacing: 28px;
         SmallLabel { text: "RECOVERY"; }
         Headline { text: "Your recovery code"; }
     }
@@ -1559,10 +1787,13 @@ component SetupCodesPage inherits VerticalLayout {
             horizontal-alignment: center;
         }
     }
-    SecondaryButton { label: "Download codes"; clicked => { root.action("download-codes"); } }
-    PrimaryButton {
-        label: "I wrote it down";
-        clicked => { root.submit("confirm-codes", root.input-text); }
+    VerticalLayout {
+        spacing: 8px;
+        SecondaryButton { label: "Download codes"; clicked => { root.action("download-codes"); } }
+        PrimaryButton {
+            label: "I wrote it down";
+            clicked => { root.submit("confirm-codes", root.input-text); }
+        }
     }
     if root.status-text != "": MutedText {
         text: root.status-text;
@@ -1643,6 +1874,8 @@ export component MainWindow inherits Window {
     in property <string> queue-text: "Nothing uploading";
     in property <string> done-text: "Nothing done yet";
     in property <string> account-name: "Not signed in";
+    in property <string> account-initials: "";
+    in property <bool> needs-passphrase-reset: false;
     in property <string> passphrase-text: "Not set";
     in property <string> codes-text: "";
     in property <string> codes-status: "Codes are locked";
@@ -1650,7 +1883,7 @@ export component MainWindow inherits Window {
     in property <string> setup-heading: "Welcome";
     in property <string> setup-subheading: "Sign in with your Telegram account.";
     in property <string> setup-field-label: "PHONE NUMBER";
-    in property <string> setup-placeholder: "Phone number";
+    in property <string> setup-placeholder: "+880 1XXX-XXXXXX";
     in property <string> setup-button: "Continue";
     in property <string> setup-hint: "We will send a code to Telegram.";
     in property <bool> setup-secret: false;
@@ -1690,8 +1923,13 @@ export component MainWindow inherits Window {
         channel-text: root.channel-text;
         drive-on: root.drive-on;
         drive-present: root.drive-present;
+        account-initials: root.account-initials;
+        needs-passphrase-reset: root.needs-passphrase-reset;
+        status-text: root.status-text;
+        reset-input <=> root.input-text;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
+        submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "storage": StoragePage {
         storage-text: root.storage-text;
@@ -1723,11 +1961,16 @@ export component MainWindow inherits Window {
     if root.page == "account": AccountPage {
         devices-count: root.devices-count;
         account-name: root.account-name;
+        account-initials: root.account-initials;
         channel-text: root.channel-text;
         storage-text: root.storage-text;
         passphrase-text: root.passphrase-text;
+        needs-passphrase-reset: root.needs-passphrase-reset;
+        status-text: root.status-text;
+        reset-input <=> root.input-text;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
+        submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "devices": DevicesPage {
         devices: root.devices;
@@ -1765,6 +2008,7 @@ export component MainWindow inherits Window {
         sync-text: root.sync-text;
         sync-enabled: root.sync-enabled;
         drive-present: root.drive-present;
+        status-text: root.status-text;
         sync-input <=> root.sync-input;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
