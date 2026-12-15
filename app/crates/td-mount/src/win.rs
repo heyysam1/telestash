@@ -66,11 +66,14 @@ pub struct WinFs {
     pending_deletes: Mutex<Vec<(String, bool)>>,
 }
 
-/// Drive এর security descriptor: SYSTEM আর Authenticated
-/// Users full, Everyone নয়। WinFsp এর default descriptor
-/// এর ওপর ভরসা না করে নিজেরটা দেওয়া হয় (M7)। Persistent
+/// Drive এর security descriptor: SYSTEM full, interactive
+/// (logged-on) user শুধু পড়া/লেখা/execute/delete, full
+/// access নয়, Authenticated Users (network/service account
+/// সহ) বা Everyone নয়। WinFsp এর default descriptor এর
+/// ওপর ভরসা না করে নিজেরটা দেওয়া হয় (M7)। Persistent
 /// ACL নেই, প্রতিটা file এই একই descriptor পায়; আসল
-/// অনুমতি মূল app এর lock/device হিসাবেই।
+/// অনুমতি মূল app এর lock/device হিসাবেই, pipe DACL ও
+/// শুধু owner আর SYSTEM কে ঢুকতে দেয়।
 fn security_descriptor() -> &'static [u8] {
     use std::sync::OnceLock;
     static SD: OnceLock<Vec<u8>> = OnceLock::new();
@@ -80,7 +83,7 @@ fn security_descriptor() -> &'static [u8] {
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
         use windows_sys::Win32::Security::GetSecurityDescriptorLength;
-        let sddl: Vec<u16> = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;AU)\0"
+        let sddl: Vec<u16> = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FRFWFXSD;;;IU)\0"
             .encode_utf16()
             .collect();
         unsafe {
@@ -265,6 +268,11 @@ impl FileSystemContext for WinFs {
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         let sd = security_descriptor();
+        if sd.is_empty() {
+            // Descriptor বানানো যায়নি: খালি descriptor দিলে
+            // WinFsp default (সবার জন্য খোলা হতে পারে) বসাত।
+            return Err(fsp_error(VfsError::Io));
+        }
         if let Some(buffer) = sd_buffer {
             if buffer.len() >= sd.len() && !sd.is_empty() {
                 // c_void এর আকার 1 byte, buffer এর দৈর্ঘ্যই
