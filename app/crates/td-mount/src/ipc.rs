@@ -21,8 +21,29 @@ use std::io::{self, Read, Write};
 
 use crate::{ContentStore, Node, NodeKind, Vfs, VfsError, ROOT_INO};
 
-/// Named pipe এর নাম, মূল app আর service দুজনেই এটা জানে।
-pub const PIPE_NAME: &str = r"\\.\pipe\telegram-drive-app";
+/// Named pipe এর নামের শুরু। পুরো নামে app owner user এর SID
+/// থাকে: একই PC তে অন্য user এর app একই pipe দখল করে drive
+/// নিজের দিকে টানতে পারবে না, আর service pipe নামের SID এর
+/// সাথে server process এর আসল SID মিলিয়ে দেখে।
+pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\telegram-drive-app-";
+
+/// Owner SID দিয়ে pipe এর পুরো নাম। SID এর আকার ঠিক না হলে
+/// None: registry/তালিকা থেকে আসা লেখা সরাসরি pipe নামে
+/// বসানো যাবে না।
+pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
+    let valid = sid.starts_with("S-")
+        && sid.len() > 2
+        && sid.len() <= 184
+        && sid[2..].chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !sid.ends_with('-');
+    valid.then(|| format!("{PIPE_NAME_PREFIX}{sid}"))
+}
+
+/// Pipe এর পুরো পথ থেকে owner SID অংশটা, আকার ঠিক থাকলে।
+pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
+    let sid = name.strip_prefix(PIPE_NAME_PREFIX)?;
+    pipe_name_for_sid(sid).map(|_| sid)
+}
 pub const PROTOCOL_VERSION: u16 = 1;
 /// এক frame এর সর্বোচ্চ মাপ। Read/write টুকরো এর চেয়ে ছোট রাখতে
 /// হবে, বড় file অনেক ডাকে আসবে।
@@ -521,6 +542,24 @@ impl<T: Read + Write> IpcClient<T> {
         self.disconnected
     }
 
+    /// Handshake এর state পুরনো হয়ে যায়: app Ready অবস্থায়
+    /// জুড়ে পরে lock হলে service এর কাছে সেটা জানার পথ
+    /// ছিল না, drive এ lock notice এর বদলে error দেখাত।
+    /// Hello আবার পাঠিয়ে বর্তমান state নেওয়া।
+    pub fn refresh_state(&mut self) -> AppState {
+        match self.call(&Request::Hello {
+            version: PROTOCOL_VERSION,
+        }) {
+            Ok(Response::Hello { version, state }) if version == PROTOCOL_VERSION => {
+                self.state = state;
+            }
+            _ => {
+                self.disconnected = true;
+            }
+        }
+        self.state
+    }
+
     fn call(&mut self, req: &Request) -> Result<Response, VfsError> {
         if write_frame(&mut self.stream, &encode_request(req)).is_err() {
             self.disconnected = true;
@@ -939,6 +978,15 @@ mod tests {
         assert_eq!(normalize_path("\\Docs\\a.txt"), "/Docs/a.txt");
         assert_eq!(normalize_path("/Docs//./a.txt"), "/Docs/a.txt");
         assert_eq!(normalize_path("/Docs/../a.txt"), "/a.txt");
+    }
+
+    #[test]
+    fn pipe_name_carries_owner_sid() {
+        let name = pipe_name_for_sid("S-1-5-21-111-222-333-1001").unwrap();
+        assert_eq!(pipe_sid_from_name(&name), Some("S-1-5-21-111-222-333-1001"));
+        assert!(pipe_name_for_sid("S-1-5-21\\..\\evil").is_none());
+        assert!(pipe_name_for_sid("telegram-drive-app").is_none());
+        assert!(pipe_sid_from_name(r"\\.\pipe\telegram-drive-app").is_none());
     }
 
     #[test]

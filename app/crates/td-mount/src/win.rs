@@ -28,7 +28,10 @@ use winfsp::filesystem::{
 use winfsp::{FspError, Result, U16CStr};
 use winfsp_sys::FspFileSystemOperationProcessIdF;
 
-use crate::ipc::{normalize_path, AppOffBackend, AppState, DriveBackend, IpcClient, PIPE_NAME};
+use crate::ipc::{
+    normalize_path, pipe_name_for_sid, pipe_sid_from_name, AppOffBackend, AppState, DriveBackend,
+    IpcClient, PIPE_NAME_PREFIX,
+};
 use crate::{Node, NodeKind, VfsError};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -118,7 +121,66 @@ fn process_user_sid(pid: u32) -> Option<(String, u64)> {
     }
 }
 
-fn connect_verified_pipe() -> io::Result<(File, String)> {
+/// Pipe তালিকা থেকে Tele Stash app এর pipe গুলো। নামে owner
+/// SID থাকে, তাই কোন user এর app তা নাম থেকেই বোঝা যায়,
+/// তবে বিশ্বাস নয়: জুড়ে server process এর আসল SID নামের
+/// SID এর সাথে মেলানো হয়।
+fn list_app_pipes() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{FindClose, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+    let pattern: Vec<u16> = format!("{PIPE_NAME_PREFIX}*\0").encode_utf16().collect();
+    let mut names = Vec::new();
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let handle = FindFirstFileW(pattern.as_ptr(), &mut data);
+        if handle == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        loop {
+            let len = data
+                .cFileName
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(data.cFileName.len());
+            let file_name = String::from_utf16_lossy(&data.cFileName[..len]);
+            let full = format!(r"\\.\pipe\{file_name}");
+            if pipe_sid_from_name(&full).is_some() {
+                names.push(full);
+            }
+            if FindNextFileW(handle, &mut data) == 0 {
+                break;
+            }
+        }
+        FindClose(handle);
+    }
+    names
+}
+
+fn connect_verified_pipe(preferred_sid: Option<&str>) -> io::Result<(File, String)> {
+    let mut candidates = list_app_pipes();
+    // আগে জানা owner এর pipe আগে: অন্য user এর app পরে চালু
+    // হলেও drive হাত বদলাবে না।
+    if let Some(sid) = preferred_sid {
+        if let Some(name) = pipe_name_for_sid(sid) {
+            candidates.sort_by_key(|c| c != &name);
+        }
+    }
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Tele Stash app pipe নেই");
+    for name in candidates {
+        let Some(expected_sid) = pipe_sid_from_name(&name).map(str::to_string) else {
+            continue;
+        };
+        match connect_one_pipe(&name, &expected_sid) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, String)> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -130,7 +192,7 @@ fn connect_verified_pipe() -> io::Result<(File, String)> {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    let name: Vec<u16> = format!("{PIPE_NAME}\0").encode_utf16().collect();
+    let name: Vec<u16> = format!("{pipe_name}\0").encode_utf16().collect();
     unsafe {
         let handle = CreateFileW(
             name.as_ptr(),
@@ -188,6 +250,14 @@ fn connect_verified_pipe() -> io::Result<(File, String)> {
                 "pipe server এর user যাচাই হয়নি",
             ));
         };
+        // নামে লেখা SID আর server process এর আসল SID একই
+        // হতে হবে: অন্যের SID নামে বসিয়ে pipe দখল করা যাবে না।
+        if owner_sid != expected_sid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe নামের user আর app এর user মেলেনি",
+            ));
+        }
         Ok((file, owner_sid))
     }
 }
@@ -216,6 +286,7 @@ impl Backend {
 pub struct WinFs {
     backend: Mutex<Backend>,
     last_connect_try: Mutex<Option<std::time::Instant>>,
+    last_state_try: Mutex<Option<std::time::Instant>>,
     /// Cleanup এ remove ব্যর্থ হলে এখানে জমে, পরের ডাকে
     /// আবার চেষ্টা হয়। Cleanup এর error ফেরত দেওয়ার পথ
     /// WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয় (M7)।
@@ -275,6 +346,7 @@ impl WinFs {
         Self {
             backend: Mutex::new(Backend::Off(AppOffBackend { locked: false })),
             last_connect_try: Mutex::new(None),
+            last_state_try: Mutex::new(None),
             pending_deletes: Mutex::new(Vec::new()),
             owner_sid: Mutex::new(None),
             sd_cache: Mutex::new(None),
@@ -298,7 +370,12 @@ impl WinFs {
             if due {
                 *last = Some(std::time::Instant::now());
                 drop(last);
-                if let Ok((file, owner_sid)) = connect_verified_pipe() {
+                let preferred = self
+                    .owner_sid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Ok((file, owner_sid)) = connect_verified_pipe(preferred.as_deref()) {
                     *self.owner_sid.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner_sid);
                     if let Ok(client) = IpcClient::connect(file) {
                         *backend = match client.state {
@@ -306,6 +383,29 @@ impl WinFs {
                             AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
                         };
                     }
+                }
+            }
+        } else if let Backend::App(client) = &mut *backend {
+            // App lock/unlock হলে handshake এর state পুরনো:
+            // দুই second পরপর Hello দিয়ে নতুন state, lock
+            // হলে drive এ lock notice, app বন্ধ হলে app-off
+            // notice। নইলে lock এর পর Explorer শুধু error
+            // দেখত, notice file আসত না।
+            let mut last = self
+                .last_state_try
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let due = last
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+                .unwrap_or(true);
+            if due {
+                *last = Some(std::time::Instant::now());
+                drop(last);
+                let state = client.refresh_state();
+                if client.disconnected() {
+                    *backend = Backend::Off(AppOffBackend { locked: false });
+                } else if state == AppState::Locked {
+                    *backend = Backend::Off(AppOffBackend { locked: true });
                 }
             }
         }
