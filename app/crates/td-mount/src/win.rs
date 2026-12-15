@@ -26,6 +26,7 @@ use winfsp::filesystem::{
     VolumeInfo, WideNameInfo,
 };
 use winfsp::{FspError, Result, U16CStr};
+use winfsp_sys::FspFileSystemOperationProcessIdF;
 
 use crate::ipc::{normalize_path, AppOffBackend, AppState, DriveBackend, IpcClient, PIPE_NAME};
 use crate::{Node, NodeKind, VfsError};
@@ -359,7 +360,7 @@ impl WinFs {
         let Some(owner) = owner else {
             return true;
         };
-        let pid = unsafe { winfsp_sys::FspFileSystemOperationProcessIdF() };
+        let pid = unsafe { FspFileSystemOperationProcessIdF() };
         if pid == 4 {
             return true;
         }
