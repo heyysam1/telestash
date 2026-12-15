@@ -161,19 +161,25 @@ fn read_up_to<R: Read>(reader: &mut R, max: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// File পড়ে encrypt করে part ধরে sink এ দেওয়া।
-///
-/// Sink প্রতিটা part পেয়ে channel এ তুলবে বা অস্থায়ী file এ লিখবে।
-/// RAM এ একবারে একটা chunk আর একটা part এর ciphertext থাকে, তাই
-/// আসল upload এ part_size ই RAM এর ব্যবহারিক সীমা ঠিক করে দেয়,
-/// বড় part হলে sink কে disk এ লিখতে হবে।
-pub fn split_and_encrypt<R: Read>(
+/// Streaming sink এর ঘটনা: chunk record আসে একটা করে, part
+/// শেষ হলে তার হিসাব। Part পুরোটা RAM এ জমে না।
+pub enum PartSinkEvent<'a> {
+    Record { part_index: u32, bytes: &'a [u8] },
+    Finished(&'a PartMeta),
+}
+
+/// File পড়ে encrypt করে chunk record ধরে sink এ দেওয়া।
+/// RAM এ একবারে দুইটা chunk (বর্তমান আর পরেরটা, শেষ কিনা
+/// জানতে) থাকে, part যত বড়ই হোক। আসল upload এই পথেই
+/// spool file এ লেখে: আগের পথে 512MiB part পুরোটা RAM এ
+/// উঠত, বড় file মানেই অর্ধ GB RAM।
+pub fn split_and_encrypt_streaming<R: Read>(
     mut reader: R,
     file_id: [u8; 16],
     file_key: &FileKey,
     part_size: u64,
     chunk_size: usize,
-    mut sink: impl FnMut(&PartMeta, &[u8]) -> Result<()>,
+    mut sink: impl FnMut(PartSinkEvent<'_>) -> Result<()>,
 ) -> Result<Manifest> {
     if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 {
         return Err(Error::Malformed("part/chunk size out of range"));
@@ -184,7 +190,8 @@ pub fn split_and_encrypt<R: Read>(
     let mut total: u64 = 0;
     let mut chunk_index: u32 = 0;
 
-    let mut part_buf: Vec<u8> = Vec::new();
+    let mut part_hasher = blake3::Hasher::new();
+    let mut part_ciphertext_len: u64 = 0;
     let mut part_plain: u64 = 0;
     let mut part_first_chunk: u32 = 0;
     let mut part_chunks: u32 = 0;
@@ -206,8 +213,16 @@ pub fn split_and_encrypt<R: Read>(
             .checked_add(current.len() as u64)
             .ok_or(Error::Malformed("file too large"))?;
         let ciphertext = cipher.encrypt_chunk(chunk_index, is_last, &current);
-        part_buf.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
-        part_buf.extend_from_slice(&ciphertext);
+        let mut record = Vec::with_capacity(4 + ciphertext.len());
+        record.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
+        record.extend_from_slice(&ciphertext);
+        part_hasher.update(&record);
+        part_ciphertext_len += record.len() as u64;
+        sink(PartSinkEvent::Record {
+            part_index: u32::try_from(parts.len())
+                .map_err(|_| Error::Malformed("too many parts"))?,
+            bytes: &record,
+        })?;
         part_plain += current.len() as u64;
         part_chunks = part_chunks
             .checked_add(1)
@@ -220,14 +235,15 @@ pub fn split_and_encrypt<R: Read>(
             let meta = PartMeta {
                 index: u32::try_from(parts.len())
                     .map_err(|_| Error::Malformed("too many parts"))?,
-                ciphertext_len: part_buf.len() as u64,
-                blake3: *blake3::hash(&part_buf).as_bytes(),
+                ciphertext_len: part_ciphertext_len,
+                blake3: *part_hasher.finalize().as_bytes(),
                 first_chunk: part_first_chunk,
                 chunk_count: part_chunks,
             };
-            sink(&meta, &part_buf)?;
+            sink(PartSinkEvent::Finished(&meta))?;
             parts.push(meta);
-            part_buf = Vec::new();
+            part_hasher = blake3::Hasher::new();
+            part_ciphertext_len = 0;
             part_plain = 0;
             part_first_chunk = chunk_index;
             part_chunks = 0;
@@ -247,6 +263,32 @@ pub fn split_and_encrypt<R: Read>(
         nonce_prefix: cipher.prefix(),
         plaintext_blake3: *whole_hash.finalize().as_bytes(),
         parts,
+    })
+}
+
+/// Part ধরে sink এ দেওয়া রূপ, ছোট file আর test এর জন্য।
+/// Part পুরোটা RAM এ জমে, আসল upload streaming পথ নেবে।
+pub fn split_and_encrypt<R: Read>(
+    reader: R,
+    file_id: [u8; 16],
+    file_key: &FileKey,
+    part_size: u64,
+    chunk_size: usize,
+    mut sink: impl FnMut(&PartMeta, &[u8]) -> Result<()>,
+) -> Result<Manifest> {
+    let mut part_buf: Vec<u8> = Vec::new();
+    split_and_encrypt_streaming(reader, file_id, file_key, part_size, chunk_size, |event| {
+        match event {
+            PartSinkEvent::Record { bytes, .. } => {
+                part_buf.extend_from_slice(bytes);
+                Ok(())
+            }
+            PartSinkEvent::Finished(meta) => {
+                let result = sink(meta, &part_buf);
+                part_buf = Vec::new();
+                result
+            }
+        }
     })
 }
 
@@ -474,6 +516,46 @@ mod tests {
         )
         .unwrap();
         (manifest, parts, fk)
+    }
+
+    #[test]
+    fn streaming_records_reassemble_to_same_parts() {
+        // Streaming পথে record একটা করে আসে, জোড়া দিলে
+        // part এর byte আর hash manifest এর সাথে মিলবে।
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let fk = FileKey::generate();
+        let mut parts: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut finished = 0;
+        let manifest = split_and_encrypt_streaming(
+            Cursor::new(data.clone()),
+            [9u8; 16],
+            &fk,
+            1024,
+            256,
+            |event| match event {
+                PartSinkEvent::Record { part_index, bytes } => {
+                    assert!(bytes.len() <= 4 + 256 + TAG_LEN);
+                    parts
+                        .entry(part_index)
+                        .or_default()
+                        .extend_from_slice(bytes);
+                    Ok(())
+                }
+                PartSinkEvent::Finished(meta) => {
+                    finished += 1;
+                    let bytes = parts.get(&meta.index).unwrap();
+                    assert_eq!(bytes.len() as u64, meta.ciphertext_len);
+                    assert_eq!(*blake3::hash(bytes).as_bytes(), meta.blake3);
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(finished, manifest.parts.len());
+        assert!(manifest.parts.len() > 1);
+        let mut out = Vec::new();
+        reassemble_and_decrypt(&manifest, &fk, &parts, &mut out).unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]

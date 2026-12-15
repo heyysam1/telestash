@@ -41,7 +41,9 @@ pub fn check_duplicate(
     for file in index.files.values() {
         // অসম্পূর্ণ file (part হারানো) duplicate নয়: ওটা নামানো
         // যায় না, আবার তোলার পথ আটকে দিলে content ফিরত না।
-        if file.trashed || !file.missing_parts.is_empty() {
+        // খালি file ও duplicate নয়: সব খালি file এর hash এক,
+        // অথচ আলাদা নামে খালি file বানানো স্বাভাবিক কাজ।
+        if file.trashed || !file.missing_parts.is_empty() || total_plaintext_len == 0 {
             continue;
         }
         if &file.manifest.plaintext_blake3 == plaintext_blake3
@@ -158,6 +160,22 @@ impl VersionStore {
             .filter(|index| !addressed.contains(index))
             .collect();
         Some(restored)
+    }
+
+    /// বাদ দেওয়া file গুলো ছাড়া বাকি সব version এর part
+    /// ঠিকানা। Purge এর সময় অন্য file/version যেসব part
+    /// ব্যবহার করছে সেগুলো মোছা যাবে না, index এ না থাকা
+    /// file এর version ও বাদ যাবে না।
+    pub fn part_addresses_except(
+        &self,
+        except: &std::collections::BTreeSet<FileId>,
+    ) -> std::collections::BTreeSet<i64> {
+        self.versions
+            .iter()
+            .filter(|(file_id, _)| !except.contains(*file_id))
+            .flat_map(|(_, list)| list.iter())
+            .flat_map(|v| v.part_addresses.iter().map(|(_, m)| *m))
+            .collect()
     }
 
     /// File purge হলে তার সব পুরনো রূপের হিসাবও যাবে।
@@ -336,6 +354,16 @@ mod tests {
         assert_eq!(
             check_duplicate(&index, &ROOT_FOLDER_ID, "new.jpg", &[8; 32], 100),
             DuplicateDecision::Proceed
+        );
+        // খালি file: hash মিললেও আলাদা নামে চলবে, একই নামে
+        // হলে শুধু নামের সংঘর্ষ।
+        assert_eq!(
+            check_duplicate(&index, &ROOT_FOLDER_ID, "empty.txt", &[7; 32], 0),
+            DuplicateDecision::Proceed
+        );
+        assert_eq!(
+            check_duplicate(&index, &ROOT_FOLDER_ID, "photo.jpg", &[7; 32], 0),
+            DuplicateDecision::NameConflict { file_id: [1; 16] }
         );
         // Trash এ থাকলে duplicate নয়।
         index.trash_file(&[1; 16], 1000);
