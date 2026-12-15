@@ -807,7 +807,10 @@ pub fn serve<S: ContentStore, T: Read + Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // এই দুটো শুধু Unix socket test এ লাগে, Windows এ unused।
+    #[cfg(unix)]
     use crate::MemoryStore;
+    #[cfg(unix)]
     use td_core::index::DriveIndex;
 
     #[test]
