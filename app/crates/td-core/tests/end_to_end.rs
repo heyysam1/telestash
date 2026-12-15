@@ -474,7 +474,7 @@ fn caption_only_rebuild_when_snapshot_and_journal_are_gone() {
             message_id: message.message_id,
         })
         .collect();
-    let report = rebuild_from_captions(&dmk, &DRIVE_ID, &scanned);
+    let report = rebuild_from_captions(&dmk, &DRIVE_ID, &scanned, 1_700_000_000);
     assert!(report.incomplete_files.is_empty());
     let entry = &report.index.files[&file_id];
     assert_eq!(entry.name, "clip.mp4");
@@ -498,7 +498,7 @@ fn caption_only_rebuild_when_snapshot_and_journal_are_gone() {
             message_id: message.message_id,
         })
         .collect();
-    let report = rebuild_from_captions(&dmk, &DRIVE_ID, &scanned);
+    let report = rebuild_from_captions(&dmk, &DRIVE_ID, &scanned, 1_700_000_000);
     assert_eq!(report.incomplete_files, vec![file_id]);
     let entry = &report.index.files[&file_id];
     assert_eq!(entry.missing_parts, vec![1]);
