@@ -426,6 +426,60 @@ pub trait DriveBackend {
     fn flush(&mut self, _path: &str) -> Result<(), VfsError> {
         Ok(())
     }
+    /// App unlock করা আছে কিনা। Folder mount (Mac/Linux) lock
+    /// অবস্থায় আসল file এর বদলে notice file দেখায়, Windows
+    /// service এর app-off রূপের মতোই।
+    fn state(&mut self) -> AppState {
+        AppState::Ready
+    }
+}
+
+/// Shared backend: মূল app একই backend ধরে রাখে (lock এ staged
+/// plaintext মোছার জন্য), mount thread ও সেটাই ডাকে। Lock শুধু
+/// একটা ডাকের সময়।
+impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
+    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).lookup(path)
+    }
+    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).readdir(path)
+    }
+    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(path, offset, size)
+    }
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(path, offset, data)
+    }
+    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create(path, directory)
+    }
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path, directory)
+    }
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rename(from, to, replace)
+    }
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .truncate(path, size)
+    }
+    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).flush(path)
+    }
+    fn state(&mut self) -> AppState {
+        self.lock().unwrap_or_else(|e| e.into_inner()).state()
+    }
 }
 
 /// মূল app এর দিকে client। একবারে একটা ডাক, উত্তর না এলে
@@ -589,6 +643,9 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
             _ => Err(VfsError::Io),
         }
     }
+    fn state(&mut self) -> AppState {
+        self.state
+    }
 }
 
 /// মূল app না চললে বা lock থাকলে drive এর ভিতরটা। একটাই
@@ -679,6 +736,9 @@ impl DriveBackend for AppOffBackend {
     }
     fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
+    }
+    fn state(&mut self) -> AppState {
+        AppState::Locked
     }
 }
 

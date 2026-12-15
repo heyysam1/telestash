@@ -11,6 +11,8 @@ fn main() {
         eprintln!("ব্যবহার: td-mount <mountpoint>");
         std::process::exit(2);
     });
+    // Mac এ /dev/fuse নেই, macFUSE নিজের পথে mount করে।
+    #[cfg(target_os = "linux")]
     if !std::path::Path::new("/dev/fuse").exists() {
         eprintln!(
             "/dev/fuse নেই, এই system এ FUSE mount করা যাবে না। \
