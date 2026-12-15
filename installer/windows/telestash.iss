@@ -21,7 +21,7 @@
 ; Drive state: the letter and on/off state live in
 ; HKLM\SOFTWARE\TeleStash (DriveLetter, DriveEnabled), which the
 ; service reads at every start. Setup creates the key with
-; Authenticated Users modify rights so the app can change the
+; local Users modify rights so the app can change the
 ; letter from Settings without admin, and grants interactive
 ; users start/stop rights on the service itself (sc sdset).
 ; The key holds only DriveLetter/DriveEnabled and the service
@@ -97,7 +97,7 @@ Source: "winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Registry]
-; Drive state the service reads at start. Authenticated Users
+; Drive state the service reads at start. local Users
 ; get modify on this one key so Settings can change the letter
 ; or remove the drive without admin. The DriveLetter and
 ; DriveEnabled values themselves are written by
@@ -106,7 +106,7 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; [Registry] flag for that in the Inno Setup version CI uses,
 ; and a plain value entry here would overwrite on upgrade.)
 ; Uninstall deletes the whole key in CurUninstallStepChanged.
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: authusers-modify; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: users-modify; Flags: uninsdeletekey
 ; No HKLM DriveIcons grant: the icon/label live under the
 ; per-user HKCU DriveIcons key (Explorer reads it), so no
 ; signed-in user gets modify rights over every drive's icon.
@@ -140,6 +140,11 @@ Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowai
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+; Per-user HKCU icon/autostart cleanup must run as the
+; original user: the elevated uninstaller's HKCU may be a
+; different admin's hive. The app clears its own icon/label
+; (restoring backups) and Run entry, then exits.
+Filename: "{app}\TeleStash.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "UserCleanup"
 ; Backstop only; CurUninstallStepChanged already stopped and
 ; deleted the service before files go. Full {sys} path so a
 ; planted sc.exe earlier in PATH never runs as admin.
@@ -195,12 +200,18 @@ var
 begin
   Result := 'T';
   if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then
-    if Length(S) >= 1 then
+  begin
+    { Trim, then exact "X" or "X:" only, matching app/service
+      parsing: " X" is X everywhere, but "XYZ" must not
+      become X here while the service falls back to T. }
+    S := Trim(S);
+    if (Length(S) = 1) or ((Length(S) = 2) and (Copy(S, 2, 1) = ':')) then
     begin
       S := UpperCase(Copy(S, 1, 1));
       if (S >= 'A') and (S <= 'Z') then
         Result := S;
     end;
+  end;
 end;
 
 function ReadDriveEnabled: Boolean;
@@ -209,7 +220,7 @@ var
 begin
   Result := True;
   if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
-    if (S = '0') or (LowerCase(S) = 'false') then
+    if (Trim(S) = '0') or (LowerCase(Trim(S)) = 'false') then
       Result := False;
 end;
 
@@ -221,10 +232,26 @@ end;
 procedure EnsureDriveStateDefaults;
 var
   S: String;
+  Valid: Boolean;
 begin
-  if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then
+  Valid := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then
+  begin
+    S := Trim(S);
+    if (Length(S) = 1) or ((Length(S) = 2) and (Copy(S, 2, 1) = ':')) then
+      Valid := (UpperCase(Copy(S, 1, 1)) >= 'A') and
+        (UpperCase(Copy(S, 1, 1)) <= 'Z');
+  end;
+  if not Valid then
     RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T');
-  if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
+  Valid := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
+  begin
+    S := Trim(S);
+    Valid := (S = '0') or (S = '1') or (LowerCase(S) = 'true') or
+      (LowerCase(S) = 'false');
+  end;
+  if not Valid then
     RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
 end;
 
@@ -335,66 +362,12 @@ begin
     Log('Tele Stash service did not stop within 30 seconds.');
 end;
 
-{ Explorer drive icon/label for one letter, backing up any
-  custom icon/label already there (the app restores the backup
-  when the drive is removed or the letter moves). }
-procedure SetDriveIcon(const Letter: String);
-var
-  Key: String;
-  Existing: String;
-begin
-  Key := 'Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
-  if not RegValueExists(HKCU, Key, 'TeleStashBackupIcon') then
-    if RegQueryStringValue(HKCU, Key + '\DefaultIcon', '', Existing) then
-      if Pos('TeleStash.ico', Existing) = 0 then
-        RegWriteStringValue(HKCU, Key, 'TeleStashBackupIcon', Existing);
-  if not RegValueExists(HKCU, Key, 'TeleStashBackupLabel') then
-    if RegQueryStringValue(HKCU, Key + '\DefaultLabel', '', Existing) then
-      if Existing <> 'Tele Stash' then
-        RegWriteStringValue(HKCU, Key, 'TeleStashBackupLabel', Existing);
-  RegWriteStringValue(HKCU, Key + '\DefaultIcon', '',
-    ExpandConstant('{app}\TeleStash.ico'));
-  RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', 'Tele Stash');
-end;
-
-{ Remove our icon/label for one letter, restoring any backup.
-  Another program's icon/label is left alone. }
-procedure ClearDriveIcon(const Letter: String);
-var
-  Key: String;
-  Icon: String;
-  LabelText: String;
-  BackupIcon: String;
-  BackupLabel: String;
-  IconOurs: Boolean;
-  LabelOurs: Boolean;
-  HasBackupIcon: Boolean;
-  HasBackupLabel: Boolean;
-begin
-  Key := 'Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
-  IconOurs := RegQueryStringValue(HKCU, Key + '\DefaultIcon', '', Icon) and
-    (Pos('TeleStash.ico', Icon) > 0);
-  LabelOurs := RegQueryStringValue(HKCU, Key + '\DefaultLabel', '', LabelText) and
-    (LabelText = 'Tele Stash');
-  if not (IconOurs or LabelOurs) then
-    Exit;
-  HasBackupIcon := RegQueryStringValue(HKCU, Key, 'TeleStashBackupIcon', BackupIcon);
-  HasBackupLabel := RegQueryStringValue(HKCU, Key, 'TeleStashBackupLabel', BackupLabel);
-  { Delete only our subkeys/values: other values another
-    program put under this letter key must survive. }
-  RegDeleteKeyIncludingSubkeys(HKCU, Key + '\DefaultIcon');
-  RegDeleteKeyIncludingSubkeys(HKCU, Key + '\DefaultLabel');
-  RegDeleteValue(HKCU, Key, 'TeleStashBackupIcon');
-  RegDeleteValue(HKCU, Key, 'TeleStashBackupLabel');
-  if IconOurs and HasBackupIcon then
-    RegWriteStringValue(HKCU, Key + '\DefaultIcon', '', BackupIcon)
-  else if not IconOurs and (Icon <> '') then
-    RegWriteStringValue(HKCU, Key + '\DefaultIcon', '', Icon);
-  if LabelOurs and HasBackupLabel then
-    RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', BackupLabel)
-  else if not LabelOurs and (LabelText <> '') then
-    RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', LabelText);
-end;
+{ Explorer drive icon/label live in per-user HKCU and are
+  owned by the app running as that user (set on startup and
+  on drive add/letter change, cleared by --uninstall-cleanup
+  as the original user). The elevated installer never writes
+  HKCU: with different admin credentials that would be the
+  admin's hive, not the user's. }
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
@@ -536,13 +509,8 @@ begin
     EnsureDriveStateDefaults;
     InstallWinFsp;
     InstallService;
-    Letter := ReadDriveLetter;
-    if ReadDriveEnabled then
-      SetDriveIcon(Letter);
-    { Old installers hard-coded the icon on T:; if the letter
-      has since moved, clear our leftover icon there. }
-    if Letter <> 'T' then
-      ClearDriveIcon('T');
+    { Icon/label: the app sets them in the user's HKCU when
+      it first opens (postinstall, original user). }
     { Reinstall with "Start with Windows" unticked must turn the
       old Run entry off, not leave it behind. }
     if not WizardIsTaskSelected('startup') then
@@ -567,7 +535,7 @@ begin
 end;
 
 { The elevated uninstaller never trusts a registry path for
-  deletion: HKLM\SOFTWARE\TeleStash is writable by authenticated
+  deletion: HKLM\SOFTWARE\TeleStash is writable by local
   users, so a planted StateDir value could point the admin
   uninstaller at another user's folder. Only this user's own
   profile folder is offered, with the exact path in the prompt,
@@ -611,17 +579,10 @@ begin
         MsgBox('The Tele Stash drive service could not be removed.' + #13#10 +
           'Please restart Windows and uninstall again.', mbError, MB_OK);
     end;
-    { Remove the Explorer drive icon/label for the letter that
-      is actually in use (not always T:), restoring any backup,
-      and clear our old hard-coded T: icon if the letter moved. }
-    ClearDriveIcon(Letter);
-    if Letter <> 'T' then
-      ClearDriveIcon('T');
-    { Drive state and the per-user autostart entry the app may
-      have written; the HKLM Run entry goes via uninsdeletevalue. }
+    { Per-user icon/autostart already cleared by the app as
+      the original user ([UninstallRun] --uninstall-cleanup);
+      the elevated uninstaller does not touch HKCU. }
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
-    RegDeleteValue(HKCU,
-      'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
     { Ask before deleting the cache, never silently. In a silent
       uninstall MsgBox would return the default Yes, so skip the
       questions and keep the data. Channel data is never touched. }
