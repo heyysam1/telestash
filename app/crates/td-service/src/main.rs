@@ -144,7 +144,7 @@ mod win_service {
             } else {
                 0
             },
-            dwWaitHint: if pending { 10_000 } else { 0 },
+            dwWaitHint: if pending { 30_000 } else { 0 },
         };
         let handle = STATUS_HANDLE.load(Ordering::SeqCst) as SERVICE_STATUS_HANDLE;
         if !handle.is_null() {
@@ -179,14 +179,48 @@ mod win_service {
         let mount_point = super::registry::drive_letter()
             .or_else(|| MOUNT_POINT.get().cloned())
             .unwrap_or_else(|| "T:".to_string());
+        // Registry তে system drive এর letter বসানো থাকলে
+        // mount চেষ্টাই নয় (AU modify থাকা key থেকে কেউ C:
+        // বসিয়ে দিলেও আসল drive এর ওপর বসবে না)।
+        let system_letter = std::env::var("SystemDrive")
+            .ok()
+            .and_then(|v| v.chars().next())
+            .map(|c| c.to_ascii_uppercase());
+        if system_letter.is_some_and(|c| mount_point.starts_with(c)) {
+            report_exit(SERVICE_STOPPED, 1);
+            return;
+        }
         let host = td_mount::win::mount_drive(&mount_point);
         match host {
-            Ok(_host) => {
+            Ok(host) => {
                 report(SERVICE_RUNNING);
                 while !STOP.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                drop(_host);
+                // Host drop WinFsp dispatcher থামায়; app আটকে
+                // থাকলে IPC ডাকও আটকে থাকতে পারে, তখন drop
+                // অনির্দিষ্টকাল ঝুলত আর shutdown আটকে যেত।
+                // আলাদা thread এ drop, checkpoint দিয়ে অপেক্ষা,
+                // 20 second পেরোলে নিজে exit।
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(host);
+                    let _ = tx.send(());
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok(()) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            report(SERVICE_STOP_PENDING);
+                            if std::time::Instant::now() >= deadline {
+                                report(SERVICE_STOPPED);
+                                std::process::exit(0);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 report(SERVICE_STOPPED);
             }
             // Mount ব্যর্থ হলে exit code শূন্য নয়। Installer
