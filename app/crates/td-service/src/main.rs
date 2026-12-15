@@ -115,6 +115,12 @@ mod win_service {
     };
 
     static STOP: AtomicBool = AtomicBool::new(false);
+    /// Windows shutdown থেকে stop এসেছে কিনা। Shutdown এ SCM
+    /// checkpoint/wait hint দিয়ে সময় বাড়ে না, Windows
+    /// অল্প কয়েক second পর process মেরে দেয়, তাই host
+    /// drop এর অপেক্ষাও সেখানে ছোট হতে হয়, নইলে মাঝপথে
+    /// kill হয়ে unmount আধা থাকে আর shutdown ও আটকায়।
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     static STATUS_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
     static MOUNT_POINT: OnceLock<String> = OnceLock::new();
@@ -132,7 +138,10 @@ mod win_service {
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
-            dwControlsAccepted: if state == SERVICE_RUNNING {
+            // Start pending অবস্থাতেও stop/shutdown নেওয়া হয়:
+            // mount আটকে থাকলে SCM যেন অন্তত stop পাঠাতে
+            // পারে, RUNNING হওয়ার অপেক্ষায় বসে না থাকে।
+            dwControlsAccepted: if state == SERVICE_RUNNING || state == SERVICE_START_PENDING {
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
             } else {
                 0
@@ -144,7 +153,13 @@ mod win_service {
             } else {
                 0
             },
-            dwWaitHint: if pending { 30_000 } else { 0 },
+            dwWaitHint: if !pending {
+                0
+            } else if SHUTDOWN.load(Ordering::SeqCst) {
+                4_000
+            } else {
+                30_000
+            },
         };
         let handle = STATUS_HANDLE.load(Ordering::SeqCst) as SERVICE_STATUS_HANDLE;
         if !handle.is_null() {
@@ -154,8 +169,11 @@ mod win_service {
 
     unsafe extern "system" fn control_handler(control: u32) {
         if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
-            report(SERVICE_STOP_PENDING);
+            if control == SERVICE_CONTROL_SHUTDOWN {
+                SHUTDOWN.store(true, Ordering::SeqCst);
+            }
             STOP.store(true, Ordering::SeqCst);
+            report(SERVICE_STOP_PENDING);
         }
     }
 
@@ -163,7 +181,11 @@ mod win_service {
         let name = wide("TeleStashService");
         let handle = RegisterServiceCtrlHandlerW(name.as_ptr(), Some(control_handler));
         if handle.is_null() {
-            return;
+            // Handler ছাড়া STOPPED report করা যায় না; চুপচাপ
+            // ফিরলে process exit code 0 নিয়ে শেষ হতো আর SCM
+            // ভাবত পরিষ্কার বন্ধ, recovery ও চলত না। Non-zero
+            // exit এ failureflag recovery restart চালায়।
+            std::process::exit(1);
         }
         STATUS_HANDLE.store(handle as _, Ordering::SeqCst);
         report(SERVICE_START_PENDING);
@@ -193,7 +215,13 @@ mod win_service {
         let host = td_mount::win::mount_drive(&mount_point);
         match host {
             Ok(host) => {
-                report(SERVICE_RUNNING);
+                // Mount চলার মাঝেই stop/shutdown এসে থাকলে
+                // RUNNING report নয়, সরাসরি বন্ধের পথে।
+                if STOP.load(Ordering::SeqCst) {
+                    report(SERVICE_STOP_PENDING);
+                } else {
+                    report(SERVICE_RUNNING);
+                }
                 while !STOP.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -201,15 +229,24 @@ mod win_service {
                 // থাকলে IPC ডাকও আটকে থাকতে পারে, তখন drop
                 // অনির্দিষ্টকাল ঝুলত আর shutdown আটকে যেত।
                 // আলাদা thread এ drop, checkpoint দিয়ে অপেক্ষা,
-                // 20 second পেরোলে নিজে exit।
+                // deadline পেরোলে নিজে exit। সাধারণ stop এ
+                // 20 second, কিন্তু Windows shutdown এ মাত্র
+                // 3 second: ওখানে Windows নিজেই অল্প সময়ে
+                // process মেরে দেয়, তার আগেই STOPPED report
+                // করে পরিষ্কার exit করতে হয়।
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     drop(host);
                     let _ = tx.send(());
                 });
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let wait = if SHUTDOWN.load(Ordering::SeqCst) {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_secs(20)
+                };
+                let deadline = std::time::Instant::now() + wait;
                 loop {
-                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                         Ok(()) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             report(SERVICE_STOP_PENDING);
