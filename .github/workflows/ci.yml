@@ -34,6 +34,46 @@ jobs:
         working-directory: app
         run: cargo test --workspace --locked
 
+  macos-build:
+    name: macOS build and test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: macFUSE
+        # Folder mount runs through macFUSE; fuser's build script
+        # probes it with pkg-config, so it must be installed first.
+        # No paid Apple signing: the binary is unsigned and first
+        # launch needs the user's Gatekeeper permission.
+        run: |
+          brew install pkgconf
+          brew install --cask macfuse
+          pkg-config --modversion fuse || \
+            export PKG_CONFIG_PATH="/Library/Filesystems/macfuse.fs/Contents/Resources/pkgconfig:/usr/local/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:$PKG_CONFIG_PATH"
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          pkg-config --modversion fuse
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Format and clippy
+        working-directory: app
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        working-directory: app
+        run: cargo test --workspace --locked
+      - name: Build app
+        working-directory: app
+        run: cargo build --release --locked -p td-app
+      - name: Upload macOS binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: telestash-macos-binaries
+          path: app/target/release/td-app
+          if-no-files-found: error
+
+
   windows-build:
     name: Windows build, test and installer
     runs-on: windows-latest
