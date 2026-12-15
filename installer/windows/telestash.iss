@@ -577,8 +577,8 @@ begin
     { Drive state and the per-user autostart entry the app may
       have written; the HKLM Run entry goes via uninsdeletevalue. }
     { State folder of the user who ran the app, recorded by the
-      app itself. {userprofile} here can be an admin profile
-      when uninstall is elevated, which is the wrong folder. }
+      app itself. The profile constant here can be an admin
+      profile when uninstall is elevated, the wrong folder. }
     if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash',
         'StateDir', RecordedStateDir) then
       RecordedStateDir := '';
