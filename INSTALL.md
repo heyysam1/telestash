@@ -56,8 +56,9 @@ No drive letter on a Mac: Tele Stash mounts as a folder,
 is running. Quitting the app unmounts the folder; locking it
 leaves only a notice file inside. Remove or add it back from
 Settings, **Remove drive**. If `~/TeleStash` already holds
-your own files, the app refuses to mount over them; move them
-first.
+your own files, the app never mounts over them; it uses the
+next free name instead, such as `~/TeleStash-2`, and shows
+the folder it picked in the app status.
 
 1. Install [macFUSE](https://macfuse.github.io/) and a recent
    macOS. The first time, allow macFUSE in System Settings,
