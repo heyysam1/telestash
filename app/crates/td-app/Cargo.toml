@@ -8,6 +8,7 @@ description = "Tele Stash desktop app (Slint UI, tray, upload/download engine)"
 
 [dependencies]
 td-core = { path = "../td-core" }
+td-mount = { path = "../td-mount" }
 thiserror.workspace = true
 # Software renderer on purpose: no GPU stack, lower idle RAM.
 # Default features off, otherwise FemtoVG (GPU) comes in.
@@ -46,3 +47,14 @@ slint-build = "1"
 # Embed the app icon into the Windows .exe (taskbar / shortcut).
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+
+# Named pipe server for the T: drive service, Windows only.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+] }
