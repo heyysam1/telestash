@@ -70,11 +70,24 @@ pub fn validate_name(name: &str) -> Result<()> {
         return bad();
     }
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    // Windows COM¹/LPT² জাতীয় superscript রূপও reserved ধরে,
+    // আর CONIN$/CONOUT$ ও।
+    let stem_norm: String = stem
+        .chars()
+        .map(|c| match c {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            _ => c,
+        })
+        .collect();
+    if matches!(
+        stem_norm.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem_norm.len() == 4
+        && (stem_norm.starts_with("COM") || stem_norm.starts_with("LPT"))
+        && stem_norm.as_bytes()[3].is_ascii_digit()
+        && stem_norm.as_bytes()[3] != b'0')
     {
         return bad();
     }
@@ -171,6 +184,10 @@ pub struct DriveIndex {
     /// দেখা সবচেয়ে বড় Lamport মান। পরের local record এর
     /// lamport এটা + 1।
     pub journal_lamport: u64,
+    /// Purge শুরু হয়েছে কিন্তু শেষ হয়নি এমন file। Entry
+    /// তালিকায় থাকে (part ঠিকানা সহ), যাতে crash/snapshot
+    /// এর পরও বাকি part মোছা যায় আর restore না হয়।
+    pub purging: BTreeSet<FileId>,
 }
 
 impl Default for DriveIndex {
@@ -201,6 +218,7 @@ impl DriveIndex {
             applied_journal: BTreeSet::new(),
             journal_seen: BTreeMap::new(),
             journal_lamport: 0,
+            purging: BTreeSet::new(),
         }
     }
 
@@ -986,6 +1004,7 @@ impl DriveIndex {
         // আটকে থাকত। Caption rebuild এর অজানা সময় engine load
         // এর সময় বসিয়ে দেয়, journal এ অজানা সময় আসবে না।
         if validate_name(&entry.name).is_err()
+            || entry.revision == 0
             || !file_entry_structure_ok(entry)
             || entry.trashed != entry.trashed_unix.is_some()
         {
@@ -1016,6 +1035,7 @@ impl DriveIndex {
         match &env.record {
             JournalRecord::FolderCreated { entry } => {
                 if entry.id == ROOT_FOLDER_ID
+                    || entry.revision == 0
                     || validate_name(&entry.name).is_err()
                     || entry.parent.is_none()
                     || entry.parent == Some(entry.id)
@@ -1313,7 +1333,7 @@ impl DriveIndex {
                         .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
                     (file.folder, file.name.clone(), file.trashed)
                 };
-                if !was_trashed {
+                if !was_trashed || self.purging.contains(id) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 match self.folders.get(&folder) {
@@ -1341,25 +1361,42 @@ impl DriveIndex {
                 file.revision = file.revision.saturating_add(1);
                 Ok(())
             }
-            JournalRecord::FilePurgeStarted { id, base_revision }
-            | JournalRecord::FilePurged { id, base_revision } => {
+            JournalRecord::FilePurgeStarted { id, base_revision } => {
                 match self.files.get(id) {
-                    None => Ok(()), // আগেই মোছা, আবার এলে ক্ষতি নেই
+                    None => Ok(()),
                     Some(file) if file.revision != *base_revision => {
                         Err(conflict(ConflictKind::RevisionMismatch {
                             expected: *base_revision,
                             got: file.revision,
                         }))
                     }
-                    // জীবন্ত file purge নয়: grace period এর
-                    // tombstone ছাড়া আসল মোছা journal এ আসবে না।
                     Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
                     Some(_) => {
-                        self.files.remove(id);
+                        // Entry ফেলা হয় না: part ঠিকানা থাকলে
+                        // crash এর পর বাকি মোছা শেষ করা যায়।
+                        self.purging.insert(*id);
                         Ok(())
                     }
                 }
             }
+            JournalRecord::FilePurged { id, base_revision } => match self.files.get(id) {
+                None => {
+                    self.purging.remove(id);
+                    Ok(())
+                }
+                Some(file) if file.revision != *base_revision => {
+                    Err(conflict(ConflictKind::RevisionMismatch {
+                        expected: *base_revision,
+                        got: file.revision,
+                    }))
+                }
+                Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
+                Some(_) => {
+                    self.files.remove(id);
+                    self.purging.remove(id);
+                    Ok(())
+                }
+            },
             // Device ঘটনা তালিকা বদলায় না, engine journal পড়ে
             // device registry তে প্রয়োগ করে।
             JournalRecord::DeviceSeen { .. }
@@ -1781,13 +1818,18 @@ pub fn make_snapshot(
         plain.varint(*seen);
     }
     plain.varint(index.journal_lamport);
+    // Version 4: purge চলমান file এর তালিকা।
+    plain.varint(index.purging.len() as u64);
+    for id in &index.purging {
+        plain.fixed(id);
+    }
     // Header আগে বানিয়ে AAD তে বাঁধা হয় (version 2)। আগের
     // version এ header শুধু unkeyed hash দিয়ে ছিল, যে কেউ
     // sequence/journal_sequence/descriptor বদলে hash আবার
     // হিসাব করে বসাতে পারত।
     let mut header = Writer::new();
     header.fixed(SNAPSHOT_MAGIC);
-    header.u8(3);
+    header.u8(4);
     header.fixed(&drive_id);
     header.varint(sequence);
     header.varint(index.last_journal_sequence);
@@ -1809,7 +1851,7 @@ pub fn make_snapshot(
             sequence,
             previous_hash,
             hash,
-            version: 3,
+            version: 4,
         },
         blob.0,
     )
@@ -1844,7 +1886,7 @@ pub fn read_snapshot(
     // বসালে পরের journal record গুলো প্রয়োগ হওয়া বলে ধরে
     // পুরনো অবস্থায় ফিরিয়ে নেওয়া যেত। V1 ই একমাত্র snapshot
     // থাকলে caption+journal rebuild পথ আছে, সেটাই নিরাপদ।
-    if !(2..=3).contains(&version) {
+    if !(2..=4).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
     let drive_id = r.array()?;
@@ -1913,6 +1955,15 @@ pub fn read_snapshot(
             }
         }
         index.journal_lamport = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+        if version >= 4 {
+            let purging_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+            for _ in 0..purging_count {
+                let id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
+                if !index.purging.insert(id) {
+                    return Err(Error::SnapshotCorrupt);
+                }
+            }
+        }
     }
     pr.finish().map_err(|_| Error::SnapshotCorrupt)?;
     // গঠন যাচাই: duplicate id চুপচাপ overwrite হবে না, root
@@ -2026,7 +2077,7 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let version = r.u8().ok()?;
-    if !(1..=3).contains(&version) {
+    if !(1..=4).contains(&version) {
         return None;
     }
     let _drive_id = r.array::<16>().ok()?;
@@ -2195,6 +2246,9 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     let file_id = r.array()?;
     let folder_id = r.array()?;
     let revision = r.varint()?;
+    if revision == 0 {
+        return Err(Error::Malformed("caption revision 0"));
+    }
     let name = if r.bool()? {
         Some(r.string(MAX_CAPTION_NAME_BYTES)?)
     } else {
@@ -3035,7 +3089,7 @@ mod tests {
         index.journal_mark_applied(&[11u8; 16], 1);
         index.journal_mark_seen(&[11u8; 16], 5);
         let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc");
-        assert_eq!(meta.version, 3);
+        assert_eq!(meta.version, 4);
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, index);
         assert_eq!(extract_snapshot_descriptor(&blob).unwrap(), b"desc");
@@ -3389,7 +3443,7 @@ mod tests {
     fn snapshot_header_tampering_is_detected() {
         let dmk = MasterKey::generate();
         let (_meta, blob) = make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d");
-        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 3);
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 4);
         // Header এর sequence বদলে trailer hash আবার হিসাব করে
         // বসালেও AEAD AAD মিলবে না।
         let mut forged = blob.clone();
