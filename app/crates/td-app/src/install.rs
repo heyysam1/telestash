@@ -167,7 +167,51 @@ impl DriveStateStore for SystemDriveStateStore {
 /// (admin হিসেবে চলতে পারে, {userprofile} তখন admin এর)
 /// আসল user এর folder টাই খুঁজে পায়। ব্যর্থ হলে চুপ: এটা
 /// শুধু uninstall এর সুবিধা, app চলা আটকাবে না।
+/// Uninstall এ মোছার জন্য state folder এর কড়া রূপ:
+/// X:\Users\<একটা নাম>\.telegram-drive ছাড়া কিছু নয়।
+/// Registry key authenticated user রা বদলাতে পারে, তাই
+/// elevated uninstaller যেকোনো পথ মুছবে না।
+pub fn valid_state_dir(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() < 24
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+        || path.contains('/')
+    {
+        return false;
+    }
+    let rest = &path[3..];
+    let mut parts = rest.split('\\');
+    let Some(users) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    let Some(leaf) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some()
+        || !users.eq_ignore_ascii_case("Users")
+        || leaf != ".telegram-drive"
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    true
+}
+
 pub fn record_state_dir(dir: &std::path::Path) {
+    if !valid_state_dir(&dir.to_string_lossy()) {
+        return;
+    }
     #[cfg(windows)]
     {
         let _ = run_reg(&[
@@ -1263,5 +1307,22 @@ mod tests {
         assert!(plan.remove_program_files);
         assert!(plan.ask_before_clearing_cache);
         assert!(!plan.touch_channel_data, "channel এর data ছোঁয়া যাবে না");
+    }
+
+    #[test]
+    fn state_dir_shape_is_strict() {
+        assert!(valid_state_dir(r"C:\Users\sami\.telegram-drive"));
+        assert!(valid_state_dir(r"D:\users\A B\.telegram-drive"));
+        for bad in [
+            r"C:\Windows\.telegram-drive",
+            r"C:\Users\sami\evil\.telegram-drive",
+            r"C:\Users\..\.telegram-drive",
+            r"C:\Users\sami\.telegram-drive\extra",
+            "C:/Users/sami/.telegram-drive",
+            r"\\server\share\.telegram-drive",
+            r"C:\Users\\.telegram-drive",
+        ] {
+            assert!(!valid_state_dir(bad), "{bad}");
+        }
     }
 }

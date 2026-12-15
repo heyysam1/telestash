@@ -137,6 +137,14 @@ impl<T: ChannelTransport> MountBackend<T> {
         for (_, staged) in self.staged.drain() {
             let _ = std::fs::remove_file(&staged.path);
         }
+        // Map এ নেই এমন stage-* file ও (আগের crash এর) যাবে।
+        if let Ok(entries) = std::fs::read_dir(&self.staging_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("stage-") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     fn ensure_ready(&self) -> Result<(), VfsError> {
@@ -1120,11 +1128,37 @@ pub fn serve_stream<T: ChannelTransport, S: Read + Write>(
     }
 }
 
+/// Shared backend রূপ: lock শুধু একটা request এর সময়, পুরো
+/// connection জুড়ে নয়। নইলে একটা খোলা connection backend
+/// ধরে রেখে lock এর সময় staged plaintext মোছা আটকে দিত।
+pub fn serve_stream_shared<T: ChannelTransport, S: Read + Write>(
+    backend: &Arc<Mutex<MountBackend<T>>>,
+    stream: &mut S,
+) -> io::Result<()> {
+    loop {
+        let payload = match read_frame(stream) {
+            Ok(payload) => payload,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let req = decode_request(&payload)?;
+        let resp = {
+            let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+            handle(&mut guard, &req)
+        };
+        write_frame(stream, &encode_response(&resp))?;
+    }
+}
+
 fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> Response {
     if let Request::Hello { .. } = req {
+        let state = backend.state();
+        if state == AppState::Locked {
+            backend.clear_staged();
+        }
         return Response::Hello {
             version: PROTOCOL_VERSION,
-            state: backend.state(),
+            state,
         };
     }
     if backend.state() == AppState::Locked {
@@ -1180,7 +1214,7 @@ fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> 
 pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     engine: Arc<Mutex<Engine<T>>>,
     staging_dir: PathBuf,
-) {
+) -> Arc<Mutex<MountBackend<T>>> {
     // একটাই pipe instance থাকলে একটা idle/ভুয়া connection
     // service কে চিরদিন আটকে রাখত। এখন একাধিক instance,
     // প্রতিটা নিজের thread এ; backend একটাই, Mutex দিয়ে
@@ -1189,7 +1223,9 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     // বানানো হয়, যাতে অন্য process আগে থেকে pipe দখল করে
     // থাকলে সেটা ধরা পড়ে আর আমরা তার পেছনে লুকাই না।
     let backend = Arc::new(Mutex::new(MountBackend::new(engine, staging_dir)));
+    let server_backend = backend.clone();
     std::thread::spawn(move || {
+        let backend = server_backend;
         let mut first = true;
         loop {
             match accept_pipe(first) {
@@ -1197,8 +1233,7 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
                     first = false;
                     let backend = backend.clone();
                     std::thread::spawn(move || {
-                        let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = serve_stream(&mut guard, &mut stream);
+                        let _ = serve_stream_shared(&backend, &mut stream);
                     });
                 }
                 Err(_) => {
@@ -1209,6 +1244,7 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
             }
         }
     });
+    backend
 }
 
 #[cfg(windows)]

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use slint::ComponentHandle;
 use td_app::engine::{
     format_bytes, now_unix, state_dir, AdminPreset, AdminRef, ChannelRef, ChannelTransport, Engine,
-    EngineError, KeyringSessionStore, LoginStep, Result, ScannedMessage, Settings, SetupState,
-    UnavailableTransport,
+    EngineError, KeyringSessionStore, LoginStep, QueueStep, Result, ScannedMessage, Settings,
+    SetupState, UnavailableTransport,
 };
 use td_app::telegram::{GrammersTransport, RateLimits, TelegramConfig};
 use td_core::activity::ActivityFilter;
@@ -102,7 +102,7 @@ impl ChannelTransport for AppTransport {
     fn self_user_id(&mut self) -> Result<Option<i64>> {
         delegate!(self, self_user_id())
     }
-    fn delete_messages(&mut self, c: i64, ids: &[i64]) -> Result<()> {
+    fn delete_messages(&mut self, c: i64, ids: &[i64]) -> Result<usize> {
         delegate!(self, delete_messages(c, ids))
     }
 }
@@ -651,14 +651,44 @@ fn spawn_upload_worker(
             }
         }
         loop {
+            // Part পাঠানোর সময় engine lock ধরা থাকে না: বড়
+            // part এর সময় UI আর Explorer আটকাবে না। শুধু
+            // transport lock ধরা থাকে, transport দরকার এমন
+            // কাজ তখন অপেক্ষা করবে।
             let more = {
-                let mut engine = engine.lock().unwrap();
-                match engine.run_queue_step(now_unix()) {
-                    Ok(more) => {
-                        let _ = engine.save_local_state(&dir);
-                        more
+                let prepared = {
+                    let mut engine = engine.lock().unwrap();
+                    match engine.prepare_queue_step(now_unix()) {
+                        Ok(step) => {
+                            let _ = engine.save_local_state(&dir);
+                            Some((step, engine.transport_handle()))
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => false,
+                };
+                match prepared {
+                    Some((QueueStep::Idle, _)) => false,
+                    Some((QueueStep::Progressed, _)) => true,
+                    Some((QueueStep::Upload(upload), transport)) => {
+                        let result = {
+                            let mut transport = transport.lock().unwrap_or_else(|e| e.into_inner());
+                            transport.upload_part_file(
+                                upload.channel_id,
+                                &upload.opaque_name,
+                                &upload.path,
+                                &upload.caption,
+                            )
+                        };
+                        let mut engine = engine.lock().unwrap();
+                        match engine.commit_upload(&upload, result, now_unix()) {
+                            Ok(more) => {
+                                let _ = engine.save_local_state(&dir);
+                                more
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
                 }
             };
             let weak2 = weak.clone();
@@ -677,6 +707,13 @@ fn spawn_upload_worker(
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     });
+}
+
+/// Lock/quit/startup এ plaintext মোছা: mount staging আর
+/// activity.log (নামসহ log, শুধু দেখার জন্য বানানো হয়)।
+fn clear_plaintext(dir: &std::path::Path) {
+    sweep_staging(&dir.join("mount-staging"));
+    let _ = std::fs::remove_file(dir.join("activity.log"));
 }
 
 /// Mount staging এর পড়ে থাকা stage-* plaintext মোছা।
@@ -717,7 +754,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // থাকলে শুরুতেই মোছা: lock/quit এর পরিষ্কার crash এ
     // চলেনি। Staging সম্পাদনা তখন এমনিতেই queue তে যায়নি।
     let _ = engine.clear_cache();
-    sweep_staging(&dir.join("mount-staging"));
+    clear_plaintext(&dir);
     // Drive letter/enabled এর আসল জায়গা registry, service
     // ওখান থেকেই mount করে। Settings তার সাথে মিলিয়ে নেওয়া,
     // যাতে পর্দায় যেটা দেখায় সেটাই Explorer এ থাকে।
@@ -745,7 +782,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     if td_app::install::connection_is_metered() == Some(true) {
         engine.queue.metered_pause = true;
     }
-    engine.transport.set_rate_limits(
+    engine.transport().set_rate_limits(
         engine.settings.upload_limit_kbps,
         engine.settings.download_limit_kbps,
     );
@@ -804,7 +841,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // Drive এর service এই pipe দিয়ে file চায়। Lock থাকলে
     // backend নিজেই ReadOnly বলে, তাই সবসময় চালু থাকা নিরাপদ।
     #[cfg(windows)]
-    td_app::mount_backend::spawn_pipe_server(engine.clone(), dir.join("mount-staging"));
+    let mount_backend =
+        td_app::mount_backend::spawn_pipe_server(engine.clone(), dir.join("mount-staging"));
     let worker_running = Arc::new(AtomicBool::new(false));
     let window = MainWindow::new()?;
     window.set_page(page_for_state(&engine.lock().unwrap().state).into());
@@ -823,6 +861,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         let worker = worker_running.clone();
         let last_activity = last_activity.clone();
+        #[cfg(windows)]
+        let mount_backend = mount_backend.clone();
         std::thread::spawn(move || {
             let mut tick = 0u64;
             loop {
@@ -849,6 +889,16 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             }
                         }
                     }
+                    // Worker transient error এ থেমে গেলে বা retry
+                    // সময় এলে timer ই আবার চালাবে, ব্যবহারকারীর
+                    // ছোঁয়ার অপেক্ষা নয়।
+                    if engine.is_unlocked()
+                        && engine.queue.has_unfinished_work()
+                        && !engine.queue.paused_all
+                        && !engine.queue.metered_pause
+                    {
+                        queued = true;
+                    }
                     if engine.is_unlocked() {
                         let timeout = engine.settings.lock_timeout_min;
                         if timeout > 0
@@ -874,6 +924,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     }
                 }
                 if locked_now {
+                    // Engine lock ছাড়া অবস্থায় staged plaintext
+                    // মোছা, backend এর map সহ।
+                    #[cfg(windows)]
+                    mount_backend
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_staged();
+                    clear_plaintext(&dir);
                     let weak2 = weak.clone();
                     let engine2 = engine.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -910,6 +968,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let mut purge_armed = false;
     let mut logo_pending_existing: Option<bool> = None;
     let activity = last_activity.clone();
+    #[cfg(windows)]
+    let mount_backend_action = mount_backend.clone();
     window.on_action(move |action| {
         activity.store(now_unix(), Ordering::SeqCst);
         let Some(window) = weak.upgrade() else { return };
@@ -1124,6 +1184,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let _ = engine.save_local_state(&dir2);
         refresh(&window, &engine, &status);
         drop(engine);
+        if action.as_str() == "lock" {
+            #[cfg(windows)]
+            mount_backend_action
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_staged();
+            clear_plaintext(&dir2);
+        }
         if matches!(action.as_str(), "resume-queue" | "sync-now" | "sync-on") {
             spawn_upload_worker(&eng, &dir2, window.as_weak(), &worker);
         }
@@ -1259,20 +1327,32 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let eng = engine.clone();
         let dir2 = dir.clone();
         let weak = window.as_weak();
+        #[cfg(windows)]
+        let mount_backend = mount_backend.clone();
         tray.on_lock_drive(move || {
-            let mut engine = eng.lock().unwrap();
-            engine.lock();
-            let _ = engine.save_local_state(&dir2);
-            if let Some(window) = weak.upgrade() {
-                window.set_page("lock".into());
-                refresh(&window, &engine, "");
-                let _ = window.show();
+            {
+                let mut engine = eng.lock().unwrap();
+                engine.lock();
+                let _ = engine.save_local_state(&dir2);
+                if let Some(window) = weak.upgrade() {
+                    window.set_page("lock".into());
+                    refresh(&window, &engine, "");
+                    let _ = window.show();
+                }
             }
+            #[cfg(windows)]
+            mount_backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_staged();
+            clear_plaintext(&dir2);
         });
     }
     {
         let eng = engine.clone();
         let dir2 = dir.clone();
+        #[cfg(windows)]
+        let mount_backend = mount_backend.clone();
         tray.on_quit_app(move || {
             let mut engine = eng.lock().unwrap();
             let _ = engine.save_local_state(&dir2);
@@ -1280,9 +1360,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             // বন্ধ নয়: cache মোছা, session DPAPI মোড়ানো
             // (Windows) shutdown এ (H5)।
             let _ = engine.clear_cache();
-            sweep_staging(&dir2.join("mount-staging"));
-            let _ = engine.transport.shutdown();
+            let _ = engine.transport().shutdown();
             drop(engine);
+            #[cfg(windows)]
+            mount_backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_staged();
+            clear_plaintext(&dir2);
             let _ = slint::quit_event_loop();
         });
     }
