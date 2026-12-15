@@ -131,7 +131,20 @@ pub struct WrappedKey {
     pub kdf: KdfParams,
 }
 
-const WRAP_AAD: &[u8] = b"telegram-drive/wrapped-master-key/v1";
+const WRAP_AAD_V1: &[u8] = b"telegram-drive/wrapped-master-key/v1";
+
+/// মোড়কের AAD: salt আর KDF parameter ও বাঁধা থাকে, তাই
+/// descriptor এ parameter বদলে (দুর্বল করে বা বাড়িয়ে)
+/// মোড়ক খোলা যায় না, AEAD যাচাইতেই আটকায়। Salt বদলালে
+/// এমনিতেই KEK বদলাত, তবু বাঁধা থাকলে উদ্দেশ্য পরিষ্কার।
+fn wrap_aad(salt: &[u8; SALT_LEN], kdf: KdfParams) -> Vec<u8> {
+    let mut aad = b"telegram-drive/wrapped-master-key/v2".to_vec();
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&kdf.memory_kib.to_be_bytes());
+    aad.extend_from_slice(&kdf.iterations.to_be_bytes());
+    aad.extend_from_slice(&kdf.parallelism.to_be_bytes());
+    aad
+}
 
 /// Passphrase বা recovery code দিয়ে Master Key মোড়ানো।
 pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result<WrappedKey> {
@@ -139,11 +152,12 @@ pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result
     let nonce = random_bytes::<24>();
     let mut kek = derive_kek(secret, &salt, kdf)?;
     let cipher = XChaCha20Poly1305::new((&kek).into());
+    let aad = wrap_aad(&salt, kdf);
     let ciphertext = cipher.encrypt(
         XNonce::from_slice(&nonce),
         Payload {
             msg: &dmk.0,
-            aad: WRAP_AAD,
+            aad: &aad,
         },
     );
     // Error হলেও KEK memory তে থেকে যাবে না।
@@ -166,13 +180,27 @@ pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKe
     }
     let mut kek = derive_kek(secret, &wrapped.salt, wrapped.kdf)?;
     let cipher = XChaCha20Poly1305::new((&kek).into());
-    let plain = cipher.decrypt(
-        XNonce::from_slice(&wrapped.nonce),
-        Payload {
-            msg: &wrapped.ciphertext,
-            aad: WRAP_AAD,
-        },
-    );
+    let aad = wrap_aad(&wrapped.salt, wrapped.kdf);
+    let plain = cipher
+        .decrypt(
+            XNonce::from_slice(&wrapped.nonce),
+            Payload {
+                msg: &wrapped.ciphertext,
+                aad: &aad,
+            },
+        )
+        // পুরনো (v1) মোড়ক: AAD তে salt/parameter বাঁধা ছিল
+        // না। সেগুলো এখনো খুলবে, নতুন মোড়ক সব v2। Parameter
+        // বদলালে KEK ই বদলে যায় বলে v1 এও দুর্বল করা যায় না।
+        .or_else(|_| {
+            cipher.decrypt(
+                XNonce::from_slice(&wrapped.nonce),
+                Payload {
+                    msg: &wrapped.ciphertext,
+                    aad: WRAP_AAD_V1,
+                },
+            )
+        });
     kek.zeroize();
     let mut plain = plain.map_err(|_| Error::Decrypt)?;
     let key: [u8; KEY_LEN] = match plain.as_slice().try_into() {
@@ -346,6 +374,14 @@ mod tests {
         let back = unwrap_master_key(b"correct horse battery staple", &wrapped).unwrap();
         assert_eq!(back.0, dmk.0);
         assert!(unwrap_master_key(b"wrong passphrase", &wrapped).is_err());
+        // KDF parameter বা salt বদলালে মোড়ক খুলবে না: দুটোই
+        // AAD তে বাঁধা, দুর্বল parameter বসিয়ে আক্রমণ চলবে না।
+        let mut tampered = wrapped.clone();
+        tampered.kdf.iterations += 1;
+        assert!(unwrap_master_key(b"correct horse battery staple", &tampered).is_err());
+        let mut tampered = wrapped;
+        tampered.salt[0] ^= 1;
+        assert!(unwrap_master_key(b"correct horse battery staple", &tampered).is_err());
     }
 
     #[test]

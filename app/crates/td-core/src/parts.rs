@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
-use crate::crypto::{ChunkCipher, FileKey, CHUNK_SIZE, TAG_LEN};
+use crate::crypto::{ChunkCipher, FileKey, TAG_LEN};
 use crate::error::{Error, Result};
 
 /// Default part আকার: 512MiB plaintext।
@@ -473,22 +473,9 @@ pub fn reassemble_and_decrypt<W: Write>(
     decryptor.finish(&mut writer)
 }
 
-/// Default মাপে split করা, আসল কাজের জন্য।
-pub fn split_default<R: Read>(
-    reader: R,
-    file_id: [u8; 16],
-    file_key: &FileKey,
-    sink: impl FnMut(&PartMeta, &[u8]) -> Result<()>,
-) -> Result<Manifest> {
-    split_and_encrypt(
-        reader,
-        file_id,
-        file_key,
-        DEFAULT_PART_SIZE,
-        CHUNK_SIZE,
-        sink,
-    )
-}
+// Default মাপে split এর আলাদা মুখ রাখা হয়নি: sink এ পুরো
+// 512MiB part &[u8] হিসেবে দিলে সেটা RAM এ উঠত। আসল upload
+// split_and_encrypt_streaming দিয়েই spool file এ লেখে।
 
 #[cfg(test)]
 mod tests {
