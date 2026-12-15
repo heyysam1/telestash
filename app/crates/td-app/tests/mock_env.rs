@@ -514,16 +514,17 @@ impl ChannelTransport for MockTransport {
         Ok(self.server.borrow().accounts.get(&phone).map(|a| a.user_id))
     }
 
-    fn delete_messages(&mut self, channel_id: i64, message_ids: &[i64]) -> Result<()> {
+    fn delete_messages(&mut self, channel_id: i64, message_ids: &[i64]) -> Result<usize> {
+        let mut deleted = 0usize;
         for id in message_ids {
             match self.delete_message(channel_id, *id) {
-                Ok(()) => {}
+                Ok(()) => deleted += 1,
                 // আগেই মোছা message আবার মোছা ক্ষতি নয়।
                 Err(e) if e.to_string().contains("message নেই") => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(deleted)
     }
 }
 
@@ -658,7 +659,7 @@ fn existing_channel_choose_from_list_second() {
     upload(&mut owner, "note.txt", b"hello");
     // আরেকটা খালি channel বানিয়ে রাখা, তালিকা থেকে প্রথমটা
     // (আসল drive) বেছে নেওয়া নতুন engine এ।
-    owner.transport.create_private_channel("Empty").unwrap();
+    owner.transport().create_private_channel("Empty").unwrap();
     let mut fresh = login(&server, "+8801000000001", "12345", Some("hunter2"));
     let list = fresh.list_channels().unwrap();
     assert_eq!(list.len(), 2);
@@ -706,15 +707,15 @@ fn admin_rights_enforced_postonly_cannot_delete_or_add() {
     let mut uploader = login(&server, "+8801000000002", "22222", None);
     assert_eq!(uploader.list_channels().unwrap().len(), 1);
     uploader
-        .transport
+        .transport()
         .upload_part(channel.id, "part-x", b"cipher", "caption")
         .unwrap();
     assert!(uploader
-        .transport
+        .transport()
         .delete_message(channel.id, part_id)
         .is_err());
     assert!(uploader
-        .transport
+        .transport()
         .add_admin(channel.id, "stranger", AdminPreset::Full)
         .is_err());
     // তবু file অক্ষত আছে।
@@ -725,13 +726,13 @@ fn admin_rights_enforced_postonly_cannot_delete_or_add() {
     );
 
     // Recovery admin: admin যোগ পারে, delete পারে।
-    let mut recovery = login(&server, "+8801000000003", "33333", None);
+    let recovery = login(&server, "+8801000000003", "33333", None);
     recovery
-        .transport
+        .transport()
         .add_admin(channel.id, "stranger", AdminPreset::PostOnly)
         .unwrap();
     recovery
-        .transport
+        .transport()
         .delete_message(channel.id, part_id)
         .unwrap();
     // Part মুছে গেলে owner এর download আটকায়, অর্ধেক file নয়।
