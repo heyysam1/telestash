@@ -679,6 +679,18 @@ fn spawn_upload_worker(
     });
 }
 
+/// Mount staging এর পড়ে থাকা stage-* plaintext মোছা।
+fn sweep_staging(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("stage-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn main() -> std::result::Result<(), slint::PlatformError> {
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-software");
@@ -700,6 +712,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     engine.cache_dir = Some(dir.join("cache"));
     engine.spool_dir = Some(dir.join("pending-spool"));
     engine.load_local_state(&dir);
+    // Crash/kill এর পর plaintext cache আর mount staging পড়ে
+    // থাকলে শুরুতেই মোছা: lock/quit এর পরিষ্কার crash এ
+    // চলেনি। Staging সম্পাদনা তখন এমনিতেই queue তে যায়নি।
+    let _ = engine.clear_cache();
+    sweep_staging(&dir.join("mount-staging"));
     // Drive letter/enabled এর আসল জায়গা registry, service
     // ওখান থেকেই mount করে। Settings তার সাথে মিলিয়ে নেওয়া,
     // যাতে পর্দায় যেটা দেখায় সেটাই Explorer এ থাকে।
@@ -768,6 +785,19 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     }
     if status.is_empty() && engine.queue.metered_pause {
         status = "Metered connection: uploads paused".into();
+    }
+    // Explorer icon/label per-user HKCU তে app নিজেই বসায়
+    // (installer admin হিসেবে চললে HKCU তার নিজের হতো)।
+    #[cfg(windows)]
+    {
+        use td_app::install::DriveIconControl;
+        let (letter, enabled) = {
+            let engine = &engine;
+            (engine.settings.drive_letter, engine.settings.drive_enabled)
+        };
+        if enabled {
+            let _ = td_app::install::SystemDriveIconControl.set_drive_icon(letter);
+        }
     }
     let engine = Arc::new(Mutex::new(engine));
     // Drive এর service এই pipe দিয়ে file চায়। Lock থাকলে
@@ -1249,6 +1279,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             // বন্ধ নয়: cache মোছা, session DPAPI মোড়ানো
             // (Windows) shutdown এ (H5)।
             let _ = engine.clear_cache();
+            sweep_staging(&dir2.join("mount-staging"));
             let _ = engine.transport.shutdown();
             drop(engine);
             let _ = slint::quit_event_loop();

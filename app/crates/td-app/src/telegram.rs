@@ -677,10 +677,12 @@ impl TelegramAdapter {
     pub async fn shutdown(&mut self) -> Result<()> {
         self.client.disconnect();
         self.pool_task.abort();
-        let _ = (&mut self.pool_task).await;
+        // Task আটকে থাকলে shutdown অনির্দিষ্টকাল ঝুলবে না:
+        // 10 second পর ছেড়ে দেওয়া, process এমনিতেই বন্ধ হচ্ছে।
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.pool_task).await;
         if let Some(task) = &mut self.proxy_task {
             task.abort();
-            let _ = task.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
         }
         #[cfg(windows)]
         wrap_session_file(&self.config.session_path)?;

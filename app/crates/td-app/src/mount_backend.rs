@@ -9,6 +9,7 @@
 //! - মোছা মানে trash, আসল মোছা নয়।
 //! - Lock থাকলে সব ডাক ReadOnly, file তালিকাও নয়।
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use td_mount::ipc::{
 };
 use td_mount::{Node, NodeKind, VfsError, ROOT_INO};
 
-use crate::engine::{now_unix, ChannelTransport, Engine};
+use crate::engine::{now_unix, ChannelTransport, Engine, EngineError};
 
 struct StagedFile {
     /// Staging file এর path, লেখা এখানেই জমে।
@@ -37,19 +38,28 @@ struct StagedFile {
     /// Explorer থেকে উধাও হয়ে যেত (upload শেষ না হওয়া
     /// পর্যন্ত, metered হলে অনির্দিষ্টকাল)।
     queued: Option<(u64, FileId)>,
+    /// এই staged file এর স্থির ino, rename হলেও বদলায় না।
+    ino: u64,
 }
+
+type ChildCache = (
+    (usize, usize, u64, u64),
+    HashMap<(FolderId, String), Resolved>,
+);
 
 pub struct MountBackend<T: ChannelTransport> {
     engine: Arc<Mutex<Engine<T>>>,
     staging_dir: PathBuf,
     staged: HashMap<String, StagedFile>,
-}
-
-fn ino_of(id: &[u8; 16]) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&id[..8]);
-    // Root এর ino 1, কোনো file/folder যেন সেটা না পায়।
-    u64::from_be_bytes(bytes).max(2)
+    /// File/folder id থেকে ino: id এর প্রথম 8 byte কেটে নিলে
+    /// দুটো আলাদা id একই ino পেতে পারত (truncation), তাই
+    /// backend নিজে ক্রমিক ino বসায়, এক id এক ino ই থাকে।
+    ino_map: RefCell<HashMap<[u8; 16], u64>>,
+    next_ino: Cell<u64>,
+    /// Path resolve এর child তালিকা cache: প্রতি component এ
+    /// পুরো index scan (O(n)) নয়। Index বদলালে journal
+    /// counter/length বদলায়, তখন cache আবার বানানো হয়।
+    child_cache: RefCell<Option<ChildCache>>,
 }
 
 fn components(path: &str) -> Vec<String> {
@@ -70,15 +80,6 @@ fn staged_key(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Index এ না যাওয়া staged file এর ino: সবগুলোর 2 হলে
-/// Explorer/FUSE একাধিক নতুন file কে একই file ভাবত।
-fn staged_ino(key: &str) -> u64 {
-    let hash = blake3::hash(key.as_bytes());
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&hash.as_bytes()[..8]);
-    u64::from_be_bytes(bytes).max(2)
-}
-
 fn parent_and_name(path: &str) -> Result<(String, String), VfsError> {
     let parts = components(path);
     let Some((name, parent)) = parts.split_last() else {
@@ -92,6 +93,7 @@ fn parent_and_name(path: &str) -> Result<(String, String), VfsError> {
     Ok((parent, name.clone()))
 }
 
+#[derive(Clone, Copy)]
 enum Resolved {
     Folder(FolderId),
     File(FileId),
@@ -103,11 +105,38 @@ impl<T: ChannelTransport> MountBackend<T> {
             engine,
             staging_dir,
             staged: HashMap::new(),
+            ino_map: RefCell::new(HashMap::new()),
+            next_ino: Cell::new(ROOT_INO + 1),
+            child_cache: RefCell::new(None),
         }
     }
 
     fn lock_engine(engine: &Arc<Mutex<Engine<T>>>) -> std::sync::MutexGuard<'_, Engine<T>> {
         engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ino_for(&self, id: &[u8; 16]) -> u64 {
+        if let Some(ino) = self.ino_map.borrow().get(id) {
+            return *ino;
+        }
+        let ino = self.fresh_ino();
+        self.ino_map.borrow_mut().insert(*id, ino);
+        ino
+    }
+
+    fn fresh_ino(&self) -> u64 {
+        let ino = self.next_ino.get();
+        self.next_ino.set(ino.saturating_add(1).max(ROOT_INO + 1));
+        ino
+    }
+
+    /// সব staged plaintext ফেলে দেওয়া (lock/quit)। সম্পাদনা
+    /// queue তে না গিয়ে থাকলে সেটা হারাবে, কিন্তু lock এর
+    /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ।
+    pub fn clear_staged(&mut self) {
+        for (_, staged) in self.staged.drain() {
+            let _ = std::fs::remove_file(&staged.path);
+        }
     }
 
     fn ensure_ready(&self) -> Result<(), VfsError> {
@@ -137,6 +166,12 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// Dirty staged (queue এর পর আবার লেখা) এখানে ছোঁয়া হয়
     /// না, flush নিজে সেটা সামলায়।
     fn prune_queued(&mut self) {
+        // Staging file বাইরে থেকে মোছা হয়ে থাকলে: dirty নয়
+        // এমন staged ফেলে দেওয়া (পরের লেখায় আবার stage হবে),
+        // dirty টা থাকে যাতে read/write/flush পরিষ্কার error
+        // দেয়, চুপচাপ খালি file বলে চালানো নয়।
+        self.staged
+            .retain(|_, staged| staged.dirty || staged.path.exists());
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -178,48 +213,69 @@ impl<T: ChannelTransport> MountBackend<T> {
     }
 
     fn resolve(&self, engine: &Engine<T>, path: &str) -> Result<Resolved, VfsError> {
+        let fingerprint = (
+            engine.index.folders.len(),
+            engine.index.files.len(),
+            engine.index.journal_lamport,
+            engine.index.last_journal_sequence,
+        );
+        if self.child_cache.borrow().as_ref().map(|(fp, _)| *fp) != Some(fingerprint) {
+            let mut children: HashMap<(FolderId, String), Resolved> = HashMap::new();
+            for folder in engine.index.folders.values() {
+                if !folder.trashed {
+                    if let Some(parent) = folder.parent {
+                        children.insert(
+                            (parent, name_key(&folder.name)),
+                            Resolved::Folder(folder.id),
+                        );
+                    }
+                }
+            }
+            for file in engine.index.files.values() {
+                if !file.trashed {
+                    children
+                        .entry((file.folder, name_key(&file.name)))
+                        .or_insert(Resolved::File(file.id));
+                }
+            }
+            *self.child_cache.borrow_mut() = Some((fingerprint, children));
+        }
+        let cache = self.child_cache.borrow();
+        let children = &cache.as_ref().unwrap().1;
         let parts = components(path);
         let mut folder = ROOT_FOLDER_ID;
         for (i, part) in parts.iter().enumerate() {
             let last = i + 1 == parts.len();
-            if let Some(child) =
-                engine.index.folders.values().find(|f| {
-                    !f.trashed && f.parent == Some(folder) && names_collide(&f.name, part)
-                })
-            {
-                folder = child.id;
-                if last {
-                    return Ok(Resolved::Folder(folder));
+            match children.get(&(folder, name_key(part))) {
+                Some(Resolved::Folder(id)) => {
+                    folder = *id;
+                    if last {
+                        return Ok(Resolved::Folder(folder));
+                    }
                 }
-                continue;
-            }
-            if let Some(file) = engine
-                .index
-                .files
-                .values()
-                .find(|f| !f.trashed && f.folder == folder && names_collide(&f.name, part))
-            {
-                if last {
-                    return Ok(Resolved::File(file.id));
+                Some(Resolved::File(id)) => {
+                    if last {
+                        return Ok(Resolved::File(*id));
+                    }
+                    return Err(VfsError::NotDirectory);
                 }
-                return Err(VfsError::NotDirectory);
+                None => return Err(VfsError::NotFound),
             }
-            return Err(VfsError::NotFound);
         }
         Ok(Resolved::Folder(ROOT_FOLDER_ID))
     }
 
     fn node_for(&self, engine: &Engine<T>, path: &str) -> Result<Node, VfsError> {
         if let Some(staged) = self.staged.get(&staged_key(path)) {
-            let size = std::fs::metadata(&staged.path)
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let size = match std::fs::metadata(&staged.path) {
+                Ok(m) => m.len(),
+                // Dirty staged এর file নেই মানে সম্পাদনা হারিয়েছে,
+                // মাপ 0 বলে ভান নয়।
+                Err(_) if staged.dirty => return Err(VfsError::Io),
+                Err(_) => 0,
+            };
             return Ok(Node {
-                ino: staged
-                    .existing
-                    .or_else(|| staged.queued.map(|(_, id)| id))
-                    .map(|id| ino_of(&id))
-                    .unwrap_or_else(|| staged_ino(&staged_key(path))),
+                ino: staged.ino,
                 kind: NodeKind::RegularFile,
                 size,
                 name: staged.name.clone(),
@@ -241,7 +297,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     ino: if id == ROOT_FOLDER_ID {
                         ROOT_INO
                     } else {
-                        ino_of(&id)
+                        self.ino_for(&id)
                     },
                     kind: NodeKind::Directory,
                     size: 0,
@@ -250,11 +306,12 @@ impl<T: ChannelTransport> MountBackend<T> {
             }
             Resolved::File(id) => {
                 let file = engine.index.files.get(&id).ok_or(VfsError::NotFound)?;
+                let (size, name) = (file.manifest.total_plaintext_len, file.name.clone());
                 Ok(Node {
-                    ino: ino_of(&id),
+                    ino: self.ino_for(&id),
                     kind: NodeKind::RegularFile,
-                    size: file.manifest.total_plaintext_len,
-                    name: file.name.clone(),
+                    size,
+                    name,
                 })
             }
         }
@@ -263,8 +320,17 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// লেখার জন্য staging file তৈরি। আগের file হলে cache থেকে
     /// কপি আসে, যাতে মাঝখানে লিখলেও বাকি byte ঠিক থাকে।
     fn stage(&mut self, path: &str) -> Result<(), VfsError> {
-        if self.staged.contains_key(&staged_key(path)) {
-            return Ok(());
+        if let Some(staged) = self.staged.get(&staged_key(path)) {
+            if staged.path.exists() {
+                return Ok(());
+            }
+            // Staging file হারিয়েছে: dirty হলে সম্পাদনা গেছে,
+            // খালি file বানিয়ে ভান নয়, পরিষ্কার error। Dirty
+            // না হলে আবার stage করা যায়।
+            if staged.dirty {
+                return Err(VfsError::Io);
+            }
+            self.staged.remove(&staged_key(path));
         }
         let (parent, name) = parent_and_name(path)?;
         validate_name(&name).map_err(|_| VfsError::InvalidName)?;
@@ -292,6 +358,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                 std::fs::File::create(&staging_path).map_err(|_| VfsError::Io)?;
             }
         }
+        let ino = match existing {
+            Some(id) => self.ino_for(&id),
+            None => self.fresh_ino(),
+        };
         self.staged.insert(
             staged_key(path),
             StagedFile {
@@ -301,6 +371,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 existing,
                 dirty: false,
                 queued: None,
+                ino,
             },
         );
         Ok(())
@@ -324,70 +395,77 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
         self.ensure_ready()?;
         self.prune_queued();
-        let engine = Self::lock_engine(&self.engine);
-        let folder = match self.resolve(&engine, path)? {
-            Resolved::Folder(id) => id,
-            Resolved::File(_) => return Err(VfsError::NotDirectory),
+        let (folder, child_folders, child_files) = {
+            let engine = Self::lock_engine(&self.engine);
+            let folder = match self.resolve(&engine, path)? {
+                Resolved::Folder(id) => id,
+                Resolved::File(_) => return Err(VfsError::NotDirectory),
+            };
+            let child_folders: Vec<(FolderId, String)> = engine
+                .index
+                .folders
+                .values()
+                .filter(|f| !f.trashed && f.parent == Some(folder))
+                .map(|f| (f.id, f.name.clone()))
+                .collect();
+            let child_files: Vec<(FileId, String, u64)> = engine
+                .index
+                .files
+                .values()
+                .filter(|f| !f.trashed && f.folder == folder)
+                .map(|f| (f.id, f.name.clone(), f.manifest.total_plaintext_len))
+                .collect();
+            (folder, child_folders, child_files)
         };
         let mut nodes: Vec<Node> = Vec::new();
-        for child in engine
-            .index
-            .folders
-            .values()
-            .filter(|f| !f.trashed && f.parent == Some(folder))
-        {
+        for (id, name) in child_folders {
             nodes.push(Node {
-                ino: ino_of(&child.id),
+                ino: self.ino_for(&id),
                 kind: NodeKind::Directory,
                 size: 0,
-                name: child.name.clone(),
+                name,
             });
         }
-        for file in engine
-            .index
-            .files
-            .values()
-            .filter(|f| !f.trashed && f.folder == folder)
-        {
+        for (id, name, size) in child_files {
             // Staging এ থাকা file এর মাপ staging থেকেই, index এর
             // পুরনো মাপ নয়।
             let staged_path = if path == "/" {
-                format!("/{}", file.name)
+                format!("/{name}")
             } else {
-                format!("{path}/{}", file.name)
+                format!("{path}/{name}")
             };
             let size = self
                 .staged
                 .get(&staged_key(&staged_path))
                 .and_then(|s| std::fs::metadata(&s.path).ok())
                 .map(|m| m.len())
-                .unwrap_or(file.manifest.total_plaintext_len);
+                .unwrap_or(size);
             nodes.push(Node {
-                ino: ino_of(&file.id),
+                ino: self.ino_for(&id),
                 kind: NodeKind::RegularFile,
                 size,
-                name: file.name.clone(),
+                name,
             });
         }
         // এখনো index এ না যাওয়া নতুন staging file।
-        for (staged_path, staged) in &self.staged {
-            if staged.folder == folder
-                && staged.existing.is_none()
-                && !nodes.iter().any(|n| names_collide(&n.name, &staged.name))
-            {
-                nodes.push(Node {
-                    ino: staged
-                        .queued
-                        .map(|(_, id)| ino_of(&id))
-                        .unwrap_or_else(|| staged_ino(staged_path)),
-                    kind: NodeKind::RegularFile,
-                    size: std::fs::metadata(&staged.path)
-                        .map(|m| m.len())
-                        .unwrap_or(0),
-                    name: staged.name.clone(),
-                });
-            }
-        }
+        let staged_nodes: Vec<Node> = self
+            .staged
+            .values()
+            .filter(|staged| {
+                staged.folder == folder
+                    && staged.existing.is_none()
+                    && !nodes.iter().any(|n| names_collide(&n.name, &staged.name))
+            })
+            .map(|staged| Node {
+                ino: staged.ino,
+                kind: NodeKind::RegularFile,
+                size: std::fs::metadata(&staged.path)
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                name: staged.name.clone(),
+            })
+            .collect();
+        nodes.extend(staged_nodes);
         nodes.sort_by_key(|n| n.name.to_lowercase());
         Ok(nodes)
     }
@@ -444,9 +522,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             };
             let id = engine
                 .create_folder(parent_id, &name, now_unix())
-                .map_err(|e| map_engine_error(&e.to_string()))?;
+                .map_err(|e| map_engine_error(&e))?;
             Ok(Node {
-                ino: ino_of(&id),
+                ino: self.ino_for(&id),
                 kind: NodeKind::Directory,
                 size: 0,
                 name,
@@ -461,12 +539,16 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
             }
             self.stage(path)?;
-            if let Some(staged) = self.staged.get_mut(&staged_key(path)) {
-                // খালি file বানানোও একটা বদল, flush এ queue তে যাবে।
-                staged.dirty = true;
-            }
+            let ino = match self.staged.get_mut(&staged_key(path)) {
+                Some(staged) => {
+                    // খালি file বানানোও একটা বদল, flush এ queue তে যাবে।
+                    staged.dirty = true;
+                    staged.ino
+                }
+                None => return Err(VfsError::Io),
+            };
             Ok(Node {
-                ino: staged_ino(&staged_key(path)),
+                ino,
                 kind: NodeKind::RegularFile,
                 size: 0,
                 name,
@@ -499,7 +581,11 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 if !engine.cancel_upload(job_id) {
                     if engine.index.files.contains_key(&file_id) {
                         trash_id = Some(file_id);
-                    } else if existing.is_none() {
+                    } else {
+                        // Finalize বাকি, বাতিল হয়নি: এখন remove
+                        // সফল বললে upload শেষে file ফিরে আসত।
+                        // Existing থাকলেও একই কথা, নতুন version
+                        // হিসেবে ফিরত।
                         return Err(VfsError::Io);
                     }
                 }
@@ -510,7 +596,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 let mut engine = Self::lock_engine(&self.engine);
                 engine
                     .trash_file(id, now_unix())
-                    .map_err(|e| map_engine_error(&e.to_string()))?;
+                    .map_err(|e| map_engine_error(&e))?;
                 drop(engine);
             }
             if let Some(staged) = self.staged.remove(&staged_key(path)) {
@@ -526,7 +612,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
                 engine
                     .trash_file(id, now_unix())
-                    .map_err(|e| map_engine_error(&e.to_string()))
+                    .map_err(|e| map_engine_error(&e))
             }
             Resolved::Folder(id) => {
                 if !directory {
@@ -548,7 +634,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
                 engine
                     .trash_folder(id, now_unix())
-                    .map_err(|e| map_engine_error(&e.to_string()))
+                    .map_err(|e| map_engine_error(&e))
             }
         }
     }
@@ -575,7 +661,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     if current != to_name {
                         engine
                             .rename_file(id, &to_name, now_unix())
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                     }
                 }
                 Ok(Resolved::Folder(id)) => {
@@ -588,7 +674,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     if current != to_name {
                         engine
                             .rename_folder(id, &to_name, now_unix())
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                     }
                 }
                 Err(VfsError::NotFound) if self.staged.contains_key(&staged_key(from)) => {}
@@ -599,13 +685,17 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             // entry তে পুরনো নাম, finalize এ সেটাই ফিরত। Job
             // বাতিল করে staged dirty, flush এ নতুন নামে উঠবে।
             let queued = self.staged.get(&staged_key(from)).and_then(|s| s.queued);
-            if let Some((job_id, _)) = queued {
+            if let Some((job_id, file_id)) = queued {
                 let mut engine = Self::lock_engine(&self.engine);
                 if engine.cancel_upload(job_id) {
                     if let Some(staged) = self.staged.get_mut(&staged_key(from)) {
                         staged.queued = None;
                         staged.dirty = true;
                     }
+                } else if !engine.index.files.contains_key(&file_id) {
+                    // Finalize বাকি: pending entry র পুরনো নামই
+                    // ফিরত, rename সফল বলা যাবে না।
+                    return Err(VfsError::Io);
                 }
             }
             if let Some(staged) = self.staged.get_mut(&staged_key(from)) {
@@ -644,15 +734,30 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             // file পুরনো জায়গায় ফিরত, মোছা গন্তব্যও ফিরত।
             // বাতিল না হলে (finalize বাকি) rename ব্যর্থ, কিছুই
             // বদলায়নি।
-            for key in [staged_key(from), staged_key(to)] {
-                if let Some((job_id, _)) = self.staged.get(&key).and_then(|s| s.queued) {
-                    if !engine.cancel_upload(job_id) {
-                        return Err(VfsError::Io);
-                    }
-                    if let Some(staged) = self.staged.get_mut(&key) {
-                        staged.queued = None;
-                        staged.dirty = true;
-                    }
+            // আগে দুটোই বাতিল করা যায় কিনা যাচাই, নইলে একটা
+            // বাতিল করে দ্বিতীয়টায় আটকে অর্ধেক বদল থেকে যেত।
+            let queued_jobs: Vec<(String, u64)> = [staged_key(from), staged_key(to)]
+                .into_iter()
+                .filter_map(|key| {
+                    self.staged
+                        .get(&key)
+                        .and_then(|s| s.queued)
+                        .map(|(job_id, _)| (key, job_id))
+                })
+                .collect();
+            for (_, job_id) in &queued_jobs {
+                let cancellable = engine.queue.job(*job_id).is_some_and(|j| !j.is_finished());
+                if !cancellable {
+                    return Err(VfsError::Io);
+                }
+            }
+            for (key, job_id) in queued_jobs {
+                if !engine.cancel_upload(job_id) {
+                    return Err(VfsError::Io);
+                }
+                if let Some(staged) = self.staged.get_mut(&key) {
+                    staged.queued = None;
+                    staged.dirty = true;
                 }
             }
             if replace {
@@ -661,7 +766,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     // জায়গায় flush হয়ে উঠবে।
                     engine
                         .trash_file(id, now_unix())
-                        .map_err(|e| map_engine_error(&e.to_string()))?;
+                        .map_err(|e| map_engine_error(&e))?;
                 }
             }
             drop(engine);
@@ -703,6 +808,17 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         }
         // গন্তব্যে কিছু থাকলে replace ছাড়া নয়। ধরন অমিল আর
         // খালি না থাকা folder আগেই বাতিল, কিছু trash করার আগে।
+        // গন্তব্যের staged upload বাতিল করা না গেলে rename
+        // শুরুর আগেই থামা: নইলে replace এর পর পুরনো file
+        // finalize হয়ে ফিরে আসত।
+        if replace {
+            if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
+                let cancellable = engine.queue.job(job_id).is_some_and(|j| !j.is_finished());
+                if !cancellable {
+                    return Err(VfsError::Io);
+                }
+            }
+        }
         let mut trashed_destination: Option<Resolved> = None;
         if let Ok(existing) = self.resolve(&engine, to) {
             if !replace {
@@ -737,13 +853,13 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 Resolved::File(id) => {
                     engine
                         .trash_file(id, now_unix())
-                        .map_err(|e| map_engine_error(&e.to_string()))?;
+                        .map_err(|e| map_engine_error(&e))?;
                     trashed_destination = Some(Resolved::File(id));
                 }
                 Resolved::Folder(id) => {
                     engine
                         .trash_folder(id, now_unix())
-                        .map_err(|e| map_engine_error(&e.to_string()))?;
+                        .map_err(|e| map_engine_error(&e))?;
                     trashed_destination = Some(Resolved::Folder(id));
                 }
             }
@@ -764,13 +880,13 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     if current.0 != to_parent_id {
                         engine
                             .move_file(id, to_parent_id, now)
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                         moved = true;
                     }
                     if current.1 != to_name {
                         engine
                             .rename_file(id, &to_name, now)
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                     }
                     Ok(())
                 })();
@@ -791,13 +907,13 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     if current.0 != Some(to_parent_id) {
                         engine
                             .move_folder(id, to_parent_id, now)
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                         moved = true;
                     }
                     if current.1 != to_name {
                         engine
                             .rename_folder(id, &to_name, now)
-                            .map_err(|e| map_engine_error(&e.to_string()))?;
+                            .map_err(|e| map_engine_error(&e))?;
                     }
                     Ok(())
                 })();
@@ -826,7 +942,12 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // গন্তব্যের staged queue তে থাকলে job ও বাতিল, নইলে
         // replace করা file upload শেষে ফিরে আসত।
         if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
-            engine.cancel_upload(job_id);
+            // ওপরে যাচাই হয়েছে বাতিল করা যায়; তবু ব্যর্থ হলে
+            // staged টা রেখে দেওয়া হয় না, job টা finalize
+            // হলে file ফিরতে পারে বলে error ই সৎ উত্তর।
+            if !engine.cancel_upload(job_id) {
+                return Err(VfsError::Io);
+            }
         }
         drop(engine);
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
@@ -881,6 +1002,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         };
         if !staged.dirty {
             return Ok(());
+        }
+        if !staged.path.exists() {
+            return Err(VfsError::Io);
         }
         let (staging_path, folder, mut existing, name, queued) = (
             staged.path.clone(),
@@ -939,7 +1063,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 Ok(())
             }
             // Content একই হলে ওঠার কিছু নেই, সেটা সফলই।
-            Err(e) if e.to_string().contains("content একই") => {
+            Err(EngineError::Duplicate(_)) => {
                 drop(engine);
                 if let Some(staged) = self.staged.remove(&staged_key(path)) {
                     let _ = std::fs::remove_file(&staged.path);
@@ -968,18 +1092,13 @@ fn read_range(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, VfsError
     Ok(buf)
 }
 
-fn map_engine_error(message: &str) -> VfsError {
-    if message.contains("একই নামে") || message.contains("আগেই আছে") {
-        VfsError::AlreadyExists
-    } else if message.contains("নেই") {
-        VfsError::NotFound
-    } else if message.contains("নাম চলবে না") || message.contains("খালি")
-    {
-        VfsError::InvalidName
-    } else if message.contains("locked") || message.contains("read-only") {
-        VfsError::ReadOnly
-    } else {
-        VfsError::Io
+fn map_engine_error(error: &EngineError) -> VfsError {
+    match error {
+        EngineError::AlreadyExists(_) | EngineError::Duplicate(_) => VfsError::AlreadyExists,
+        EngineError::NotFound(_) => VfsError::NotFound,
+        EngineError::InvalidName(_) => VfsError::InvalidName,
+        EngineError::Locked(_) => VfsError::ReadOnly,
+        _ => VfsError::Io,
     }
 }
 
@@ -1009,6 +1128,8 @@ fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> 
         };
     }
     if backend.state() == AppState::Locked {
+        // Lock এর পর staged plaintext disk এ থাকবে না।
+        backend.clear_staged();
         return Response::Error(VfsError::ReadOnly);
     }
     // Drive ব্যবহারও activity: lock timeout শুধু UI দেখলে
@@ -1060,12 +1181,25 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     engine: Arc<Mutex<Engine<T>>>,
     staging_dir: PathBuf,
 ) {
+    // একটাই pipe instance থাকলে একটা idle/ভুয়া connection
+    // service কে চিরদিন আটকে রাখত। এখন একাধিক instance,
+    // প্রতিটা নিজের thread এ; backend একটাই, Mutex দিয়ে
+    // request একটার পর একটা চলে (single writer নিয়ম)।
+    // প্রথম instance FILE_FLAG_FIRST_PIPE_INSTANCE দিয়ে
+    // বানানো হয়, যাতে অন্য process আগে থেকে pipe দখল করে
+    // থাকলে সেটা ধরা পড়ে আর আমরা তার পেছনে লুকাই না।
+    let backend = Arc::new(Mutex::new(MountBackend::new(engine, staging_dir)));
     std::thread::spawn(move || {
-        let mut backend = MountBackend::new(engine, staging_dir);
+        let mut first = true;
         loop {
-            match accept_pipe() {
+            match accept_pipe(first) {
                 Ok(mut stream) => {
-                    let _ = serve_stream(&mut backend, &mut stream);
+                    first = false;
+                    let backend = backend.clone();
+                    std::thread::spawn(move || {
+                        let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = serve_stream(&mut guard, &mut stream);
+                    });
                 }
                 Err(_) => {
                     // Pipe বানানো না গেলে (আরেকটা app চলছে?)
@@ -1078,7 +1212,7 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
 }
 
 #[cfg(windows)]
-fn accept_pipe() -> io::Result<std::fs::File> {
+fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
@@ -1092,7 +1226,9 @@ fn accept_pipe() -> io::Result<std::fs::File> {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    let name: Vec<u16> = "\\\\.\\pipe\\telegram-drive-app\0".encode_utf16().collect();
+    let name: Vec<u16> = format!("{}\0", td_mount::ipc::PIPE_NAME)
+        .encode_utf16()
+        .collect();
     // D:P = protected DACL, SY = LocalSystem (service),
     // OW = owner (এই user)। দুজনকেই full access।
     let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)\0".encode_utf16().collect();
@@ -1112,11 +1248,16 @@ fn accept_pipe() -> io::Result<std::fs::File> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        let flags = if first {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         let handle = CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            8,
             64 * 1024,
             64 * 1024,
             0,
@@ -1349,6 +1490,26 @@ mod tests {
             b"queued data"
         );
         assert!(backend.lookup("/gone.txt").is_err());
+
+        // Ino আলাদা আলাদা, id কেটে বানানো নয়।
+        assert_ne!(
+            backend.lookup("/empty-a.txt").unwrap().ino,
+            backend.lookup("/empty-b.txt").unwrap().ino
+        );
+        // Dirty staged file বাইরে থেকে মুছে গেলে read/flush
+        // পরিষ্কার error, খালি file বলে ভান নয়।
+        backend.create("/lost.txt", false).unwrap();
+        backend.write("/lost.txt", 0, b"lost data").unwrap();
+        let staged_path = backend
+            .staged
+            .get(&staged_key("/lost.txt"))
+            .unwrap()
+            .path
+            .clone();
+        std::fs::remove_file(&staged_path).unwrap();
+        assert!(backend.read("/lost.txt", 0, 100).is_err());
+        assert!(backend.flush("/lost.txt").is_err());
+        assert!(backend.lookup("/lost.txt").is_err());
 
         // Lock থাকলে state Locked, handle ReadOnly দেবে।
         engine.lock().unwrap().lock();

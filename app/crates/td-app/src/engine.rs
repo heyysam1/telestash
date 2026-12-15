@@ -48,6 +48,20 @@ pub enum EngineError {
     Transport(String),
     #[error("{0}")]
     State(String),
+    // ধরন জানা error: mount backend এগুলো দেখে VfsError ঠিক
+    // করে, লেখার ভিতরে substring খুঁজে নয় (লেখা বদলালেই
+    // ভুল ধরন হয়ে যেত)।
+    #[error("{0}")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    InvalidName(String),
+    #[error("{0}")]
+    Locked(String),
+    /// একই content আগেই আছে/queue তে আছে: ব্যর্থতা নয়।
+    #[error("{0}")]
+    Duplicate(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -867,7 +881,7 @@ impl<T: ChannelTransport> Engine<T> {
 
     fn require_unlocked(&self) -> Result<&MasterKey> {
         if !self.is_unlocked() {
-            return Err(state_err("drive locked বা setup শেষ হয়নি"));
+            return Err(EngineError::Locked("drive locked বা setup শেষ হয়নি".into()));
         }
         Ok(self.dmk.as_ref().unwrap())
     }
@@ -1137,9 +1151,9 @@ impl<T: ChannelTransport> Engine<T> {
             TZ_DHAKA_SECS,
         ) {
             Decision::Allow => Ok(()),
-            Decision::Deny(reason) => {
-                Err(state_err(&format!("এই device এর অনুমতি নেই: {reason:?}")))
-            }
+            Decision::Deny(reason) => Err(EngineError::Locked(format!(
+                "এই device এর অনুমতি নেই: {reason:?}"
+            ))),
         }
     }
 
@@ -1651,9 +1665,39 @@ impl<T: ChannelTransport> Engine<T> {
         &self.pending_codes
     }
 
+    /// Unlock এর আগে channel এর সবচেয়ে নতুন descriptor টা
+    /// আবার পড়া। অন্য device এ passphrase বদল বা recovery
+    /// code খরচ হয়ে থাকলে পুরনো descriptor দিয়ে খোলা যাবে
+    /// না, সেটাই আসল অবস্থা। Scan ব্যর্থ হলে হাতে থাকাটাই
+    /// চলবে (offline এ পুরনো passphrase দিয়ে ঢোকা আটকাবে
+    /// না), কিন্তু নতুনটা পড়া গেলে সেটাই শেষ কথা। Drive
+    /// পরিচয় না মিললে বদলানো হয় না।
+    fn refresh_descriptor_from_channel(&mut self) {
+        let (Some(channel), Some(current)) = (self.channel.clone(), self.descriptor.clone()) else {
+            return;
+        };
+        let Ok(messages) = self.transport.scan_channel(channel.id) else {
+            return;
+        };
+        let newest = messages
+            .iter()
+            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
+            .max_by_key(|m| m.message_id);
+        if let Some(message) = newest {
+            if let Some(bytes) = &message.document {
+                if let Ok(descriptor) = VaultDescriptor::decode(bytes) {
+                    if descriptor.drive_id == current.drive_id {
+                        self.descriptor = Some(descriptor);
+                    }
+                }
+            }
+        }
+    }
+
     /// Existing vault passphrase দিয়ে খোলা, তারপর channel থেকে
     /// index ফেরানো (snapshot, journal, না থাকলে caption)।
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
+        self.refresh_descriptor_from_channel();
         let descriptor = self
             .descriptor
             .clone()
@@ -1777,19 +1821,64 @@ impl<T: ChannelTransport> Engine<T> {
             .channel
             .clone()
             .ok_or_else(|| state_err("আগে channel বাছতে হবে"))?;
+        // অন্য device এ code টা এরই মধ্যে খরচ হয়ে থাকলে
+        // পুরনো descriptor দিয়ে আবার চলবে না।
+        self.refresh_descriptor_from_channel();
         let original = self
             .descriptor
             .clone()
             .ok_or_else(|| state_err("vault descriptor নেই"))?;
         let mut descriptor = original.clone();
+        let used_before: Vec<bool> = descriptor.recovery.entries.iter().map(|e| e.used).collect();
         let dmk = descriptor.recovery.redeem(code)?;
         if !descriptor.verify_dmk(&dmk) {
             return Err(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
         }
+        let redeemed_index = descriptor
+            .recovery
+            .entries
+            .iter()
+            .position(|e| e.used)
+            .filter(|i| !used_before.get(*i).copied().unwrap_or(true));
         descriptor.ensure_verifier(&dmk);
         let posted = self
             .transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
+        // একই মুহূর্তে অন্য device ও একই code খরচ করে থাকলে
+        // দুটো Used descriptor channel এ থাকবে। যার message
+        // আগে (ছোট id) সেটাই জিতেছে, পরেরটা নিজে lock হয়ে
+        // যাবে, এক code দুইবার চলবে না। Scan ব্যর্থ হলে এই
+        // যাচাইটা হয় না, সেটা last_error এ থাকে।
+        if let Some(index) = redeemed_index {
+            match self.transport.scan_channel(channel.id) {
+                Ok(messages) => {
+                    let lost_race = messages.iter().any(|m| {
+                        m.message_id < posted
+                            && m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor")
+                            && m.document
+                                .as_deref()
+                                .and_then(|b| VaultDescriptor::decode(b).ok())
+                                .is_some_and(|d| {
+                                    d.drive_id == descriptor.drive_id
+                                        && d.recovery.entries.get(index).is_some_and(|e| e.used)
+                                        && !used_before.get(index).copied().unwrap_or(true)
+                                })
+                    });
+                    if lost_race {
+                        let _ = self.transport.delete_messages(channel.id, &[posted]);
+                        self.refresh_descriptor_from_channel();
+                        self.dmk = None;
+                        self.state = SetupState::NeedsPassphrase { existing: true };
+                        return Err(state_err(
+                            "এই recovery code টা অন্য device এ এরই মধ্যে ব্যবহার হয়েছে",
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.last_error = Some(format!("recovery code যাচাই হয়নি: {e}"));
+                }
+            }
+        }
         self.descriptor = Some(descriptor);
         self.dmk = Some(dmk);
         self.passphrase_memory = None;
@@ -2369,7 +2458,7 @@ impl<T: ChannelTransport> Engine<T> {
         exclude_folder: Option<&FolderId>,
     ) -> Result<()> {
         validate_name(name).map_err(|_| {
-            state_err("এই নাম চলবে না: খালি, শেষে dot/space, CON জাতীয় সংরক্ষিত নাম, বা / \\ : * ? \" < > | থাকলে হয় না")
+            EngineError::InvalidName("এই নাম চলবে না: খালি, শেষে dot/space, CON জাতীয় সংরক্ষিত নাম, বা / \\ : * ? \" < > | থাকলে হয় না".into())
         })?;
         let taken = self.index.files.values().any(|f| {
             !f.trashed
@@ -2383,7 +2472,9 @@ impl<T: ChannelTransport> Engine<T> {
                 && names_collide(&f.name, name)
         });
         if taken {
-            return Err(state_err("একই নামে আগেই আছে, নাম বদলে আবার চেষ্টা করুন"));
+            return Err(EngineError::AlreadyExists(
+                "একই নামে আগেই আছে, নাম বদলে আবার চেষ্টা করুন".into(),
+            ));
         }
         Ok(())
     }
@@ -2391,8 +2482,8 @@ impl<T: ChannelTransport> Engine<T> {
     fn check_folder_usable(&self, folder: &FolderId) -> Result<()> {
         match self.index.folders.get(folder) {
             Some(f) if !f.trashed => Ok(()),
-            Some(_) => Err(state_err("folder টা trash এ আছে")),
-            None => Err(state_err("folder নেই")),
+            Some(_) => Err(EngineError::NotFound("folder টা trash এ আছে".into())),
+            None => Err(EngineError::NotFound("folder নেই".into())),
         }
     }
 
@@ -2429,7 +2520,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .files
             .get(&id)
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         if file.trashed {
             return Err(state_err("file আগেই trash এ আছে"));
         }
@@ -2451,7 +2542,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .files
             .get(&id)
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         if !file.trashed {
             return Err(state_err("file trash এ নেই"));
         }
@@ -2474,7 +2565,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .files
             .get(&id)
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         let (base, folder) = (file.revision, file.folder);
         self.check_name_available(&folder, name, Some(&id), None)?;
         self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
@@ -2505,7 +2596,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .files
             .get(&id)
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         let (base, name) = (file.revision, file.name.clone());
         self.check_name_available(&folder, &name, Some(&id), None)?;
         self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
@@ -2538,12 +2629,12 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .folders
             .get(&id)
-            .ok_or_else(|| state_err("folder নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("folder নেই".into()))?;
         let (base, parent) = (folder.revision, folder.parent);
         if let Some(parent) = parent {
             self.check_name_available(&parent, name, None, Some(&id))?;
         } else {
-            validate_name(name).map_err(|_| state_err("এই নাম চলবে না"))?;
+            validate_name(name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
         }
         self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
         self.journal(
@@ -2565,7 +2656,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .folders
             .get(&id)
-            .ok_or_else(|| state_err("folder নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("folder নেই".into()))?;
         if folder.trashed {
             return Err(state_err("folder আগেই trash এ আছে"));
         }
@@ -2587,7 +2678,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .folders
             .get(&id)
-            .ok_or_else(|| state_err("folder নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("folder নেই".into()))?;
         if !folder.trashed {
             return Err(state_err("folder trash এ নেই"));
         }
@@ -2616,7 +2707,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .folders
             .get(&id)
-            .ok_or_else(|| state_err("folder নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("folder নেই".into()))?;
         let (base, name) = (folder.revision, folder.name.clone());
         // নিজের ভিতরে নিজেকে ঢোকানো যাবে না।
         let mut cursor = Some(parent);
@@ -2669,7 +2760,7 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&file_id)
             .cloned()
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         if current.trashed {
             return Err(state_err("trash এ থাকা file বদলানো যাবে না, আগে restore করুন"));
         }
@@ -2694,7 +2785,7 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&file_id)
             .cloned()
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         if current.trashed {
             return Err(state_err("trash এ থাকা file বদলানো যাবে না, আগে restore করুন"));
         }
@@ -2721,7 +2812,7 @@ impl<T: ChannelTransport> Engine<T> {
         if replacing.is_none() {
             self.check_name_available(&folder, name, None, None)?;
         } else {
-            validate_name(name).map_err(|_| state_err("এই নাম চলবে না"))?;
+            validate_name(name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
         }
         self.authorize_self(DeviceAction::Upload, Some(&folder), now)?;
         let descriptor = self
@@ -2738,7 +2829,9 @@ impl<T: ChannelTransport> Engine<T> {
                 .iter()
                 .any(|j| j.file_id == file_id && !j.is_finished())
         {
-            return Err(state_err("এই file এর upload আগেই queue তে আছে"));
+            return Err(EngineError::Duplicate(
+                "এই file এর upload আগেই queue তে আছে".into(),
+            ));
         }
         // Encrypted part গুলো disk এ spool হয়, RAM এ শুধু একটা
         // chunk আর একটা part এর ciphertext থাকে split এর সময়,
@@ -2821,7 +2914,9 @@ impl<T: ChannelTransport> Engine<T> {
             if current.manifest.plaintext_blake3 == manifest.plaintext_blake3
                 && current.manifest.total_plaintext_len == manifest.total_plaintext_len
             {
-                return Err(state_err("content একই, নতুন version তোলার দরকার নেই"));
+                return Err(EngineError::Duplicate(
+                    "content একই, নতুন version তোলার দরকার নেই".into(),
+                ));
             }
         } else {
             match check_duplicate(
@@ -2833,12 +2928,14 @@ impl<T: ChannelTransport> Engine<T> {
             ) {
                 DuplicateDecision::Proceed => {}
                 DuplicateDecision::AlreadyExists { name: existing, .. } => {
-                    return Err(state_err(&format!(
+                    return Err(EngineError::Duplicate(format!(
                         "একই file আগেই আছে: {existing}, আবার তোলা হলো না"
                     )));
                 }
                 DuplicateDecision::NameConflict { .. } => {
-                    return Err(state_err("একই নামে আলাদা file আছে, নাম বদলে আবার চেষ্টা করুন"));
+                    return Err(EngineError::AlreadyExists(
+                        "একই নামে আলাদা file আছে, নাম বদলে আবার চেষ্টা করুন".into(),
+                    ));
                 }
             }
         }
@@ -2850,7 +2947,9 @@ impl<T: ChannelTransport> Engine<T> {
                     && p.entry.manifest.total_plaintext_len == manifest.total_plaintext_len
             })
         {
-            return Err(state_err("একই file queue তেই আছে, আবার তোলা হলো না"));
+            return Err(EngineError::Duplicate(
+                "একই file queue তেই আছে, আবার তোলা হলো না".into(),
+            ));
         }
         let total_len = manifest.total_plaintext_len;
         let entry = FileEntry {
@@ -3289,7 +3388,7 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&id)
             .cloned()
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         self.authorize_self(DeviceAction::Download, Some(&entry.folder), now)?;
         let channel = self
             .channel
@@ -3555,7 +3654,7 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&file_id)
             .cloned()
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         let restored = self
             .versions
             .restore_entry(&current, revision)
@@ -3897,7 +3996,7 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&id)
             .cloned()
-            .ok_or_else(|| state_err("file নেই"))?;
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
         self.authorize_self(DeviceAction::Download, Some(&entry.folder), now)?;
         let path = self
             .cache_path(&id, entry.revision)
@@ -4001,7 +4100,7 @@ impl<T: ChannelTransport> Engine<T> {
                 Ok(_) => queued += 1,
                 // একই content বা queue তে আগেই আছে, এটা ব্যর্থতা
                 // নয়, sync এর স্বাভাবিক অবস্থা।
-                Err(e) if e.to_string().contains("একই") => {}
+                Err(EngineError::Duplicate(_)) => {}
                 // একটা file আটকালে বাকিগুলো থামবে না।
                 Err(e) => errors.push(format!("{name}: {e}")),
             }

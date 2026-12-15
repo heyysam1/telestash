@@ -78,10 +78,12 @@ pub const DRIVE_ENABLED_VALUE: &str = "DriveEnabled";
 /// Microsoft এর নথি: "Assign a Custom Icon and Label to a
 /// Drive Letter"। Installer install এর সময় বসায়, app drive
 /// add করলে ফিরিয়ে আনে, remove/uninstall এ সরিয়ে দেয়।
-/// DriveIcons key তেও installer Authenticated Users modify
-/// দেয়, নইলে admin ছাড়া app icon বদলাতে পারত না।
+/// Per-user key (HKCU): Explorer এটাও পড়ে, আর admin বা
+/// Authenticated Users কে HKLM DriveIcons এ modify দিতে হয়
+/// না, নইলে যেকোনো signed-in user সব drive এর icon/label
+/// বদলে বা মুছে দিতে পারত।
 pub const DRIVE_ICONS_KEY: &str =
-    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons";
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons";
 
 /// App folder এ থাকা logo file, installer ওখানেই রাখে।
 pub const DRIVE_ICON_FILE: &str = "TeleStash.ico";
@@ -294,7 +296,13 @@ impl DriveIconControl for SystemDriveIconControl {
         } else {
             current_label
         };
-        run_reg(&["delete", &key, "/f"])?;
+        // পুরো key মোছা নয়: অন্য program/ব্যবহারকারীর বসানো
+        // অন্য value/subkey থাকলে সেগুলো থাকবে। শুধু আমাদের
+        // DefaultIcon/DefaultLabel আর backup value সরবে।
+        let _ = run_reg(&["delete", &format!("{key}\\DefaultIcon"), "/f"]);
+        let _ = run_reg(&["delete", &format!("{key}\\DefaultLabel"), "/f"]);
+        let _ = run_reg(&["delete", &key, "/v", "TeleStashBackupIcon", "/f"]);
+        let _ = run_reg(&["delete", &key, "/v", "TeleStashBackupLabel", "/f"]);
         if let Some(icon) = restore_icon {
             let _ = run_reg(&[
                 "add",
@@ -588,28 +596,50 @@ impl ServiceControl for SystemServiceControl {
     }
 }
 
-/// sc query output থেকে STATE এর মান, যেমন RUNNING।
-/// Service না থাকলে None।
+/// Service এর অবস্থা, যেমন RUNNING। Service না থাকলে None।
 #[cfg(windows)]
 fn service_state() -> Result<Option<String>, String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(system32_exe("sc.exe"))
-        .args(["query", SERVICE_NAME])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Ok(None);
+    // sc.exe output parse নয়: Windows এর ভাষা বদলালে লেখা
+    // বদলে যায়। SCM API থেকে সরাসরি state code।
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS,
+    };
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("STATE") {
-            if let Some(state) = line.split_whitespace().last() {
-                return Ok(Some(state.to_string()));
-            }
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return Err("service manager খোলা যায়নি".into());
         }
+        let name = wide(SERVICE_NAME);
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        if service.is_null() {
+            CloseServiceHandle(manager);
+            return Ok(None);
+        }
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let ok = QueryServiceStatus(service, &mut status);
+        CloseServiceHandle(service);
+        CloseServiceHandle(manager);
+        if ok == 0 {
+            return Err("service অবস্থা পড়া যায়নি".into());
+        }
+        Ok(Some(
+            match status.dwCurrentState {
+                1 => "STOPPED",
+                2 => "START_PENDING",
+                3 => "STOP_PENDING",
+                4 => "RUNNING",
+                5 => "CONTINUE_PENDING",
+                6 => "PAUSE_PENDING",
+                7 => "PAUSED",
+                _ => "UNKNOWN",
+            }
+            .to_string(),
+        ))
     }
-    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -967,7 +997,7 @@ mod tests {
     fn drive_icon_key_uses_letter_without_colon() {
         assert_eq!(
             drive_icon_key('T'),
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T"
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T"
         );
         assert_eq!(drive_icon_key('t'), drive_icon_key('T'));
     }
