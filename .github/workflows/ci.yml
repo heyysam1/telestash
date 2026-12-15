@@ -140,11 +140,19 @@ jobs:
           # users may start/stop the service without admin
           # (sdset). The Explorer logo follows the current letter
           # from code, never a hard-coded DriveIcons\T entry.
+          # DriveLetter/DriveEnabled defaults are written by
+          # EnsureDriveStateDefaults only when missing, so an
+          # upgrade preserves the user's letter/on-off choice;
+          # there is no [Registry] flag for that in CI's Inno
+          # Setup, and a plain value entry would overwrite.
           foreach ($phrase in @(
             'Subkey: "SOFTWARE\TeleStash"',
-            'ValueName: "DriveLetter"',
-            'ValueName: "DriveEnabled"',
-            "createvalueifnotexists",
+            "procedure EnsureDriveStateDefaults",
+            "EnsureDriveStateDefaults;",
+            "if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then",
+            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T')",
+            "if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then",
+            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1')",
             "Permissions: authusers-modify",
             "Explorer\DriveIcons",
             "procedure SetDriveIcon",
@@ -163,6 +171,9 @@ jobs:
           }
           if ($script -match [regex]::Escape('DriveIcons\T\DefaultIcon')) {
             throw "Installer still hard-codes the drive icon on T:"
+          }
+          if ($script -match "createvalueifnotexists") {
+            throw "Installer uses createvalueifnotexists, which CI's Inno Setup does not recognise"
           }
           # Service must read the registry letter, and the app
           # must carry the metered check and letter change path.
