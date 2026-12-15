@@ -766,10 +766,13 @@ fn spawn_upload_worker(
     });
 }
 
-/// Lock/quit/startup এ plaintext মোছা: mount staging আর
-/// activity.log (নামসহ log, শুধু দেখার জন্য বানানো হয়)।
+/// Lock/quit/startup এ plaintext মোছা: mount staging,
+/// download এর অস্থায়ী plaintext spool, আর activity.log
+/// (নামসহ log, শুধু দেখার জন্য বানানো হয়)। Crash এ
+/// download মাঝপথে মরলে spool plaintext পড়ে থাকত।
 fn clear_plaintext(dir: &std::path::Path) {
     sweep_staging(&dir.join("mount-staging"));
+    sweep_download_spool(&dir.join("pending-spool"));
     let _ = std::fs::remove_file(dir.join("activity.log"));
 }
 
@@ -779,6 +782,22 @@ fn sweep_staging(dir: &std::path::Path) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("stage-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Download spool এর পড়ে থাকা download-* file মোছা। Upload
+/// resume এর part spool subfolder এ থাকে, সেগুলো ছোঁয়া হয়
+/// না, শুধু উপরের স্তরের download অস্থায়ী file।
+fn sweep_download_spool(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("download-")
+                && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -916,6 +935,16 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         match td_app::mount_backend::mount_folder(&mount_backend, &mountpoint) {
             Ok(session) => {
                 *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                // Fallback নামে mount হলে (~/TeleStash ব্যস্ত)
+                // কোথায় drive উঠল status এ বলা, নইলে
+                // ব্যবহারকারী আসল folder এই খুঁজবেন।
+                if mountpoint
+                    .file_name()
+                    .is_some_and(|name| name != "TeleStash")
+                    && status.is_empty()
+                {
+                    status = format!("Drive folder: {}", mountpoint.display());
+                }
             }
             Err(e) => {
                 status = if status.is_empty() {

@@ -148,10 +148,24 @@ impl<T: ChannelTransport> MountBackend<T> {
     }
 
     fn ensure_ready(&self) -> Result<(), VfsError> {
-        if self.state() == AppState::Locked {
-            return Err(VfsError::ReadOnly);
+        Self::lock_ready_engine(&self.engine).map(|_| ())
+    }
+
+    /// Unlock যাচাই engine lock এর ভিতরে, guard ফেরত: staged
+    /// file পড়া/লেখার সময় guard ধরে রাখলে মাঝপথে lock
+    /// ঢুকতে পারে না (lock কে engine lock এর জন্য অপেক্ষা
+    /// করতে হয়), আর clear_staged backend lock এর পেছনে
+    /// সারিতে থাকে। শুধু ensure_ready দেখে ছেড়ে দিলে যাচাই
+    /// আর কাজের মাঝে lock হয়ে plaintext staged কাজ চলত।
+    fn lock_ready_engine(
+        engine: &Arc<Mutex<Engine<T>>>,
+    ) -> Result<std::sync::MutexGuard<'_, Engine<T>>, VfsError> {
+        let engine = Self::lock_engine(engine);
+        if engine.is_unlocked() {
+            Ok(engine)
+        } else {
+            Err(VfsError::ReadOnly)
         }
-        Ok(())
     }
 
     pub fn state(&self) -> AppState {
@@ -174,12 +188,15 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// Dirty staged (queue এর পর আবার লেখা) এখানে ছোঁয়া হয়
     /// না, flush নিজে সেটা সামলায়।
     fn prune_queued(&mut self) {
-        // Staging file বাইরে থেকে মোছা হয়ে থাকলে: dirty নয়
-        // এমন staged ফেলে দেওয়া (পরের লেখায় আবার stage হবে),
-        // dirty টা থাকে যাতে read/write/flush পরিষ্কার error
-        // দেয়, চুপচাপ খালি file বলে চালানো নয়।
+        // Staging file বাইরে থেকে মোছা হয়ে থাকলে: dirty নয়,
+        // queue তেও নেই এমন staged ফেলে দেওয়া (পরের লেখায়
+        // আবার stage হবে)। Dirty আর queued টা থাকে: queued
+        // ফেলে দিলে job টা হারানো path নিয়ে চলতে থাকত আর
+        // একই নামে নতুন file বানালে finalize এ সংঘর্ষ হতো।
+        // থাকলে নিচের হিসাব job বাতিল করে dirty করে দেয়,
+        // read/write/flush পরিষ্কার error দেয়।
         self.staged
-            .retain(|_, staged| staged.dirty || staged.path.exists());
+            .retain(|_, staged| staged.dirty || staged.queued.is_some() || staged.path.exists());
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -201,6 +218,18 @@ impl<T: ChannelTransport> MountBackend<T> {
             if engine.index.files.contains_key(&file_id) {
                 if let Some(staged) = self.staged.remove(&key) {
                     let _ = std::fs::remove_file(&staged.path);
+                }
+            } else if !staged.path.exists() && engine.cancel_upload(job_id) {
+                // Queued staged এর staging file বাইরে থেকে
+                // মোছা: job বাতিল (হারানো path নিয়ে চললে
+                // ব্যর্থতা চুপচাপ থাকত, একই নামে নতুন file
+                // finalize এ সংঘর্ষ করত), staged dirty থাকে
+                // যাতে নামটা আটকে থাকে আর error পরিষ্কার হয়।
+                // বাতিল না হলে (finalize বাকি) queued ই থাকে,
+                // file index এ এলে ওপরের শাখা সরিয়ে দেবে।
+                if let Some(staged) = self.staged.get_mut(&key) {
+                    staged.queued = None;
+                    staged.dirty = true;
                 }
             } else if engine.pending_file_id(job_id).is_none()
                 || engine
@@ -342,7 +371,9 @@ impl<T: ChannelTransport> MountBackend<T> {
         }
         let (parent, name) = parent_and_name(path)?;
         validate_name(&name).map_err(|_| VfsError::InvalidName)?;
-        let mut engine = Self::lock_engine(&self.engine);
+        // Lock যাচাই এই guard এর ভিতরেই: ensure_ready র পর
+        // lock হয়ে গেলে নতুন staged plaintext বানানো নয়।
+        let mut engine = Self::lock_ready_engine(&self.engine)?;
         let folder = match self.resolve(&engine, &parent)? {
             Resolved::Folder(id) => id,
             Resolved::File(_) => return Err(VfsError::NotDirectory),
@@ -399,7 +430,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
         self.ensure_ready()?;
         self.prune_queued();
-        let engine = Self::lock_engine(&self.engine);
+        let engine = Self::lock_ready_engine(&self.engine)?;
         self.node_for(&engine, path)
     }
 
@@ -407,7 +438,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.ensure_ready()?;
         self.prune_queued();
         let (folder, child_folders, child_files) = {
-            let engine = Self::lock_engine(&self.engine);
+            let engine = Self::lock_ready_engine(&self.engine)?;
             let folder = match self.resolve(&engine, path)? {
                 Resolved::Folder(id) => id,
                 Resolved::File(_) => return Err(VfsError::NotDirectory),
@@ -486,6 +517,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.prune_queued();
         let size = size.min((MAX_FRAME / 2) as u32) as usize;
         if let Some(staged) = self.staged.get(&staged_key(path)) {
+            // Guard ধরে পড়া: মাঝপথে lock ঢুকবে না।
+            let _engine = Self::lock_ready_engine(&self.engine)?;
             return read_range(&staged.path, offset, size);
         }
         let mut engine = Self::lock_engine(&self.engine);
@@ -505,6 +538,10 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.ensure_ready()?;
         self.prune_queued();
         self.stage(path)?;
+        // Guard ধরে লেখা: ensure_ready র পর lock হয়ে গেলে
+        // staged plaintext এ লেখা চলবে না, লেখার মাঝেও lock
+        // ঢুকতে পারবে না।
+        let _engine = Self::lock_ready_engine(&self.engine)?;
         let staged = self.staged.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -662,7 +699,24 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         }
         // শুধু case বদল: গন্তব্য নিজেই, trash করা যাবে না।
         if staged_key(from) == staged_key(to) {
-            let mut engine = Self::lock_engine(&self.engine);
+            let mut engine = Self::lock_ready_engine(&self.engine)?;
+            // Queue তে থাকা file এর case বদল: pending entry তে
+            // পুরনো নাম, finalize এ সেটাই ফিরত। Job বাতিল
+            // rename এর আগেই: বাতিল ব্যর্থ হলে নাম বদলে error
+            // দেওয়ার অর্ধেক অবস্থা থাকবে না।
+            let queued = self.staged.get(&staged_key(from)).and_then(|s| s.queued);
+            if let Some((job_id, file_id)) = queued {
+                if engine.cancel_upload(job_id) {
+                    if let Some(staged) = self.staged.get_mut(&staged_key(from)) {
+                        staged.queued = None;
+                        staged.dirty = true;
+                    }
+                } else if !engine.index.files.contains_key(&file_id) {
+                    // Finalize বাকি: pending entry র পুরনো নামই
+                    // ফিরত, rename সফল বলা যাবে না।
+                    return Err(VfsError::Io);
+                }
+            }
             match self.resolve(&engine, from) {
                 Ok(Resolved::File(id)) => {
                     let current = engine
@@ -693,28 +747,23 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 Err(VfsError::NotFound) if self.staged.contains_key(&staged_key(from)) => {}
                 Err(e) => return Err(e),
             }
-            drop(engine);
-            // Queue তে থাকা নতুন file এর case বদল: pending
-            // entry তে পুরনো নাম, finalize এ সেটাই ফিরত। Job
-            // বাতিল করে staged dirty, flush এ নতুন নামে উঠবে।
-            let queued = self.staged.get(&staged_key(from)).and_then(|s| s.queued);
-            if let Some((job_id, file_id)) = queued {
-                let mut engine = Self::lock_engine(&self.engine);
-                if engine.cancel_upload(job_id) {
-                    if let Some(staged) = self.staged.get_mut(&staged_key(from)) {
-                        staged.queued = None;
-                        staged.dirty = true;
-                    }
-                } else if !engine.index.files.contains_key(&file_id) {
-                    // Finalize বাকি: pending entry র পুরনো নামই
-                    // ফিরত, rename সফল বলা যাবে না।
-                    return Err(VfsError::Io);
-                }
-            }
             if let Some(staged) = self.staged.get_mut(&staged_key(from)) {
                 staged.name = to_name;
             }
             return Ok(());
+        }
+
+        // গন্তব্যে flush না হওয়া সম্পাদনা (dirty staged) থাকলে
+        // replace rename নয়: চুপচাপ ফেলে দিলে সম্পাদনা
+        // হারাত, trash এও যেত না (index এ নেই বা পুরনো রূপ
+        // আছে)। আগে flush/বন্ধ করে তারপর replace।
+        if replace
+            && self
+                .staged
+                .get(&staged_key(to))
+                .is_some_and(|staged| staged.dirty)
+        {
+            return Err(VfsError::Io);
         }
 
         // Staging এ থাকা নতুন file (atomic save এর temp file
@@ -725,7 +774,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             .get(&staged_key(from))
             .is_some_and(|staged| staged.existing.is_none());
         if staged_is_new {
-            let mut engine = Self::lock_engine(&self.engine);
+            let mut engine = Self::lock_ready_engine(&self.engine)?;
             let folder = match self.resolve(&engine, &to_parent)? {
                 Resolved::Folder(id) => id,
                 Resolved::File(_) => return Err(VfsError::NotDirectory),
@@ -782,7 +831,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                         .map_err(|e| map_engine_error(&e))?;
                 }
             }
-            drop(engine);
+            // Guard ধরে staged সরানো: মাঝপথে lock ঢুকবে না।
             if destination_staged {
                 if let Some(old) = self.staged.remove(&staged_key(to)) {
                     let _ = std::fs::remove_file(&old.path);
@@ -798,7 +847,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             return Ok(());
         }
 
-        let mut engine = Self::lock_engine(&self.engine);
+        let mut engine = Self::lock_ready_engine(&self.engine)?;
         let from_resolved = self.resolve(&engine, from)?;
         let to_parent_id = match self.resolve(&engine, &to_parent)? {
             Resolved::Folder(id) => id,
@@ -821,17 +870,6 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         }
         // গন্তব্যে কিছু থাকলে replace ছাড়া নয়। ধরন অমিল আর
         // খালি না থাকা folder আগেই বাতিল, কিছু trash করার আগে।
-        // গন্তব্যের staged upload বাতিল করা না গেলে rename
-        // শুরুর আগেই থামা: নইলে replace এর পর পুরনো file
-        // finalize হয়ে ফিরে আসত।
-        if replace {
-            if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
-                let cancellable = engine.queue.job(job_id).is_some_and(|j| !j.is_finished());
-                if !cancellable {
-                    return Err(VfsError::Io);
-                }
-            }
-        }
         let mut trashed_destination: Option<Resolved> = None;
         if let Ok(existing) = self.resolve(&engine, to) {
             if !replace {
@@ -862,6 +900,21 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     return Err(VfsError::IsDirectory);
                 }
             }
+            // গন্তব্যের staged upload job trash/move এর আগেই
+            // বাতিল: পরে বাতিল ব্যর্থ হলে rename অর্ধেক হয়ে
+            // error ফিরত (গন্তব্য trash, উৎস সরানো)। বাতিল
+            // ব্যর্থ হলে এখনো কিছুই বদলায়নি। বাতিল সফল অথচ
+            // পরে move ব্যর্থ হলে staged dirty থাকে, flush এ
+            // আবার queue তে যাবে, সম্পাদনা হারাবে না।
+            if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
+                if !engine.cancel_upload(job_id) {
+                    return Err(VfsError::Io);
+                }
+                if let Some(staged) = self.staged.get_mut(&staged_key(to)) {
+                    staged.queued = None;
+                    staged.dirty = true;
+                }
+            }
             match existing {
                 Resolved::File(id) => {
                     engine
@@ -876,8 +929,21 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     trashed_destination = Some(Resolved::Folder(id));
                 }
             }
-        } else if self.staged.contains_key(&staged_key(to)) && !replace {
-            return Err(VfsError::AlreadyExists);
+        } else if self.staged.contains_key(&staged_key(to)) {
+            if !replace {
+                return Err(VfsError::AlreadyExists);
+            }
+            // শুধু staged গন্তব্য (index এ নেই): queued job
+            // move এর আগেই বাতিল, ওপরের একই কারণে।
+            if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
+                if !engine.cancel_upload(job_id) {
+                    return Err(VfsError::Io);
+                }
+                if let Some(staged) = self.staged.get_mut(&staged_key(to)) {
+                    staged.queued = None;
+                    staged.dirty = true;
+                }
+            }
         }
         let now = now_unix();
         let result = match from_resolved {
@@ -952,17 +1018,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             return Err(e);
         }
-        // গন্তব্যের staged queue তে থাকলে job ও বাতিল, নইলে
-        // replace করা file upload শেষে ফিরে আসত।
-        if let Some((job_id, _)) = self.staged.get(&staged_key(to)).and_then(|s| s.queued) {
-            // ওপরে যাচাই হয়েছে বাতিল করা যায়; তবু ব্যর্থ হলে
-            // staged টা রেখে দেওয়া হয় না, job টা finalize
-            // হলে file ফিরতে পারে বলে error ই সৎ উত্তর।
-            if !engine.cancel_upload(job_id) {
-                return Err(VfsError::Io);
-            }
-        }
-        drop(engine);
+        // গন্তব্যের queued job ওপরে, trash/move এর আগেই
+        // বাতিল হয়েছে। Guard ধরে staged সরানো: মাঝপথে
+        // lock ঢুকবে না।
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
         if let Some(old) = self.staged.remove(&staged_key(to)) {
             let _ = std::fs::remove_file(&old.path);
@@ -997,6 +1055,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.ensure_ready()?;
         self.prune_queued();
         self.stage(path)?;
+        let _engine = Self::lock_ready_engine(&self.engine)?;
         let staged = self.staged.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
         staged.dirty = true;
         let file = std::fs::OpenOptions::new()
@@ -1026,7 +1085,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             staged.name.clone(),
             staged.queued,
         );
-        let mut engine = Self::lock_engine(&self.engine);
+        let mut engine = Self::lock_ready_engine(&self.engine)?;
         // Queue তে যাওয়ার পর আবার লেখা হয়েছে: আগের job বাতিল
         // করে নতুন content queue তে যাবে। বাতিল না হলে (সব part
         // উঠে finalize বাকি) index এ file এলে সেটার replace
@@ -1385,17 +1444,126 @@ fn accept_pipe(first: bool, pipe_name: &str) -> io::Result<std::fs::File> {
 }
 
 /// Mac/Linux এ drive এর folder: `~/TeleStash`। TD_MOUNT_POINT
-/// দিয়ে বদলানো যায় (পরীক্ষা, অন্য জায়গায় রাখা)।
+/// দিয়ে বদলানো যায় (পরীক্ষা, অন্য জায়গায় রাখা), তবে শুধু
+/// absolute path: relative path কোন folder থেকে app উঠল তার
+/// ওপর নির্ভর করত। `~/TeleStash` ব্যবহার করা না গেলে
+/// (নিজের file আছে, file হয়ে আছে, বা symlink) পরের খালি
+/// নামটা (`~/TeleStash-2`, `-3`, ...) fallback: নিজের file
+/// আড়ালে যাবে না, আবার drive ও একেবারে বন্ধ থাকবে না।
+/// কোনটা বেছে নেওয়া হলো status এ দেখা যায়। HOME না থাকলে
+/// বা root হলে shared temp এ সবার একই অনুমানযোগ্য নাম নয়,
+/// user অনুযায়ী আলাদা নাম, নইলে অন্য user আগে থেকে ওই
+/// নামে symlink বসিয়ে mount নিজের দিকে টানতে পারত।
 #[cfg(unix)]
 pub fn folder_mountpoint() -> PathBuf {
-    if let Ok(path) = std::env::var("TD_MOUNT_POINT") {
-        if !path.trim().is_empty() {
-            return PathBuf::from(path);
+    folder_mountpoint_from(
+        std::env::var("TD_MOUNT_POINT").ok(),
+        std::env::var("HOME").ok(),
+        std::env::var("USER").ok(),
+        std::env::temp_dir(),
+    )
+}
+
+#[cfg(unix)]
+fn folder_mountpoint_from(
+    explicit: Option<String>,
+    home: Option<String>,
+    user: Option<String>,
+    temp: PathBuf,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path.trim());
+        if path.is_absolute() {
+            return path;
         }
     }
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() => PathBuf::from(home).join("TeleStash"),
-        _ => std::env::temp_dir().join("TeleStash"),
+    if let Some(home) = home {
+        let home = PathBuf::from(home.trim());
+        if home.is_absolute() && home.parent().is_some() {
+            for suffix in ["", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9"] {
+                let candidate = home.join(format!("TeleStash{suffix}"));
+                if usable_mountpoint(&candidate) {
+                    return candidate;
+                }
+            }
+            // সব নামই ব্যস্ত: আসল নামটাই ফেরত, mount_folder
+            // পরিষ্কার error দেবে কোন folder সরাতে হবে।
+            return home.join("TeleStash");
+        }
+    }
+    let who = user
+        .map(|name| {
+            name.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    temp.join(format!("TeleStash-{who}"))
+}
+
+/// Mountpoint হিসেবে চলবে কিনা: নেই (বানানো হবে), বা খালি
+/// আসল folder। Symlink, file, বা ভিতরে file থাকা folder
+/// চলবে না।
+#[cfg(unix)]
+fn usable_mountpoint(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        _ => false,
+    }
+}
+
+/// Mountpoint তৈরি/যাচাই। Symlink হলে mount নয়: mount
+/// symlink এর লক্ষ্যে বসত, সেখানকার file আড়ালে যেত আর
+/// folder টা কোথায় সেটাও অস্পষ্ট থাকত। File হয়ে থাকলে
+/// বা ভিতরে নিজের file থাকলেও নয়। না থাকলে বানানো হয়,
+/// শুধু owner এর অধিকার দিয়ে।
+#[cfg(unix)]
+fn prepare_mountpoint(mountpoint: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(mountpoint) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} একটা symlink, drive folder হিসেবে চলবে না। \
+             Symlink টা সরিয়ে আবার চেষ্টা করুন।",
+            mountpoint.display()
+        )),
+        Ok(meta) if !meta.is_dir() => Err(format!(
+            "{} folder নয়, একটা file। File টা সরিয়ে আবার চেষ্টা করুন।",
+            mountpoint.display()
+        )),
+        Ok(_) => {
+            let mut entries = std::fs::read_dir(mountpoint)
+                .map_err(|e| format!("{} folder পড়া গেল না: {e}", mountpoint.display()))?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "{} folder এ নিজের file আছে, খালি folder লাগবে। \
+                     File গুলো সরিয়ে আবার চেষ্টা করুন।",
+                    mountpoint.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(mountpoint)
+                .map_err(|e| format!("{} folder বানানো গেল না: {e}", mountpoint.display()))?;
+            // বানানোর পর আবার যাচাই: মাঝখানে কেউ symlink
+            // বসিয়ে থাকলে সেখানে mount নয়।
+            if std::fs::symlink_metadata(mountpoint)
+                .map(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+                .unwrap_or(true)
+            {
+                return Err(format!(
+                    "{} folder তৈরি করা গেল না, জায়গাটা বদলে গেছে। আবার চেষ্টা করুন।",
+                    mountpoint.display()
+                ));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(mountpoint, std::fs::Permissions::from_mode(0o700));
+            Ok(())
+        }
+        Err(e) => Err(format!("{} folder দেখা গেল না: {e}", mountpoint.display())),
     }
 }
 
@@ -1407,21 +1575,8 @@ pub fn mount_folder<T: ChannelTransport + Send + 'static>(
     backend: &Arc<Mutex<MountBackend<T>>>,
     mountpoint: &Path,
 ) -> Result<td_mount::fuse::FolderMount, String> {
-    match std::fs::read_dir(mountpoint) {
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                return Err(format!(
-                    "{} folder এ নিজের file আছে, খালি folder লাগবে। \
-                     File গুলো সরিয়ে আবার চেষ্টা করুন।",
-                    mountpoint.display()
-                ));
-            }
-        }
-        Err(_) => {
-            std::fs::create_dir_all(mountpoint)
-                .map_err(|e| format!("{} folder বানানো গেল না: {e}", mountpoint.display()))?;
-        }
-    }
+    prepare_mountpoint(mountpoint)?;
+
     td_mount::fuse::spawn_mount_backend(backend.clone(), mountpoint).map_err(|e| {
         #[cfg(target_os = "macos")]
         {
@@ -1671,6 +1826,45 @@ mod tests {
         assert!(backend.flush("/lost.txt").is_err());
         assert!(backend.lookup("/lost.txt").is_err());
 
+        // গন্তব্যে flush না হওয়া সম্পাদনা থাকলে replace
+        // rename বাতিল, সম্পাদনা চুপচাপ হারাবে না। Staged
+        // নতুন উৎস আর index এর উৎস, দুই পথেই।
+        backend.create("/victim.txt", false).unwrap();
+        backend.write("/victim.txt", 0, b"unflushed").unwrap();
+        backend.create("/attacker.txt", false).unwrap();
+        backend.write("/attacker.txt", 0, b"new").unwrap();
+        assert!(backend
+            .rename("/attacker.txt", "/victim.txt", true)
+            .is_err());
+        assert_eq!(backend.read("/victim.txt", 0, 100).unwrap(), b"unflushed");
+        assert_eq!(backend.read("/attacker.txt", 0, 100).unwrap(), b"new");
+        assert!(backend.rename("/DOC.txt", "/victim.txt", true).is_err());
+        assert_eq!(backend.read("/victim.txt", 0, 100).unwrap(), b"unflushed");
+        backend.remove("/victim.txt", false).unwrap();
+        backend.remove("/attacker.txt", false).unwrap();
+
+        // Queued staged এর staging file বাইরে থেকে মোছা হলে
+        // prune job বাতিল করে, staged dirty থাকে: নাম আটকে
+        // থাকে, একই নামে নতুন file বানানো যায় না, read/flush
+        // পরিষ্কার error।
+        backend.create("/orphan.txt", false).unwrap();
+        backend.write("/orphan.txt", 0, b"orphan data").unwrap();
+        backend.flush("/orphan.txt").unwrap();
+        let orphan_path = backend
+            .staged
+            .get(&staged_key("/orphan.txt"))
+            .unwrap()
+            .path
+            .clone();
+        std::fs::remove_file(&orphan_path).unwrap();
+        assert!(backend.lookup("/orphan.txt").is_err());
+        assert!(backend.create("/orphan.txt", false).is_err());
+        assert!(backend.flush("/orphan.txt").is_err());
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert!(backend.lookup("/orphan.txt").is_err());
+        backend.remove("/orphan.txt", false).unwrap();
+        assert!(backend.lookup("/orphan.txt").is_err());
+
         // Lock থাকলে state Locked, handle ReadOnly দেবে।
         engine.lock().unwrap().lock();
         assert_eq!(backend.state(), AppState::Locked);
@@ -1695,5 +1889,59 @@ mod tests {
         // নিজের file ছোঁয়া হয়নি।
         assert_eq!(std::fs::read(dir.join("mine.txt")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mountpoint_falls_back_when_primary_unusable() {
+        let home = std::env::temp_dir().join(format!(
+            "td-mountpoint-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("TeleStash")).unwrap();
+        std::fs::write(home.join("TeleStash").join("mine.txt"), b"mine").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        // Primary তে নিজের file: পরের খালি নাম fallback,
+        // নিজের file আড়ালে যায় না।
+        assert_eq!(
+            folder_mountpoint_from(None, Some(home_text.clone()), None, PathBuf::from("/tmp")),
+            home.join("TeleStash-2")
+        );
+        // Symlink primary ও চলবে না।
+        std::fs::remove_dir_all(home.join("TeleStash")).unwrap();
+        std::os::unix::fs::symlink(&home, home.join("TeleStash")).unwrap();
+        assert_eq!(
+            folder_mountpoint_from(None, Some(home_text.clone()), None, PathBuf::from("/tmp")),
+            home.join("TeleStash-2")
+        );
+        assert!(prepare_mountpoint(&home.join("TeleStash")).is_err());
+        // Explicit relative path উপেক্ষা, HOME এরটাই।
+        std::fs::remove_file(home.join("TeleStash")).unwrap();
+        assert_eq!(
+            folder_mountpoint_from(
+                Some("relative/path".into()),
+                Some(home_text),
+                None,
+                PathBuf::from("/tmp")
+            ),
+            home.join("TeleStash")
+        );
+        // HOME নেই/root: shared temp এ user অনুযায়ী নাম।
+        assert_eq!(
+            folder_mountpoint_from(None, None, Some("sami".into()), PathBuf::from("/tmp")),
+            PathBuf::from("/tmp/TeleStash-sami")
+        );
+        assert_eq!(
+            folder_mountpoint_from(
+                None,
+                Some("/".into()),
+                Some("sami".into()),
+                PathBuf::from("/tmp")
+            ),
+            PathBuf::from("/tmp/TeleStash-sami")
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

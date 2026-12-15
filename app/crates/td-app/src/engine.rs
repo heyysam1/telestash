@@ -2315,8 +2315,13 @@ impl<T: ChannelTransport> Engine<T> {
             let Ok(other) = VaultDescriptor::decode(document) else {
                 continue;
             };
+            // একই generation এ আলাদা আসল descriptor মানেও
+            // concurrent বদল (দুই device একই ভিত্তি থেকে
+            // বাড়িয়েছে)। কোনটা জিতবে cleanup ঠিক করবে না,
+            // মোছা যাবে না, নইলে অন্য device এর বদল হারিয়ে
+            // পুরনো passphrase/code ফিরত।
             if other.drive_id == descriptor.drive_id
-                && other.generation > descriptor.generation
+                && other.generation >= descriptor.generation
                 && other.verify_metadata(&dmk)
             {
                 self.last_error =
@@ -2367,7 +2372,7 @@ impl<T: ChannelTransport> Engine<T> {
                 // ভিতরে নতুন আসল descriptor থাকলে রাখা।
                 let embedded_newer = VaultDescriptor::decode(embedded).is_ok_and(|d| {
                     d.drive_id == descriptor.drive_id
-                        && d.generation > descriptor.generation
+                        && d.generation >= descriptor.generation
                         && d.verify_metadata(&dmk)
                 });
                 if !embedded_newer {
@@ -2783,6 +2788,7 @@ impl<T: ChannelTransport> Engine<T> {
         // বাদ নয়, সতর্কতা থাকবে।
         let mut all_records: Vec<JournalEnvelope> = Vec::new();
         let mut unreadable_journals = 0usize;
+        let mut missing_journals = 0usize;
         for m in messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}journal"))
@@ -2790,13 +2796,22 @@ impl<T: ChannelTransport> Engine<T> {
             match &m.document {
                 Some(blob) => match open_journal_batch(&dmk, blob) {
                     Ok(batch) => all_records.extend(batch),
+                    // AEAD মেলে না মানে record টা এই drive এর
+                    // আসল record নয় (ভুয়া/নষ্ট)। একটা ভুয়া
+                    // record channel এ বসিয়ে চিরদিন লেখা বন্ধ
+                    // রাখা যাবে না: সতর্কতা থাকবে, লেখা চলবে।
+                    // Download ব্যর্থ (document নেই) আলাদা:
+                    // আসল record হতে পারে, তখন লেখা বন্ধ।
                     Err(_) => unreadable_journals += 1,
                 },
-                None => unreadable_journals += 1,
+                None => missing_journals += 1,
             }
         }
         if unreadable_journals > 0 {
             warnings.push(format!("{unreadable_journals} journal record পড়া যায়নি"));
+        }
+        if missing_journals > 0 {
+            warnings.push(format!("{missing_journals} journal record download হয়নি"));
         }
         // ক্রম timestamp/device/counter। Dedup শুধু হুবহু একই
         // record এ; একই counter অন্য device থেকে আলাদা
@@ -2838,7 +2853,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.rebuild_versions_and_devices(&all_records);
 
         let snapshot = choose_latest_valid_snapshot_for(&snapshot_blobs, &dmk, drive_id.as_ref());
-        if missing_snapshots > 0 || unreadable_journals > 0 {
+        if missing_snapshots > 0 || missing_journals > 0 {
             self.index_incomplete = true;
         }
         if missing_snapshots > 0 {
@@ -3017,7 +3032,36 @@ impl<T: ChannelTransport> Engine<T> {
         self.pending_purges.clear();
         self.purged_file_ids.clear();
         let mut current: HashMap<FileId, (FileEntry, i64)> = HashMap::new();
+        // Index replay যে record বাতিল করে, version/device/
+        // purge হিসাবেও সেটা চলবে না। নইলে বাতিল FilePurged
+        // জীবন্ত file সরিয়ে দিত, বাতিল FileUpdated ভুয়া
+        // version বানাত। গোড়া থেকে simulation replay করে
+        // যাচাই। ব্যতিক্রম: একই পরিচয়ে আলাদা device record
+        // (clone) দ্বিতীয়টাও চলবে, revoke হারাবে না।
+        let mut sim = DriveIndex::new();
         for env in records {
+            let accepted = match sim.apply_journal(env) {
+                Ok(()) => true,
+                Err(c) if matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. }) => {
+                    true
+                }
+                Err(c)
+                    if matches!(c.kind, td_core::index::ConflictKind::DuplicateSequence)
+                        && matches!(
+                            env.record,
+                            JournalRecord::DeviceSeen { .. }
+                                | JournalRecord::DeviceChanged { .. }
+                                | JournalRecord::DeviceRemoved { .. }
+                                | JournalRecord::DeviceRejoined { .. }
+                        ) =>
+                {
+                    true
+                }
+                Err(_) => false,
+            };
+            if !accepted {
+                continue;
+            }
             match &env.record {
                 JournalRecord::FileAdded { entry } => {
                     self.purged_file_ids.remove(&entry.id);
@@ -4216,8 +4260,13 @@ impl<T: ChannelTransport> Engine<T> {
         Ok(out)
     }
 
-    /// File নামিয়ে সরাসরি writer এ, part ধরে ধরে। পুরো file
-    /// বা সব part একসাথে RAM এ থাকে না। Log সফল হলেই যায়।
+    /// File নামিয়ে writer এ, part ধরে ধরে। পুরো file বা সব
+    /// part একসাথে RAM এ থাকে না। Transactional: decrypt
+    /// আগে spool এর অস্থায়ী file এ, সব part আর পুরো file এর
+    /// hash মিললেই কেবল writer এ copy হয়। মাঝপথে part
+    /// নষ্ট/হারানো হলে writer এ এক byte ও যায় না, আধা
+    /// plaintext আসল file বলে চলতে পারে না। Log সফল
+    /// হলেই যায়।
     pub fn download_to_writer<W: std::io::Write>(
         &mut self,
         id: FileId,
@@ -4248,37 +4297,64 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let mut decryptor = td_core::parts::PartDecryptor::new(&entry.manifest, &file_key)?;
         // প্রতিটা part অস্থায়ী file এ নামে, সেখান থেকে টুকরো
-        // ধরে decrypt হয়। 512MiB part ও RAM এ ওঠে না।
+        // ধরে spool এর plaintext file এ decrypt হয়। 512MiB
+        // part ও RAM এ ওঠে না। Writer এ copy সবার শেষে,
+        // finish এ পুরো file এর hash মেলার পর।
         let spool = self.spool_root();
         std::fs::create_dir_all(&spool)?;
-        for (index, message_id) in &addresses {
-            let expected = entry
-                .manifest
-                .parts
-                .iter()
-                .find(|m| m.index == *index)
-                .map(|m| m.ciphertext_len)
-                .unwrap_or(0);
-            let tmp = spool.join(format!("download-{}", hex(&random_id()[..8])));
-            let result = (|| -> Result<()> {
-                let mut file = std::fs::File::create(&tmp)?;
-                let got =
-                    self.transport()
-                        .download_part_to_writer(channel.id, *message_id, &mut file)?;
-                file.sync_all()?;
-                drop(file);
-                if got != expected {
-                    return Err(state_err("part এর মাপ মিলছে না, channel এর file নষ্ট হতে পারে"));
-                }
-                let mut file = std::fs::File::open(&tmp)?;
-                decryptor.decrypt_part_reader(&mut file, writer)?;
-                Ok(())
-            })();
-            let _ = std::fs::remove_file(&tmp);
-            result?;
-        }
-        let written = decryptor.finish(writer)?;
-        writer.flush()?;
+        let plain_tmp = spool.join(format!("download-plain-{}", hex(&random_id()[..8])));
+        let result = (|| -> Result<u64> {
+            let mut plain = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&plain_tmp)?;
+            for (index, message_id) in &addresses {
+                let expected = entry
+                    .manifest
+                    .parts
+                    .iter()
+                    .find(|m| m.index == *index)
+                    .map(|m| m.ciphertext_len)
+                    .unwrap_or(0);
+                let tmp = spool.join(format!("download-{}", hex(&random_id()[..8])));
+                let part_result = (|| -> Result<()> {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)?;
+                    let got = self.transport().download_part_to_writer(
+                        channel.id,
+                        *message_id,
+                        &mut file,
+                    )?;
+                    file.sync_all()?;
+                    drop(file);
+                    if got != expected {
+                        return Err(state_err("part এর মাপ মিলছে না, channel এর file নষ্ট হতে পারে"));
+                    }
+                    let mut file = std::fs::File::open(&tmp)?;
+                    decryptor.decrypt_part_reader(&mut file, &mut plain)?;
+                    Ok(())
+                })();
+                let _ = std::fs::remove_file(&tmp);
+                part_result?;
+            }
+            let written = decryptor.finish(&mut plain)?;
+            plain.sync_all()?;
+            drop(plain);
+            // যাচাই শেষ, এখনই writer এ। Copy নিজে ব্যর্থ হলে
+            // writer এ আধা থাকতে পারে, সেটা writer এর নিজের
+            // সমস্যা; যাচাই না হওয়া data কখনোই যায় না।
+            let mut plain = std::fs::File::open(&plain_tmp)?;
+            let copied = std::io::copy(&mut plain, writer)?;
+            if copied != written {
+                return Err(state_err("download copy অসম্পূর্ণ হয়েছে"));
+            }
+            writer.flush()?;
+            Ok(written)
+        })();
+        let _ = std::fs::remove_file(&plain_tmp);
+        let written = result?;
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -4369,7 +4445,8 @@ impl<T: ChannelTransport> Engine<T> {
         // সেগুলো orphan হয়ে channel এ থেকে যেত আর caption
         // rebuild এ purge হওয়া file ফিরিয়ে আনতে পারত। Scan
         // ব্যর্থ হলে intent record এর আগেই থামা, অর্ধেক মোছা নয়।
-        let mut caption_parts: std::collections::BTreeMap<FileId, Vec<i64>> = Default::default();
+        let mut caption_parts: std::collections::BTreeMap<FileId, Vec<(u64, i64)>> =
+            Default::default();
         let messages = self.transport().scan_channel(channel.id)?;
         for m in messages.iter().filter(|m| m.caption.starts_with("TD1.")) {
             if m.message_id <= 0 || m.message_id > i64::from(i32::MAX) {
@@ -4380,7 +4457,7 @@ impl<T: ChannelTransport> Engine<T> {
                     caption_parts
                         .entry(caption.file_id)
                         .or_default()
-                        .push(m.message_id);
+                        .push((caption.revision, m.message_id));
                 }
             }
         }
@@ -4401,6 +4478,19 @@ impl<T: ChannelTransport> Engine<T> {
                     0,
                 ),
             };
+            // অন্য device এর নতুন revision channel এ থাকলে
+            // এই purge পুরনো অবস্থা ধরে চলছে: নতুন part
+            // মোছা যাবে না, completion ও নয়। Sync করে আবার।
+            if base_revision > 0
+                && caption_parts
+                    .get(&id)
+                    .is_some_and(|parts| parts.iter().any(|(rev, _)| *rev > base_revision))
+            {
+                errors.push(format!(
+                    "{name}: নতুন revision পাওয়া গেছে, purge বন্ধ, sync করে আবার চেষ্টা করুন"
+                ));
+                continue;
+            }
             // ধাপ ১: intent record আগে। এটা গেলেই file তালিকা
             // থেকে সরে, restore বন্ধ। এটা ব্যর্থ হলে part ছোঁয়া
             // হয় না, file আগের মতোই trash এ থাকে।
@@ -4426,8 +4516,15 @@ impl<T: ChannelTransport> Engine<T> {
             for v in self.versions.versions_of(&id) {
                 message_ids.extend(v.part_addresses.iter().map(|(_, m)| *m));
             }
-            if let Some(ids) = caption_parts.get(&id) {
-                message_ids.extend(ids.iter().copied());
+            if let Some(parts) = caption_parts.get(&id) {
+                // শুধু purge হওয়া revision পর্যন্ত part।
+                // base জানা না থাকলে (0) আগের আচরণ।
+                message_ids.extend(
+                    parts
+                        .iter()
+                        .filter(|(rev, _)| base_revision == 0 || *rev <= base_revision)
+                        .map(|(_, m)| *m),
+                );
             }
             message_ids.retain(|m| !keep.contains(m) && !deleted.contains(m));
             message_ids.sort_unstable();
@@ -6084,6 +6181,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_download_writes_nothing_to_writer() {
+        let (mut engine, _codes) = setup_engine();
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "corrupt.bin", &data, 1_700_000_000)
+            .unwrap();
+        engine.run_queue(1_700_000_000).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let message_id = engine.index.files[&file_id].part_addresses[0].1;
+        // Channel এর part এর শেষ byte নষ্ট: decrypt/hash মিলবে
+        // না। Transactional download এ writer এ আধা plaintext
+        // যাবে না, আগের লেখা হুবহু থাকবে।
+        {
+            let mut transport = engine.transport();
+            let message = transport
+                .messages
+                .iter_mut()
+                .find(|(_, id, _, _)| *id == message_id)
+                .unwrap();
+            let last = message.3.len() - 1;
+            message.3[last] ^= 0xff;
+        }
+        let mut out = b"keep".to_vec();
+        assert!(engine
+            .download_to_writer(file_id, &mut out, 1_700_000_100)
+            .is_err());
+        assert_eq!(out, b"keep");
+    }
+
+    #[test]
     fn existing_channel_recovery_and_caption_rebuild() {
         let (mut engine, codes) = setup_engine();
         let data = b"hello telegram drive".to_vec();
@@ -6751,6 +6878,42 @@ mod tests {
         ]);
         assert!(!engine.devices.devices.contains_key(&other));
         assert!(engine.devices.removed.contains(&other));
+    }
+
+    #[test]
+    fn rejected_records_do_not_rebuild_versions_or_purge() {
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "live.bin", b"live data", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let entry = engine.index.files.values().next().unwrap().clone();
+        let env = |sequence: u64, record: JournalRecord| JournalEnvelope {
+            sequence,
+            device_id: [9u8; 16],
+            timestamp_unix: 100 + sequence as i64,
+            lamport: sequence,
+            record,
+        };
+        // জীবন্ত file এর FilePurged index বাতিল করে; rebuild
+        // এও purged ধরা যাবে না, নইলে load এ file সরত।
+        engine.rebuild_versions_and_devices(&[
+            env(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(entry.clone()),
+                },
+            ),
+            env(
+                2,
+                JournalRecord::FilePurged {
+                    id: entry.id,
+                    base_revision: entry.revision,
+                },
+            ),
+        ]);
+        assert!(!engine.purged_file_ids.contains(&entry.id));
+        assert!(engine.pending_purges.is_empty());
     }
 
     #[test]
