@@ -55,10 +55,22 @@ jobs:
       - name: Fetch WinFsp (driver installer and DLL)
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest
-          $msi = $rel.assets | Where-Object { $_.name -match '^winfsp-.*\.msi$' } | Select-Object -First 1
-          if (-not $msi) { throw "No WinFsp MSI in latest release" }
-          Invoke-WebRequest $msi.browser_download_url -OutFile installer/windows/winfsp-installer.msi
+          # Pinned version + SHA256 (M6): "latest" নিলে
+          # যেকোনো দিন অজানা driver installer এ ঢুকে যেত।
+          # Version বাড়ালে hash ও একসাথে বদলাতে হবে, দুটোই
+          # WinFsp release note থেকে।
+          $winfspVersion = "2.2.26323"
+          $winfspSha256 = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-$winfspVersion.msi"
+          Invoke-WebRequest $url -OutFile installer/windows/winfsp-installer.msi
+          $actual = (Get-FileHash installer/windows/winfsp-installer.msi -Algorithm SHA256).Hash
+          if ($actual -ne $winfspSha256) {
+            throw "WinFsp MSI checksum mismatch: $actual"
+          }
+          $signature = Get-AuthenticodeSignature installer/windows/winfsp-installer.msi
+          if ($signature.Status -ne "Valid") {
+            throw "WinFsp MSI signature is not valid: $($signature.Status)"
+          }
           # Administrative install only extracts files; it does not
           # install the driver on the runner.
           $extract = Join-Path $PWD "winfsp-extract"
@@ -122,19 +134,50 @@ jobs:
               throw "Installer agreement checkbox code missing: $phrase"
             }
           }
-          # The T: drive must carry the Tele Stash logo in Explorer:
-          # installer writes DriveIcons\T\DefaultIcon pointing at
-          # the installed .ico, and uninstall removes the key.
+          # Drive state lives in HKLM\SOFTWARE\TeleStash: the
+          # service reads DriveLetter/DriveEnabled at start, the
+          # app writes them from Settings (authusers-modify), and
+          # users may start/stop the service without admin
+          # (sdset). The Explorer logo follows the current letter
+          # from code, never a hard-coded DriveIcons\T entry.
           foreach ($phrase in @(
-            "Explorer\DriveIcons\T\DefaultIcon",
-            "Explorer\DriveIcons\T\DefaultLabel",
+            'Subkey: "SOFTWARE\TeleStash"',
+            'ValueName: "DriveLetter"',
+            'ValueName: "DriveEnabled"',
+            "createvalueifnotexists",
+            "Permissions: authusers-modify",
+            "Explorer\DriveIcons",
+            "procedure SetDriveIcon",
+            "procedure ClearDriveIcon",
             "{app}\TeleStash.ico",
-            "RegDeleteKeyIncludingSubkeys(HKLM,",
-            "DriveIcons\T'"
+            "RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash')",
+            "sdset {#ServiceName}",
+            "(A;;LCRPWPCR;;;AU)",
+            "failureflag {#ServiceName} 1",
+            "runasoriginaluser",
+            "--autostart"
           )) {
             if ($script -notmatch [regex]::Escape($phrase)) {
-              throw "Installer drive icon code missing: $phrase"
+              throw "Installer drive state/icon code missing: $phrase"
             }
+          }
+          if ($script -match [regex]::Escape('DriveIcons\T\DefaultIcon')) {
+            throw "Installer still hard-codes the drive icon on T:"
+          }
+          # Service must read the registry letter, and the app
+          # must carry the metered check and letter change path.
+          $svcMain2 = Get-Content app\crates\td-service\src\main.rs -Raw
+          foreach ($phrase in @("DriveLetter", "DriveEnabled", "SOFTWARE\TeleStash")) {
+            if ($svcMain2 -notmatch [regex]::Escape($phrase)) {
+              throw "td-service does not read drive state from registry: $phrase"
+            }
+          }
+          $installRs = Get-Content app\crates\td-app\src\install.rs -Raw
+          if ($installRs -notmatch 'INetworkCostManager') {
+            throw "install.rs lost the metered connection check"
+          }
+          if ($installRs -notmatch 'change_drive_letter') {
+            throw "install.rs lost the drive letter change path"
           }
           # Short welcome/finished text, real task checkboxes only
           # (no pin-to-taskbar/Start promises Windows blocks), the
@@ -180,6 +223,18 @@ jobs:
           }
           if ($svcMain -notmatch 'SERVICE_RUNNING') {
             throw "td-service never reports SERVICE_RUNNING"
+          }
+          # Installer must verify the service reached RUNNING
+          # after start and fail Setup if it did not, silent
+          # mode included: a broken install must not look done.
+          foreach ($phrase in @(
+            "function ServiceRunning",
+            "Pos('RUNNING', String(Output))",
+            "RaiseException('The Tele Stash drive service did not start."
+          )) {
+            if ($script -notmatch [regex]::Escape($phrase)) {
+              throw "Installer service RUNNING verification missing: $phrase"
+            }
           }
           $installRs = Get-Content app\crates\td-app\src\install.rs -Raw
           if ($installRs -match 'Command::new\("ie4uinit\.exe"\)') {
