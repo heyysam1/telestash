@@ -105,6 +105,8 @@ struct MockServer {
     /// এতগুলো upload সফল হওয়ার পর network কেটে যাবে।
     uploads_before_cut: Option<usize>,
     upload_attempts: usize,
+    /// পরের delete ব্যর্থ হবে (purge crash অনুকরণ)।
+    fail_next_delete: bool,
 }
 
 impl MockServer {
@@ -146,6 +148,7 @@ impl MockServer {
             flood_remaining: 0,
             uploads_before_cut: None,
             upload_attempts: 0,
+            fail_next_delete: false,
         }))
     }
 
@@ -199,6 +202,17 @@ impl MockServer {
             .count()
     }
 
+    fn record_message_count(&self, channel_id: i64, kind: &str) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| {
+                m.channel_id == channel_id
+                    && !m.deleted
+                    && m.caption == format!("{RECORD_CAPTION_PREFIX}{kind}")
+            })
+            .count()
+    }
+
     fn contains_plaintext(&self, needle: &[u8]) -> bool {
         self.messages.iter().any(|m| {
             m.bytes.windows(needle.len()).any(|w| w == needle)
@@ -237,6 +251,10 @@ impl MockTransport {
         let phone = self.require_account()?;
         let mut server = self.server.borrow_mut();
         server.gate()?;
+        if server.fail_next_delete {
+            server.fail_next_delete = false;
+            return Err(EngineError::Transport("delete ব্যর্থ (test)".into()));
+        }
         let rights = server.rights(channel_id, &phone)?;
         if !rights.can_delete {
             return Err(EngineError::Transport("delete করার অধিকার নেই".into()));
@@ -1209,6 +1227,124 @@ fn trash_purge_needs_grace_confirmation_and_owner() {
     // নতুন engine এও file ফিরে আসে না।
     let fresh = second_device(&server, &channel);
     assert!(fresh.index.files.is_empty());
+}
+
+#[test]
+fn change_passphrase_removes_old_descriptor_copies() {
+    let (server, mut engine, _codes, channel) = setup_owner();
+    upload(&mut engine, "a.bin", b"secret-data");
+    // বদলের আগে পুরনো descriptor/snapshot copy আছে।
+    assert!(server.borrow().record_message_count(channel.id, "snapshot") >= 1);
+    engine
+        .change_passphrase(PASSPHRASE, "new river lantern mango cloud")
+        .unwrap();
+    // পুরনো মোড়ক থাকা copy আর channel এ নেই: একটা descriptor,
+    // একটা snapshot (বর্তমান descriptor সহ)।
+    assert_eq!(
+        server
+            .borrow()
+            .record_message_count(channel.id, "descriptor"),
+        1
+    );
+    assert_eq!(
+        server.borrow().record_message_count(channel.id, "snapshot"),
+        1
+    );
+    // নতুন PC তে পুরনো passphrase চলে না, নতুনটা চলে।
+    let mut fresh = login(&server, "+8801000000001", "12345", Some("hunter2"));
+    fresh.choose_existing_channel(channel).unwrap();
+    assert!(fresh.unlock(PASSPHRASE).is_err());
+    fresh.unlock("new river lantern mango cloud").unwrap();
+    assert_eq!(fresh.index.files.len(), 1);
+}
+
+#[test]
+fn purge_crash_after_intent_resumes_and_blocks_restore() {
+    let (server, mut engine, _codes, channel) = setup_owner();
+    upload(&mut engine, "old.bin", b"old data");
+    let file_id = *engine.index.files.keys().next().unwrap();
+    engine.trash_file(file_id, NOW).unwrap();
+    let parts = server.borrow().part_message_count(channel.id);
+    assert!(parts > 0);
+    // Part মোছা ব্যর্থ: intent record গেছে, part রয়ে গেছে।
+    server.borrow_mut().fail_next_delete = true;
+    assert_eq!(engine.purge_trash(NOW + 31 * 86_400, true).unwrap(), 0);
+    assert_eq!(server.borrow().part_message_count(channel.id), parts);
+    // File তালিকায় নেই, restore হয় না।
+    assert!(engine.index.files.is_empty());
+    assert!(engine.restore_file(file_id, NOW + 31 * 86_400).is_err());
+    // নতুন engine (crash এর পরের অবস্থা): file ফেরে না,
+    // purge আবার চালালে বাকি part মুছে শেষ হয়।
+    let mut fresh = second_device(&server, &channel);
+    assert!(fresh.index.files.is_empty());
+    assert_eq!(fresh.purge_trash(NOW + 31 * 86_400, true).unwrap(), 1);
+    assert_eq!(server.borrow().part_message_count(channel.id), 0);
+    let fresh2 = second_device(&server, &channel);
+    assert!(fresh2.index.files.is_empty());
+}
+
+#[test]
+fn purge_deletes_duplicate_parts_and_purged_file_stays_gone() {
+    let (server, mut engine, _codes, channel) = setup_owner();
+    upload(&mut engine, "old.bin", b"old data");
+    let file_id = *engine.index.files.keys().next().unwrap();
+    // একই part আবার ওঠা copy channel এ পড়ে আছে, index এর
+    // ঠিকানায় নেই। Entry ধরে মুছলে এটা orphan থেকে যেত।
+    let orphan = {
+        let mut srv = server.borrow_mut();
+        let part = srv
+            .messages
+            .iter()
+            .find(|m| {
+                m.channel_id == channel.id
+                    && !m.deleted
+                    && !m.caption.starts_with(RECORD_CAPTION_PREFIX)
+            })
+            .map(|m| (m.caption.clone(), m.bytes.clone()))
+            .unwrap();
+        srv.next_message += 1;
+        let id = srv.next_message;
+        srv.messages.push(MockMessage {
+            channel_id: channel.id,
+            id,
+            caption: part.0.clone(),
+            bytes: part.1.clone(),
+            deleted: false,
+        });
+        part
+    };
+    // Local cache copy ও purge এ যাবে।
+    let cache_dir = std::env::temp_dir().join(format!("td-purge-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    engine.cache_dir = Some(cache_dir.clone());
+    let cached = engine.download_to_cache(file_id, NOW).unwrap();
+    assert!(cached.exists());
+    engine.trash_file(file_id, NOW).unwrap();
+    assert_eq!(engine.purge_trash(NOW + 31 * 86_400, true).unwrap(), 1);
+    assert_eq!(server.borrow().part_message_count(channel.id), 0);
+    assert!(!cached.exists());
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    // Orphan copy কোনোভাবে ফিরে এলেও (আবার upload/forward)
+    // আর snapshot হারালেও purge হওয়া file তালিকায় ফিরবে না।
+    {
+        let mut srv = server.borrow_mut();
+        srv.next_message += 1;
+        let id = srv.next_message;
+        srv.messages.push(MockMessage {
+            channel_id: channel.id,
+            id,
+            caption: orphan.0,
+            bytes: orphan.1,
+            deleted: false,
+        });
+        for m in srv.messages.iter_mut() {
+            if m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
+                m.deleted = true;
+            }
+        }
+    }
+    let fresh = second_device(&server, &channel);
+    assert!(fresh.index.files.is_empty(), "{:?}", fresh.index.files);
 }
 
 #[test]
