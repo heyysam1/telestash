@@ -368,6 +368,15 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ThrottledReader<R
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::future::Future;
+        // Metered হয়ে গেলে চলমান upload ও থামবে, শুধু পরের
+        // part নয়। Error পেলে queue retry তে যাবে, metered
+        // কাটলে আবার উঠবে।
+        if crate::install::metered_now() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "metered connection: upload paused",
+            )));
+        }
         if let Some(sleep) = &mut self.sleep {
             match sleep.as_mut().poll(cx) {
                 std::task::Poll::Ready(()) => self.sleep = None,
@@ -1920,6 +1929,29 @@ mod tests {
             Duration::from_secs(1)
         );
         assert_eq!(transfer_duration(0, Some(100)), Duration::ZERO);
+    }
+
+    #[test]
+    fn upload_reader_stops_when_metered() {
+        use tokio::io::AsyncReadExt as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        crate::install::set_metered_now(true);
+        let result = runtime.block_on(async {
+            let mut reader = ThrottledReader::new(Cursor::new(vec![1u8; 64]), None);
+            let mut buf = [0u8; 8];
+            reader.read(&mut buf).await
+        });
+        crate::install::set_metered_now(false);
+        assert!(result.is_err(), "metered হলে upload reader থামবে");
+        let ok = runtime.block_on(async {
+            let mut reader = ThrottledReader::new(Cursor::new(vec![1u8; 64]), None);
+            let mut buf = [0u8; 8];
+            reader.read(&mut buf).await
+        });
+        assert_eq!(ok.unwrap(), 8);
     }
 
     #[test]

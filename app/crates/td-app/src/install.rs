@@ -106,7 +106,9 @@ impl DriveStateStore for SystemDriveStateStore {
     fn read_letter(&mut self) -> Option<char> {
         let out = run_reg(&["query", DRIVE_STATE_KEY, "/v", DRIVE_LETTER_VALUE]).ok()?;
         let value = parse_reg_default(&out)?;
-        value.chars().next().and_then(|c| valid_letter(c).ok())
+        // "XY" জাতীয় নষ্ট মান থেকে প্রথম অক্ষর ধরে নিলে app আর
+        // service আলাদা letter ভাবত (service কঠোরভাবে পড়ে)।
+        parse_drive_letter_input(&value).ok()
     }
     fn write_letter(&mut self, letter: char) -> Result<(), String> {
         let letter = valid_letter(letter)?;
@@ -692,7 +694,30 @@ pub fn cost_is_metered(cost: u32) -> bool {
 /// Chromium ও background update আটকাতে এটাই ব্যবহার করে।
 /// নতুন dependency ছাড়া সরাসরি COM ডাক, তাই GUID আর
 /// vtable হাতে লেখা: GetCost IUnknown এর পরের প্রথম method।
+/// শেষ জানা metered অবস্থা, lock ছাড়া পড়া যায়। Upload চলা
+/// অবস্থায় engine এর lock worker এর হাতে থাকে, queue র
+/// metered_pause বসানোর আগেই চলমান part টা থামাতে upload
+/// reader এই পতাকাটা দেখে: নইলে metered হওয়ার পরও পুরো
+/// 512MiB part উঠে যেত।
+static METERED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn metered_now() -> bool {
+    METERED_NOW.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_metered_now(metered: bool) {
+    METERED_NOW.store(metered, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn connection_is_metered() -> Option<bool> {
+    let result = connection_is_metered_inner();
+    if let Some(metered) = result {
+        set_metered_now(metered);
+    }
+    result
+}
+
+fn connection_is_metered_inner() -> Option<bool> {
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicBool, Ordering};
