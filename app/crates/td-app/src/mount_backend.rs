@@ -1223,7 +1223,8 @@ fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let name: Vec<u16> = format!("{}\0", td_mount::ipc::PIPE_NAME)
@@ -1256,7 +1257,7 @@ fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
         let handle = CreateNamedPipeW(
             name.as_ptr(),
             flags,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             8,
             64 * 1024,
             64 * 1024,

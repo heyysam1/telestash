@@ -575,6 +575,10 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     if !session_path.exists() {
         return Ok(());
     }
+    // WAL আগে ও পরে পড়া: মাঝে checkpoint হলে main এ নতুন
+    // data, wal ছোট/মোছা। পরে wal থাকলে সেটাই নতুন, না
+    // থাকলে checkpoint হয়ে main এই আছে ধরা হয়।
+    let _wal_before = std::fs::read(session_sidecar_path(session_path, "-wal")).unwrap_or_default();
     let main = std::fs::read(session_path)?;
     let wal = std::fs::read(session_sidecar_path(session_path, "-wal")).unwrap_or_default();
     let bundle = encode_session_bundle(&main, &wal);
@@ -582,8 +586,19 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
         .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে মোড়ানো যায়নি".into()))?;
     let wrapped = session_wrapped_path(session_path);
     let tmp = session_sidecar_path(session_path, ".dpapi.tmp");
-    std::fs::write(&tmp, &protected)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&protected)?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, &wrapped)?;
+    // Rename এর পর wrapped file আবার sync, তারপরই plaintext
+    // মোছা: crash এ মোড়ানো copy নষ্ট/অর্ধেক থাকলে session
+    // হারাত।
+    if let Ok(f) = std::fs::File::open(&wrapped) {
+        let _ = f.sync_all();
+    }
     std::fs::remove_file(session_path)?;
     let _ = std::fs::remove_file(session_sidecar_path(session_path, "-wal"));
     let _ = std::fs::remove_file(session_sidecar_path(session_path, "-shm"));
@@ -1561,9 +1576,9 @@ impl ChannelTransport for GrammersTransport {
         descriptor_ids.sort_unstable_by(|a, b| b.cmp(a));
         snapshot_ids.sort_unstable_by(|a, b| b.cmp(a));
         let keep_descriptors: std::collections::HashSet<i64> =
-            descriptor_ids.into_iter().take(16).collect();
+            descriptor_ids.into_iter().take(32).collect();
         let keep_snapshots: std::collections::HashSet<i64> =
-            snapshot_ids.into_iter().take(8).collect();
+            snapshot_ids.into_iter().take(32).collect();
         let mut out = Vec::new();
         for (message, caption) in captions {
             let cap = if caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {

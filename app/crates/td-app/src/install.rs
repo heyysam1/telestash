@@ -163,6 +163,29 @@ impl DriveStateStore for SystemDriveStateStore {
     }
 }
 
+/// App এর state folder registry তে লিখে রাখা, যাতে uninstall
+/// (admin হিসেবে চলতে পারে, {userprofile} তখন admin এর)
+/// আসল user এর folder টাই খুঁজে পায়। ব্যর্থ হলে চুপ: এটা
+/// শুধু uninstall এর সুবিধা, app চলা আটকাবে না।
+pub fn record_state_dir(dir: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = run_reg(&[
+            "add",
+            DRIVE_STATE_KEY,
+            "/v",
+            "StateDir",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &dir.to_string_lossy(),
+            "/f",
+        ]);
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
 /// Letter টা এখন অন্য কিছু ব্যবহার করছে কিনা।
 pub trait LetterProbe {
     fn letter_in_use(&self, letter: char) -> bool;

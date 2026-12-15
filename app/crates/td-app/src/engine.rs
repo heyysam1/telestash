@@ -162,7 +162,7 @@ pub fn passphrase_strong_enough(passphrase: &str) -> bool {
     let words: Vec<&str> = passphrase.split_whitespace().collect();
     let distinct: std::collections::BTreeSet<String> =
         words.iter().map(|w| w.to_lowercase()).collect();
-    if words.len() >= 5 && distinct.len() >= 4 {
+    if words.len() >= 5 && distinct.len() >= 5 && passphrase.chars().count() >= 25 {
         return true;
     }
     if words.len() == 4 && distinct.len() == 4 && passphrase.chars().count() >= 20 {
@@ -319,26 +319,31 @@ pub trait ChannelTransport {
 /// Session secret কোথায় থাকবে। আসল app এ OS keyring, test এ
 /// memory। Secret এর ভিতরে DMK থাকে বলে এটা কখনো file এ নয়।
 pub trait SessionStore: Send {
-    fn save(&mut self, secret: &str) -> Result<()>;
-    fn load(&mut self) -> Result<Option<String>>;
-    fn clear(&mut self) -> Result<()>;
+    /// Target drive অনুযায়ী আলাদা: এক drive এর session অন্য
+    /// drive এর জায়গা দখল/মুছে দেবে না।
+    fn save(&mut self, target: &str, secret: &str) -> Result<()>;
+    fn load(&mut self, target: &str) -> Result<Option<String>>;
+    fn clear(&mut self, target: &str) -> Result<()>;
 }
 
 #[derive(Default)]
 pub struct MemorySessionStore {
-    secret: Option<String>,
+    secrets: std::collections::HashMap<String, zeroize::Zeroizing<String>>,
 }
 
 impl SessionStore for MemorySessionStore {
-    fn save(&mut self, secret: &str) -> Result<()> {
-        self.secret = Some(secret.to_string());
+    fn save(&mut self, target: &str, secret: &str) -> Result<()> {
+        self.secrets.insert(
+            target.to_string(),
+            zeroize::Zeroizing::new(secret.to_string()),
+        );
         Ok(())
     }
-    fn load(&mut self) -> Result<Option<String>> {
-        Ok(self.secret.clone())
+    fn load(&mut self, target: &str) -> Result<Option<String>> {
+        Ok(self.secrets.get(target).map(|s| s.to_string()))
     }
-    fn clear(&mut self) -> Result<()> {
-        self.secret = None;
+    fn clear(&mut self, target: &str) -> Result<()> {
+        self.secrets.remove(target);
         Ok(())
     }
 }
@@ -348,27 +353,27 @@ impl SessionStore for MemorySessionStore {
 pub struct KeyringSessionStore;
 
 impl KeyringSessionStore {
-    fn entry() -> Result<keyring::Entry> {
-        keyring::Entry::new("telegram-drive", "drive-session")
+    fn entry(target: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new("telegram-drive", target)
             .map_err(|e| EngineError::State(format!("keyring: {e}")))
     }
 }
 
 impl SessionStore for KeyringSessionStore {
-    fn save(&mut self, secret: &str) -> Result<()> {
-        Self::entry()?
+    fn save(&mut self, target: &str, secret: &str) -> Result<()> {
+        Self::entry(target)?
             .set_password(secret)
             .map_err(|e| EngineError::State(format!("keyring: {e}")))
     }
-    fn load(&mut self) -> Result<Option<String>> {
-        match Self::entry()?.get_password() {
+    fn load(&mut self, target: &str) -> Result<Option<String>> {
+        match Self::entry(target)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(EngineError::State(format!("keyring: {e}"))),
         }
     }
-    fn clear(&mut self) -> Result<()> {
-        match Self::entry()?.delete_credential() {
+    fn clear(&mut self, target: &str) -> Result<()> {
+        match Self::entry(target)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(EngineError::State(format!("keyring: {e}"))),
         }
@@ -529,6 +534,10 @@ pub struct VaultDescriptor {
     /// দিয়ে খালি drive খুলে তার ওপর snapshot বসানো যাবে না।
     /// পুরনো descriptor এ নেই, unlock এর পর যোগ হয়ে যায়।
     pub verifier: Option<([u8; 24], Vec<u8>)>,
+    /// প্রতিবার বদলে বাড়ে। পুরনো descriptor আবার post করে
+    /// (replay) পুরনো passphrase/code ফিরিয়ে আনা ঠেকাতে:
+    /// বাছাই generation ধরে, message id ধরে নয়।
+    pub generation: u64,
 }
 
 const DESCRIPTOR_VERIFIER_AAD: &[u8] = b"telegram-drive/descriptor-verifier/v1";
@@ -598,6 +607,7 @@ impl VaultDescriptor {
             }
             None => out.push(0),
         }
+        out.extend_from_slice(&self.generation.to_be_bytes());
         out
     }
 
@@ -675,14 +685,22 @@ impl VaultDescriptor {
             }
             Some(_) => return Err(state_err("descriptor নষ্ট")),
         };
-        if off != data.len() {
-            return Err(state_err("descriptor নষ্ট"));
-        }
+        // Generation: পুরনো descriptor এ নেই (0)।
+        let generation = if off == data.len() {
+            0
+        } else {
+            let g = u64::from_be_bytes(take(data, &mut off, 8)?.try_into().unwrap());
+            if off != data.len() {
+                return Err(state_err("descriptor নষ্ট"));
+            }
+            g
+        };
         Ok(Self {
             drive_id,
             passphrase_wrapped,
             recovery: RecoveryCodeSet { entries },
             verifier,
+            generation,
         })
     }
 }
@@ -776,6 +794,9 @@ pub struct Engine<T: ChannelTransport> {
     /// FilePurgeStarted গেছে কিন্তু FilePurged এখনো যায়নি এমন
     /// file: part মোছা মাঝপথে আটকেছে। পরের purge এ শেষ হবে।
     pending_purges: std::collections::BTreeSet<FileId>,
+    /// Journal/snapshot পড়া না গেলে index অসম্পূর্ণ: লেখা বন্ধ,
+    /// নইলে অসম্পূর্ণ তালিকা snapshot হয়ে আসলটা ঢেকে দিত।
+    index_incomplete: bool,
     /// Journal এ FilePurged হয়ে যাওয়া file। Caption rebuild এ
     /// পড়ে থাকা orphan part থেকে file ফিরে এলেও তালিকায়
     /// উঠবে না, purge শেষ মানেই শেষ।
@@ -841,6 +862,7 @@ impl<T: ChannelTransport> Engine<T> {
             snapshot_created_unix: None,
             versions: VersionStore::new(),
             pending_purges: Default::default(),
+            index_incomplete: false,
             purged_file_ids: Default::default(),
             cache_dir: None,
             spool_dir: None,
@@ -1163,13 +1185,14 @@ impl<T: ChannelTransport> Engine<T> {
         else {
             return;
         };
-        let secret = format!(
+        let secret = zeroize::Zeroizing::new(format!(
             "v1:{}:{}:{}",
             channel.id,
             hex(&descriptor.drive_id),
             hex(&dmk.0)
-        );
-        match self.session_store.save(&secret) {
+        ));
+        let target = format!("drive-{}", hex(&descriptor.drive_id));
+        match self.session_store.save(&target, &secret) {
             Ok(()) => self.session_error = None,
             Err(e) => self.session_error = Some(e.to_string()),
         }
@@ -1178,13 +1201,15 @@ impl<T: ChannelTransport> Engine<T> {
     /// Keyring এ session থাকলে passphrase ছাড়াই খোলা। Channel আর
     /// descriptor আগে বাছা থাকতে হবে, drive মিললেই খুলবে।
     pub fn restore_session(&mut self) -> Result<bool> {
-        let Some(secret) = self.session_store.load()? else {
-            return Ok(false);
-        };
-        let parts: Vec<&str> = secret.split(':').collect();
         let (Some(channel), Some(descriptor)) = (&self.channel, &self.descriptor) else {
             return Ok(false);
         };
+        let target = format!("drive-{}", hex(&descriptor.drive_id));
+        let Some(secret) = self.session_store.load(&target)? else {
+            return Ok(false);
+        };
+        let secret = zeroize::Zeroizing::new(secret);
+        let parts: Vec<&str> = secret.split(':').collect();
         if parts.len() != 4
             || parts[0] != "v1"
             || parts[1].parse::<i64>().ok() != Some(channel.id)
@@ -1504,10 +1529,19 @@ impl<T: ChannelTransport> Engine<T> {
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
             .max_by_key(|m| m.message_id);
         let descriptor = match newest_descriptor {
-            Some(m) => Some(
-                m.document
-                    .as_deref()
-                    .and_then(|d| VaultDescriptor::decode(d).ok())
+            Some(_) => Some(
+                messages
+                    .iter()
+                    .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
+                    .filter_map(|m| {
+                        let d = m
+                            .document
+                            .as_deref()
+                            .and_then(|b| VaultDescriptor::decode(b).ok())?;
+                        Some((d.generation, m.message_id, d))
+                    })
+                    .max_by_key(|(generation, message_id, _)| (*generation, *message_id))
+                    .map(|(_, _, d)| d)
                     .ok_or_else(|| {
                         state_err(
                             "vault descriptor পড়া যায়নি, channel বা connection যাচাই করে আবার চেষ্টা করুন",
@@ -1529,7 +1563,7 @@ impl<T: ChannelTransport> Engine<T> {
                             .and_then(|d| VaultDescriptor::decode(&d).ok())?;
                         Some((m.message_id, descriptor))
                     })
-                    .max_by_key(|(message_id, _)| *message_id)
+                    .max_by_key(|(message_id, d)| (d.generation, *message_id))
                     .map(|(_, descriptor)| descriptor);
                 match anchored {
                     Some(d) => Some(d),
@@ -1624,8 +1658,10 @@ impl<T: ChannelTransport> Engine<T> {
             passphrase_wrapped: wrap_master_key(passphrase.as_bytes(), &dmk, self.kdf)?,
             recovery,
             verifier: None,
+            generation: 1,
         };
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
@@ -1682,14 +1718,17 @@ impl<T: ChannelTransport> Engine<T> {
         let newest = messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
-            .max_by_key(|m| m.message_id);
-        if let Some(message) = newest {
-            if let Some(bytes) = &message.document {
-                if let Ok(descriptor) = VaultDescriptor::decode(bytes) {
-                    if descriptor.drive_id == current.drive_id {
-                        self.descriptor = Some(descriptor);
-                    }
-                }
+            .filter_map(|m| {
+                let d = m
+                    .document
+                    .as_deref()
+                    .and_then(|b| VaultDescriptor::decode(b).ok())?;
+                (d.drive_id == current.drive_id).then_some((d.generation, m.message_id, d))
+            })
+            .max_by_key(|(generation, message_id, _)| (*generation, *message_id));
+        if let Some((generation, _, descriptor)) = newest {
+            if generation >= current.generation {
+                self.descriptor = Some(descriptor);
             }
         }
     }
@@ -1738,6 +1777,7 @@ impl<T: ChannelTransport> Engine<T> {
             return;
         }
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         if self
             .transport
             .post_record(channel.id, "descriptor", &descriptor.encode())
@@ -1779,7 +1819,18 @@ impl<T: ChannelTransport> Engine<T> {
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
             .map(|m| m.message_id)
             .collect();
-        let newest_descriptor = descriptor_ids.iter().max().copied();
+        let newest_descriptor = messages
+            .iter()
+            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
+            .filter_map(|m| {
+                let d = m
+                    .document
+                    .as_deref()
+                    .and_then(|b| VaultDescriptor::decode(b).ok())?;
+                Some((d.generation, m.message_id))
+            })
+            .max()
+            .map(|(_, id)| id);
         let mut delete: Vec<i64> = descriptor_ids
             .into_iter()
             .filter(|id| Some(*id) != newest_descriptor)
@@ -1794,7 +1845,11 @@ impl<T: ChannelTransport> Engine<T> {
                 .and_then(extract_snapshot_descriptor)
                 .is_some_and(|d| d == current)
         });
-        if has_current_snapshot {
+        // Download ব্যর্থ snapshot (document None) বৈধ হতে পারে:
+        // পড়া যায়নি বলে মুছে ফেলা যাবে না। এমন snapshot থাকলে
+        // snapshot মোছাই বন্ধ, শুধু descriptor copy মোছা হবে।
+        let unreadable_snapshot = snapshots.iter().any(|m| m.document.is_none());
+        if has_current_snapshot && !unreadable_snapshot {
             for m in snapshots {
                 let embedded = m.document.as_deref().and_then(extract_snapshot_descriptor);
                 if embedded.as_deref() != Some(current.as_slice()) {
@@ -1841,6 +1896,7 @@ impl<T: ChannelTransport> Engine<T> {
             .position(|e| e.used)
             .filter(|i| !used_before.get(*i).copied().unwrap_or(true));
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         let posted = self
             .transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
@@ -1930,6 +1986,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
@@ -1945,8 +2002,14 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn lock(&mut self) {
         // Lock মানে keyring session ও মুছে যাবে, আবার passphrase।
-        if let Err(e) = self.session_store.clear() {
-            self.session_error = Some(e.to_string());
+        let target = self
+            .descriptor
+            .as_ref()
+            .map(|d| format!("drive-{}", hex(&d.drive_id)));
+        if let Some(target) = target {
+            if let Err(e) = self.session_store.clear(&target) {
+                self.session_error = Some(e.to_string());
+            }
         }
         // MasterKey drop হলেই memory মুছে যায় (ZeroizeOnDrop)।
         self.dmk = None;
@@ -1981,6 +2044,7 @@ impl<T: ChannelTransport> Engine<T> {
             .ok_or_else(|| state_err("vault নেই"))?;
         let code = descriptor.recovery.add_code(&dmk, self.kdf)?;
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
@@ -2016,6 +2080,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
         descriptor.ensure_verifier(&dmk);
+        descriptor.generation = descriptor.generation.saturating_add(1);
         self.transport
             .post_record(channel.id, "descriptor", &descriptor.encode())?;
         self.descriptor = Some(descriptor);
@@ -2064,11 +2129,19 @@ impl<T: ChannelTransport> Engine<T> {
             .clone();
         let drive_id = self.descriptor.as_ref().map(|d| d.drive_id);
         let messages = self.transport.scan_channel(channel.id)?;
+        self.index_incomplete = false;
         let mut warnings: Vec<String> = Vec::new();
 
-        let snapshot_blobs: Vec<Vec<u8>> = messages
+        let snapshot_messages: Vec<&ScannedMessage> = messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot"))
+            .collect();
+        let missing_snapshots = snapshot_messages
+            .iter()
+            .filter(|m| m.document.is_none())
+            .count();
+        let snapshot_blobs: Vec<Vec<u8>> = snapshot_messages
+            .iter()
             .filter_map(|m| m.document.clone())
             .collect();
         // সব journal record, sequence অনুযায়ী। Device তালিকা আর
@@ -2132,6 +2205,14 @@ impl<T: ChannelTransport> Engine<T> {
         self.rebuild_versions_and_devices(&all_records);
 
         let snapshot = choose_latest_valid_snapshot_for(&snapshot_blobs, &dmk, drive_id.as_ref());
+        if missing_snapshots > 0 || unreadable_journals > 0 {
+            self.index_incomplete = true;
+        }
+        if missing_snapshots > 0 {
+            warnings.push(format!(
+                "{missing_snapshots} snapshot download হয়নি, পুরনো snapshot থেকে তালিকা আসতে পারে"
+            ));
+        }
         if snapshot.is_none() && !snapshot_blobs.is_empty() {
             warnings.push("কোনো snapshot পড়া যায়নি, caption থেকে তালিকা ফেরানো হয়েছে".into());
         }
@@ -2213,6 +2294,8 @@ impl<T: ChannelTransport> Engine<T> {
         // Purge মাঝপথে আটকে থাকা file তালিকায় ফিরবে না,
         // caption rebuild এ উঠে এলেও নয়। Part বাকি থাকলে
         // পরের purge চালালে মোছা শেষ হবে।
+        self.pending_purges
+            .extend(self.index.purging.iter().copied());
         for id in &self.pending_purges {
             self.index.files.remove(id);
         }
@@ -2403,6 +2486,11 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     fn journal(&mut self, record: JournalRecord, now: i64) -> Result<()> {
+        if self.index_incomplete {
+            return Err(state_err(
+                "তালিকা অসম্পূর্ণ পড়া হয়েছে (journal/snapshot download ব্যর্থ), লেখা বন্ধ। Connection ঠিক করে app আবার খুলুন",
+            ));
+        }
         let channel = self
             .channel
             .clone()
@@ -3562,6 +3650,9 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
                 self.pending_purges.insert(id);
+                // তালিকা থেকে সরানো, কিন্তু index.purging এ
+                // entry র ঠিকানা snapshot এ থেকে যায়।
+                self.index.files.remove(&id);
             }
             // ধাপ ২: আসল part মোছা। Entry, version আর caption
             // scan তিন জায়গার ঠিকানাই, যাতে কোনো copy orphan
@@ -4756,10 +4847,18 @@ pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TD_HOME") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".telegram-drive")
+    // HOME/USERPROFILE না থাকলে চলতি folder ("." ) নয়: সেটা
+    // যেকোনো জায়গা হতে পারে, session সেখানে পড়ে থাকত।
+    // Windows এ LOCALAPPDATA, শেষ ভরসা temp folder।
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if std::env::var("USERPROFILE").is_err() && std::env::var("HOME").is_err() {
+            return PathBuf::from(local).join("TeleStash");
+        }
+    }
+    match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        Ok(home) if !home.is_empty() => PathBuf::from(home).join(".telegram-drive"),
+        _ => std::env::temp_dir().join("telegram-drive-state"),
+    }
 }
 
 #[cfg(test)]
@@ -5082,11 +5181,25 @@ mod tests {
         let (mut engine, _codes) = setup_engine();
         let channel = engine.channel.clone().unwrap();
         // একই session store ভাগ করে নতুন engine, যেন app আবার খুলল।
-        let store_secret = engine.session_store.load().unwrap();
+        let store_secret = engine
+            .session_store
+            .load(&format!(
+                "drive-{}",
+                hex(&engine.descriptor.as_ref().unwrap().drive_id)
+            ))
+            .unwrap();
         assert!(store_secret.is_some(), "unlock এর পর session থাকবে");
         let transport = std::mem::take(&mut engine.transport);
         let mut store = MemorySessionStore::default();
-        store.save(&store_secret.unwrap()).unwrap();
+        store
+            .save(
+                &format!(
+                    "drive-{}",
+                    hex(&engine.descriptor.as_ref().unwrap().drive_id)
+                ),
+                &store_secret.unwrap(),
+            )
+            .unwrap();
         let mut fresh = Engine::new(transport, Settings::default())
             .with_test_params()
             .with_session_store(Box::new(store));
@@ -5095,7 +5208,14 @@ mod tests {
         assert_eq!(fresh.state, SetupState::Ready);
         // Lock করলে session মুছে যাবে, আর ফিরবে না।
         fresh.lock();
-        assert!(fresh.session_store.load().unwrap().is_none());
+        assert!(fresh
+            .session_store
+            .load(&format!(
+                "drive-{}",
+                hex(&fresh.descriptor.as_ref().unwrap().drive_id)
+            ))
+            .unwrap()
+            .is_none());
         assert!(!fresh.restore_session().unwrap());
     }
 
@@ -5259,7 +5379,15 @@ mod tests {
         let channel = engine.channel.clone().unwrap();
         let transport = std::mem::take(&mut engine.transport);
         let mut store = MemorySessionStore::default();
-        store.save(&hex(&[9u8; 32])).unwrap();
+        store
+            .save(
+                &format!(
+                    "drive-{}",
+                    hex(&engine.descriptor.as_ref().unwrap().drive_id)
+                ),
+                &hex(&[9u8; 32]),
+            )
+            .unwrap();
         let mut fresh = Engine::new(transport, Settings::default())
             .with_test_params()
             .with_session_store(Box::new(store));

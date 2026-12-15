@@ -697,6 +697,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     }
     let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
+    td_app::install::record_state_dir(&dir);
     // Logon এ Run entry দিয়ে উঠলে (--autostart) settings এ
     // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
     // এর HKLM entry admin ছাড়া সরানো যায় না, এই পথেই toggle
