@@ -217,41 +217,98 @@ fn set_autostart(enabled: bool) {
 }
 
 type AppEngine = Engine<AppTransport>;
+type MountBackendShared = Arc<Mutex<td_app::mount_backend::MountBackend<AppTransport>>>;
+#[cfg(unix)]
+type FolderMountSlot = Arc<Mutex<Option<td_mount::fuse::FolderMount>>>;
+#[cfg(not(unix))]
+type FolderMountSlot = Arc<Mutex<Option<()>>>;
 
-/// Drive যোগ/সরানো আসল service এ। সফল হলেই settings
-/// বদলায়; ব্যর্থ হলে আগের অবস্থাই থাকে, error status এ।
-fn apply_drive_present(engine: &mut AppEngine, present: bool) -> String {
-    let mut svc = td_app::install::SystemServiceControl;
-    let mut icon = td_app::install::SystemDriveIconControl;
-    let mut store = td_app::install::SystemDriveStateStore;
-    let letter = engine.settings.drive_letter;
-    let result = if present {
-        td_app::install::add_drive(&mut svc, &mut icon, &mut store, letter)
-    } else {
-        td_app::install::remove_drive(&mut svc, &mut icon, &mut store, letter)
-    };
-    match result {
-        Ok(outcome) => {
-            engine.settings.drive_enabled = present;
-            match outcome.warning {
-                Some(warning) => format!(
-                    "{} Logo could not be updated: {warning}",
-                    if present {
-                        "Drive added."
-                    } else {
-                        "Drive removed."
-                    }
-                ),
-                None => {
-                    if present {
-                        "Drive added".into()
-                    } else {
-                        "Drive removed".into()
+/// Drive যোগ/সরানো: Windows এ আসল service, Mac/Linux এ
+/// ~/TeleStash folder mount। সফল হলেই settings বদলায়;
+/// ব্যর্থ হলে আগের অবস্থাই থাকে, error status এ। Engine lock
+/// mount/unmount এর সময় ধরা থাকে না: FUSE ডাক backend হয়ে
+/// engine চাইতে পারে, lock ধরে থাকলে deadlock হতো।
+fn apply_drive_present(
+    engine: &Arc<Mutex<AppEngine>>,
+    present: bool,
+    mount_backend: &MountBackendShared,
+    folder_mount: &FolderMountSlot,
+) -> String {
+    #[cfg(windows)]
+    {
+        let _ = (mount_backend, folder_mount);
+        let mut engine = engine.lock().unwrap();
+        let mut svc = td_app::install::SystemServiceControl;
+        let mut icon = td_app::install::SystemDriveIconControl;
+        let mut store = td_app::install::SystemDriveStateStore;
+        let letter = engine.settings.drive_letter;
+        let result = if present {
+            td_app::install::add_drive(&mut svc, &mut icon, &mut store, letter)
+        } else {
+            td_app::install::remove_drive(&mut svc, &mut icon, &mut store, letter)
+        };
+        match result {
+            Ok(outcome) => {
+                engine.settings.drive_enabled = present;
+                match outcome.warning {
+                    Some(warning) => format!(
+                        "{} Logo could not be updated: {warning}",
+                        if present {
+                            "Drive added."
+                        } else {
+                            "Drive removed."
+                        }
+                    ),
+                    None => {
+                        if present {
+                            "Drive added".into()
+                        } else {
+                            "Drive removed".into()
+                        }
                     }
                 }
             }
+            Err(e) => e,
         }
-        Err(e) => e,
+    }
+    #[cfg(unix)]
+    {
+        if present {
+            if folder_mount
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                engine.lock().unwrap().settings.drive_enabled = true;
+                return "Drive added".into();
+            }
+            let mountpoint = td_app::mount_backend::folder_mountpoint();
+            match td_app::mount_backend::mount_folder(mount_backend, &mountpoint) {
+                Ok(session) => {
+                    *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                    engine.lock().unwrap().settings.drive_enabled = true;
+                    format!("Drive added: {}", mountpoint.display())
+                }
+                Err(e) => e,
+            }
+        } else {
+            let session = folder_mount
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(session) = session {
+                if let Err(e) = session.umount_and_join() {
+                    return format!("Drive folder unmount হয়নি: {e}");
+                }
+            }
+            engine.lock().unwrap().settings.drive_enabled = false;
+            "Drive removed".into()
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (engine, present, mount_backend, folder_mount);
+        "Drive is not supported on this system".into()
     }
 }
 
@@ -837,12 +894,36 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let _ = td_app::install::SystemDriveIconControl.set_drive_icon(letter);
         }
     }
+    let drive_enabled = engine.settings.drive_enabled;
     let engine = Arc::new(Mutex::new(engine));
-    // Drive এর service এই pipe দিয়ে file চায়। Lock থাকলে
-    // backend নিজেই ReadOnly বলে, তাই সবসময় চালু থাকা নিরাপদ।
+    // Windows: service pipe দিয়ে file চায়। Mac/Linux: একই
+    // backend ~/TeleStash folder এ mount হয়। Lock থাকলে
+    // backend নিজেই notice file দেখায়, তাই mount সবসময়
+    // থাকা নিরাপদ, app বন্ধ হলে folder unmount হয়ে যায়।
     #[cfg(windows)]
-    let mount_backend =
+    let mount_backend: MountBackendShared =
         td_app::mount_backend::spawn_pipe_server(engine.clone(), dir.join("mount-staging"));
+    #[cfg(unix)]
+    let mount_backend: MountBackendShared = Arc::new(Mutex::new(
+        td_app::mount_backend::MountBackend::new(engine.clone(), dir.join("mount-staging")),
+    ));
+    let folder_mount: FolderMountSlot = Arc::new(Mutex::new(None));
+    #[cfg(unix)]
+    if drive_enabled {
+        let mountpoint = td_app::mount_backend::folder_mountpoint();
+        match td_app::mount_backend::mount_folder(&mount_backend, &mountpoint) {
+            Ok(session) => {
+                *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+            }
+            Err(e) => {
+                status = if status.is_empty() {
+                    e
+                } else {
+                    format!("{status} {e}")
+                };
+            }
+        }
+    }
     let worker_running = Arc::new(AtomicBool::new(false));
     let window = MainWindow::new()?;
     window.set_page(page_for_state(&engine.lock().unwrap().state).into());
@@ -861,7 +942,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         let worker = worker_running.clone();
         let last_activity = last_activity.clone();
-        #[cfg(windows)]
         let mount_backend = mount_backend.clone();
         std::thread::spawn(move || {
             let mut tick = 0u64;
@@ -926,7 +1006,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 if locked_now {
                     // Engine lock ছাড়া অবস্থায় staged plaintext
                     // মোছা, backend এর map সহ।
-                    #[cfg(windows)]
                     mount_backend
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -968,11 +1047,29 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let mut purge_armed = false;
     let mut logo_pending_existing: Option<bool> = None;
     let activity = last_activity.clone();
-    #[cfg(windows)]
     let mount_backend_action = mount_backend.clone();
+    let folder_mount_action = folder_mount.clone();
     window.on_action(move |action| {
         activity.store(now_unix(), Ordering::SeqCst);
         let Some(window) = weak.upgrade() else { return };
+        // Drive যোগ/সরানো engine lock ছাড়া: folder mount/unmount
+        // এর সময় FUSE ডাক engine চাইতে পারে।
+        if matches!(
+            action.as_str(),
+            "drive-on" | "drive-off" | "remove-drive" | "add-drive"
+        ) {
+            let present = matches!(action.as_str(), "drive-on" | "add-drive");
+            let status = apply_drive_present(
+                &eng,
+                present,
+                &mount_backend_action,
+                &folder_mount_action,
+            );
+            let mut engine = eng.lock().unwrap();
+            let _ = engine.save_local_state(&dir2);
+            refresh(&window, &engine, &status);
+            return;
+        }
         let mut engine = eng.lock().unwrap();
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
@@ -1058,8 +1155,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 }
                 // Drive toggle শুধু settings নয়, আসল service ও
                 // চালু/বন্ধ হয়, ব্যর্থ হলে settings আগেরটাই।
-                "drive-on" => status = apply_drive_present(&mut engine, true),
-                "drive-off" => status = apply_drive_present(&mut engine, false),
                 a if a.starts_with("drive-letter-") => {
                     status = apply_letter_change(
                         &mut engine,
@@ -1067,16 +1162,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     );
                 }
                 "remove-drive-ask" => window.set_show_remove_warning(true),
-                "remove-drive" => {
-                    // Warning popup UI তে দেখানো হয়েছে, হ্যাঁ এখানে
-                    // এসেছে। Service বন্ধ, drive সরে যাবে, app থাকবে।
-                    // Explorer এর logo icon ও সাথে সরে যাবে।
-                    status = apply_drive_present(&mut engine, false);
-                }
-                "add-drive" => {
-                    // Service চালু, Explorer এ logo icon ও ফিরবে।
-                    status = apply_drive_present(&mut engine, true);
-                }
                 "theme-dark" => engine.settings.dark = true,
                 "theme-light" => engine.settings.dark = false,
                 "autostart-on" => {
@@ -1185,7 +1270,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         refresh(&window, &engine, &status);
         drop(engine);
         if action.as_str() == "lock" {
-            #[cfg(windows)]
             mount_backend_action
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1296,12 +1380,15 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let eng = engine.clone();
         let dir2 = dir.clone();
         let weak = window.as_weak();
+        let mount_backend = mount_backend.clone();
+        let folder_mount = folder_mount.clone();
         tray.on_toggle_drive(move || {
+            // Tray toggle ও আসল drive চালু/বন্ধ করে, শুধু
+            // settings এর পতাকা নয়। Mount/unmount engine lock
+            // ছাড়া, FUSE ডাকের deadlock এড়াতে।
+            let present = !eng.lock().unwrap().settings.drive_enabled;
+            let status = apply_drive_present(&eng, present, &mount_backend, &folder_mount);
             let mut engine = eng.lock().unwrap();
-            // Tray toggle ও আসল service চালু/বন্ধ করে, শুধু
-            // settings এর পতাকা নয়।
-            let present = !engine.settings.drive_enabled;
-            let status = apply_drive_present(&mut engine, present);
             let _ = engine.save_local_state(&dir2);
             if let Some(window) = weak.upgrade() {
                 refresh(&window, &engine, &status);
@@ -1327,7 +1414,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let eng = engine.clone();
         let dir2 = dir.clone();
         let weak = window.as_weak();
-        #[cfg(windows)]
         let mount_backend = mount_backend.clone();
         tray.on_lock_drive(move || {
             {
@@ -1340,7 +1426,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let _ = window.show();
                 }
             }
-            #[cfg(windows)]
             mount_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1351,8 +1436,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     {
         let eng = engine.clone();
         let dir2 = dir.clone();
-        #[cfg(windows)]
         let mount_backend = mount_backend.clone();
+        #[cfg(unix)]
+        let folder_mount = folder_mount.clone();
         tray.on_quit_app(move || {
             let mut engine = eng.lock().unwrap();
             let _ = engine.save_local_state(&dir2);
@@ -1362,12 +1448,21 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let _ = engine.clear_cache();
             let _ = engine.transport().shutdown();
             drop(engine);
-            #[cfg(windows)]
             mount_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             clear_plaintext(&dir2);
+            // Folder unmount করে বন্ধ: mount ঝুলে থাকলে Finder
+            // মরা folder দেখাত।
+            #[cfg(unix)]
+            if let Some(session) = folder_mount
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = session.umount_and_join();
+            }
             let _ = slint::quit_event_loop();
         });
     }

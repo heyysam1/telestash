@@ -1081,6 +1081,14 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             Err(_) => Err(VfsError::Io),
         }
     }
+
+    fn state(&mut self) -> AppState {
+        if Self::lock_engine(&self.engine).is_unlocked() {
+            AppState::Ready
+        } else {
+            AppState::Locked
+        }
+    }
 }
 
 fn read_range(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
@@ -1318,6 +1326,63 @@ fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
     }
 }
 
+/// Mac/Linux এ drive এর folder: `~/TeleStash`। TD_MOUNT_POINT
+/// দিয়ে বদলানো যায় (পরীক্ষা, অন্য জায়গায় রাখা)।
+#[cfg(unix)]
+pub fn folder_mountpoint() -> PathBuf {
+    if let Ok(path) = std::env::var("TD_MOUNT_POINT") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => PathBuf::from(home).join("TeleStash"),
+        _ => std::env::temp_dir().join("TeleStash"),
+    }
+}
+
+/// Folder mount চালু করা। Folder না থাকলে বানানো হয়, ভিতরে
+/// নিজের file থাকলে mount নয়: mount করলে সেগুলো আড়ালে চলে
+/// যেত, ব্যবহারকারী ভাবতেন file হারিয়েছে।
+#[cfg(unix)]
+pub fn mount_folder<T: ChannelTransport + Send + 'static>(
+    backend: &Arc<Mutex<MountBackend<T>>>,
+    mountpoint: &Path,
+) -> Result<td_mount::fuse::FolderMount, String> {
+    match std::fs::read_dir(mountpoint) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(format!(
+                    "{} folder এ নিজের file আছে, খালি folder লাগবে। \
+                     File গুলো সরিয়ে আবার চেষ্টা করুন।",
+                    mountpoint.display()
+                ));
+            }
+        }
+        Err(_) => {
+            std::fs::create_dir_all(mountpoint)
+                .map_err(|e| format!("{} folder বানানো গেল না: {e}", mountpoint.display()))?;
+        }
+    }
+    td_mount::fuse::spawn_mount_backend(backend.clone(), mountpoint).map_err(|e| {
+        #[cfg(target_os = "macos")]
+        {
+            format!(
+                "Tele Stash folder mount হয়নি: {e}। macFUSE install করে \
+                 System Settings > General > Login Items & Extensions > \
+                 File System Extensions এ macFUSE চালু করে আবার চেষ্টা করুন।"
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            format!(
+                "Tele Stash folder mount হয়নি: {e}। FUSE (fuse3) install \
+                 আছে কিনা দেখে আবার চেষ্টা করুন।"
+            )
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1553,6 +1618,24 @@ mod tests {
         assert_eq!(backend.state(), AppState::Locked);
         let resp = handle(&mut backend, &Request::Lookup { path: "/".into() });
         assert_eq!(resp, Response::Error(VfsError::ReadOnly));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn folder_mount_refuses_non_empty_folder() {
+        let dir = std::env::temp_dir().join(format!("td-folder-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mine.txt"), b"mine").unwrap();
+        let engine = Arc::new(Mutex::new(Engine::new(
+            FakeTransport::default(),
+            Settings::default(),
+        )));
+        let backend = Arc::new(Mutex::new(MountBackend::new(engine, dir.join("staging"))));
+        let err = mount_folder(&backend, &dir).unwrap_err();
+        assert!(err.contains("নিজের file আছে"), "{err}");
+        // নিজের file ছোঁয়া হয়নি।
+        assert_eq!(std::fs::read(dir.join("mine.txt")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
