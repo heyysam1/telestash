@@ -204,6 +204,8 @@ impl<S: ContentStore + Send + 'static> Filesystem for FuseFs<S> {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = flags;
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
             reply.error(Errno::EINVAL);
             return;
@@ -742,6 +744,8 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = flags;
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
             reply.error(Errno::EINVAL);
             return;
