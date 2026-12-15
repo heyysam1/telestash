@@ -17,6 +17,7 @@ getrandom.workspace = true
 # library; winfsp-x64.dll must sit next to the exe at runtime,
 # the installer places it with the WinFsp driver.
 winfsp = "0.12"
+winfsp-sys = "0.12"
 # Security descriptor বানাতে (get_security_by_name এর ACL)।
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
