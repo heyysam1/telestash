@@ -207,15 +207,32 @@ begin
       Result := False;
 end;
 
-function AppRunning: Boolean;
+{ ExecAndCaptureOutput (Inno Setup 6.4+) fills a TExecOutput
+  record, not a string: Output.StdOut and Output.StdErr are
+  TArrayOfString, one entry per output line. Passing an
+  AnsiString there is a compile-time type mismatch. }
+function ExecOutputContains(const Filename, Params,
+  Needle: String): Boolean;
 var
   ResultCode: Integer;
-  Output: AnsiString;
+  Output: TExecOutput;
+  I: Integer;
 begin
-  Result := ExecAndCaptureOutput(ExpandConstant('{sys}\tasklist.exe'),
-    '/FI "IMAGENAME eq TeleStash.exe" /NH', '', SW_HIDE,
-    ewWaitUntilTerminated, ResultCode, Output) and
-    (Pos('TeleStash.exe', String(Output)) > 0);
+  Result := False;
+  if ExecAndCaptureOutput(Filename, Params, '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode, Output) then
+    for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      if Pos(Needle, Output.StdOut[I]) > 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+end;
+
+function AppRunning: Boolean;
+begin
+  Result := ExecOutputContains(ExpandConstant('{sys}\tasklist.exe'),
+    '/FI "IMAGENAME eq TeleStash.exe" /NH', 'TeleStash.exe');
 end;
 
 function ExecSc(const Params: String): Boolean;
@@ -232,20 +249,14 @@ begin
 end;
 
 function ServiceRunning: Boolean;
-var
-  ResultCode: Integer;
-  Output: AnsiString;
 begin
-  Result := ExecAndCaptureOutput(ExpandConstant('{sys}\sc.exe'),
-    'query {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated,
-    ResultCode, Output) and (Pos('RUNNING', String(Output)) > 0);
+  Result := ExecOutputContains(ExpandConstant('{sys}\sc.exe'),
+    'query {#ServiceName}', 'RUNNING');
 end;
 
 procedure StopServiceAndWait;
 var
   I: Integer;
-  ResultCode: Integer;
-  Output: AnsiString;
 begin
   if not ServiceExists then
     Exit;
@@ -254,9 +265,8 @@ begin
     service exe is not locked during upgrade/uninstall. }
   for I := 1 to 60 do
   begin
-    if ExecAndCaptureOutput(ExpandConstant('{sys}\sc.exe'),
-        'query {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated,
-        ResultCode, Output) and (Pos('STOPPED', String(Output)) > 0) then
+    if ExecOutputContains(ExpandConstant('{sys}\sc.exe'),
+        'query {#ServiceName}', 'STOPPED') then
       Exit;
     Sleep(500);
   end;
