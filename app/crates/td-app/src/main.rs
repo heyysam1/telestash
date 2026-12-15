@@ -821,7 +821,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     if engine.is_unlocked() {
                         let timeout = engine.settings.lock_timeout_min;
                         if timeout > 0
-                            && now_unix() - last_activity.load(Ordering::SeqCst)
+                            && now_unix()
+                                - last_activity
+                                    .load(Ordering::SeqCst)
+                                    .max(engine.mount_activity_unix)
                                 >= (timeout as i64).saturating_mul(60)
                         {
                             engine.lock();
@@ -928,6 +931,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         .map_err(|_| EngineError::State("device বাছা যায়নি".into()))?;
                     engine.select_device_at(index)?;
                     window.set_page("device".into());
+                }
+                "device-reset-identity" => {
+                    engine.reset_device_identity(now_unix())?;
+                    status = "এই device এর নতুন পরিচয় বসেছে".into();
                 }
                 a if a.starts_with("device-") => {
                     engine.device_control(a.trim_start_matches("device-"))?;
@@ -1147,8 +1154,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 "unlock" => engine.unlock(value.as_str())?,
                 "unlock-recovery" => {
                     engine.unlock_with_recovery_code(value.as_str())?;
-                    status =
-                        "Unlocked with a recovery code. Set a new passphrase below.".into();
+                    status = "Unlocked with a recovery code. Set a new passphrase below.".into();
                 }
                 "reset-passphrase" => {
                     engine.reset_passphrase_after_recovery(value.as_str())?;

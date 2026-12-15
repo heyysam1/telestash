@@ -257,7 +257,7 @@ impl FileSystemContext for WinFs {
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        security_descriptor: Option<&mut [c_void]>,
+        sd_buffer: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
         let path = to_path(file_name);
@@ -265,7 +265,7 @@ impl FileSystemContext for WinFs {
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         let sd = security_descriptor();
-        if let Some(buffer) = security_descriptor {
+        if let Some(buffer) = sd_buffer {
             if buffer.len() >= sd.len() && !sd.is_empty() {
                 // c_void এর আকার 1 byte, buffer এর দৈর্ঘ্যই
                 // byte ধারণক্ষমতা।

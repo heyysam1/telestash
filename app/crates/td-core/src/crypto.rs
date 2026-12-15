@@ -85,12 +85,15 @@ impl KdfParams {
     /// বাইরে থেকে আসা (descriptor/snapshot এ রাখা) parameter যাচাই।
     /// সীমা না থাকলে নষ্ট বা ভুয়া descriptor এ memory_kib বিশাল
     /// বসিয়ে unlock এর সময় PC র RAM ভরে ফেলা যেত (Argon2 ওই
-    /// পরিমাণ memory চাইত)। Default 64MiB/t=3 এর অনেক উপরে পর্যন্ত
-    /// জায়গা রাখা আছে, ভবিষ্যতে শক্ত parameter বসালেও চলবে।
+    /// পরিমাণ memory চাইত)। Default 64MiB/t=3; ভবিষ্যতে শক্ত
+    /// parameter এর জায়গা রেখে সীমা 256MiB, আর মোট কাজ
+    /// (memory × iterations) 1GiB-pass এর বেশি নয়, নইলে শুধু
+    /// memory কম রেখেও iterations বাড়িয়ে unlock আটকে দেওয়া যেত।
     pub fn validate(&self) -> Result<()> {
-        let ok = (8 * 1024..=1024 * 1024).contains(&self.memory_kib)
-            && (1..=16).contains(&self.iterations)
-            && (1..=16).contains(&self.parallelism);
+        let ok = (8 * 1024..=256 * 1024).contains(&self.memory_kib)
+            && (1..=8).contains(&self.iterations)
+            && (1..=8).contains(&self.parallelism)
+            && u64::from(self.memory_kib) * u64::from(self.iterations) <= 1024 * 1024;
         if ok {
             Ok(())
         } else {
@@ -362,6 +365,18 @@ mod tests {
             parallelism: 1,
         };
         assert!(unwrap_master_key(b"pass phrase here", &wrapped).is_err());
+        // সীমার হিসাব: 1GiB memory নয়, 256MiB পর্যন্ত চলবে কিন্তু
+        // iterations মিলিয়ে মোট কাজেরও সীমা আছে।
+        let kdf = |memory_kib, iterations, parallelism| KdfParams {
+            memory_kib,
+            iterations,
+            parallelism,
+        };
+        assert!(kdf(1024 * 1024, 1, 1).validate().is_err());
+        assert!(kdf(256 * 1024, 4, 4).validate().is_ok());
+        assert!(kdf(256 * 1024, 8, 1).validate().is_err());
+        assert!(kdf(64 * 1024, 3, 9).validate().is_err());
+        assert!(KdfParams::default().validate().is_ok());
         // Ciphertext এর মাপ ভুল হলেও আগেই বাতিল।
         wrapped.kdf = KdfParams::weak_for_tests();
         wrapped.ciphertext.truncate(10);

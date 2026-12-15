@@ -89,7 +89,7 @@ component ProgressBar inherits Rectangle {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: #f2efe9;
+            background: Theme.text;
             border-width: 2px;
             border-color: Theme.accent;
         }
@@ -122,8 +122,8 @@ component NavPill inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
-    height: 50px;
-    border-radius: 25px;
+    height: 44px;
+    border-radius: 22px;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.border;
@@ -231,8 +231,8 @@ component KVRow inherits VerticalLayout {
     in property <bool> small: false;
     callback clicked;
     HorizontalLayout {
-        padding-top: 14px;
-        padding-bottom: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
         spacing: 12px;
         BodyText { text: root.k; color: root.muted-key ? Theme.muted : Theme.text; font-size: root.small ? 12px : 14px; }
         Rectangle { }
@@ -282,8 +282,8 @@ component CheckRow inherits VerticalLayout {
     in property <string> value: "";
     in property <bool> last: false;
     HorizontalLayout {
-        padding-top: 14px;
-        padding-bottom: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
         spacing: 12px;
         Text {
             text: "✓";
@@ -518,7 +518,7 @@ component MainPage inherits VerticalLayout {
                         Rectangle { }
                         ChevronCircle { }
                     }
-                    ProgressBar { frac: 0; }
+                    ProgressBar { frac: 0; } // Telegram unlimited: no fake limit/percentage; the number above is the truth
                 }
                 TouchArea { clicked => { root.navigate("storage"); } }
             }
@@ -619,15 +619,15 @@ component StoragePage inherits VerticalLayout {
                 font-weight: 700;
                 letter-spacing: -1.1px;
             }
-            ProgressBar { frac: 0; }
+            ProgressBar { frac: 0; } // Telegram unlimited: no fake limit/percentage; the number above is the truth
         }
     }
     Card {
         VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;
-            padding-top: 6px;
-            padding-bottom: 6px;
+            padding-top: 8px;
+            padding-bottom: 8px;
             KVRow { muted-key: true; k: "Uploaded this month"; v: root.uploaded-text; }
             KVRow { muted-key: true; k: "Downloaded this month"; v: root.downloaded-text; }
             KVRow { muted-key: true; k: "Folders"; v: root.folders-text; }
@@ -649,11 +649,13 @@ component HeatCell inherits Rectangle {
     in property <int> level: 0;
     in property <bool> selected: false;
     height: 27px;
-    border-radius: 6px;
-    background: level == 0 ? Theme.high
-        : level == 1 ? #5a1a0e
-        : level == 2 ? #8c2410
-        : level == 3 ? #c42e14
+    border-radius: 4px;
+    // design palette: L0 surface-container-high, L1 primary-container,
+    // L2 primary 50%, L3 primary 75% (card এর উপর blend), L4 primary।
+    background: level == 0 ? (Theme.dark ? #262626 : #e2ddd6)
+        : level == 1 ? (Theme.dark ? #3b140e : #ffe3dc)
+        : level == 2 ? (Theme.dark ? #86291a : #f99d8e)
+        : level == 3 ? (Theme.dark ? #bd3522 : #f66c5e)
         : #f23a1d;
     border-width: selected ? 2px : 0px;
     border-color: Theme.text;
@@ -678,21 +680,21 @@ component ActivityPage inherits VerticalLayout {
         spacing: 4px;
         alignment: start;
         Rectangle {
-            width: 52px; height: 24px; border-radius: 12px;
+            width: 46px; height: 22px; border-radius: 11px;
             background: root.filter == 0 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "All"; color: root.filter == 0 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-0"); } }
         }
         Rectangle {
-            width: 76px; height: 24px; border-radius: 12px;
+            width: 70px; height: 22px; border-radius: 11px;
             background: root.filter == 1 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "Uploads"; color: root.filter == 1 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-1"); } }
         }
         Rectangle {
-            width: 92px; height: 24px; border-radius: 12px;
+            width: 86px; height: 22px; border-radius: 11px;
             background: root.filter == 2 ? Theme.accent : Theme.card;
             border-width: 1px; border-color: Theme.border;
             Text { text: "Downloads"; color: root.filter == 2 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
@@ -743,11 +745,11 @@ component ActivityPage inherits VerticalLayout {
                 spacing: 6px;
                 alignment: end;
                 MutedText { text: "Less"; }
-                HeatCell { level: 0; width: 10px; height: 10px; border-radius: 2px; }
-                HeatCell { level: 1; width: 10px; height: 10px; border-radius: 2px; }
-                HeatCell { level: 2; width: 10px; height: 10px; border-radius: 2px; }
-                HeatCell { level: 3; width: 10px; height: 10px; border-radius: 2px; }
-                HeatCell { level: 4; width: 10px; height: 10px; border-radius: 2px; }
+                HeatCell { level: 0; width: 10px; height: 10px; border-radius: 5px; }
+                HeatCell { level: 1; width: 10px; height: 10px; border-radius: 5px; }
+                HeatCell { level: 2; width: 10px; height: 10px; border-radius: 5px; }
+                HeatCell { level: 3; width: 10px; height: 10px; border-radius: 5px; }
+                HeatCell { level: 4; width: 10px; height: 10px; border-radius: 5px; }
                 MutedText { text: "More"; }
             }
         }
@@ -756,8 +758,8 @@ component ActivityPage inherits VerticalLayout {
         VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;
-            padding-top: 6px;
-            padding-bottom: 6px;
+            padding-top: 8px;
+            padding-bottom: 8px;
             KVRow { muted-key: true; small: true; k: "This month"; v: root.month-totals; }
             KVRow { muted-key: true; small: true; k: "Busiest day"; v: root.busiest-text; last: true; }
         }
@@ -895,8 +897,8 @@ component AccountPage inherits VerticalLayout {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     KVRow { muted-key: true; k: "Plan"; v: "—"; }
                     KVRow { muted-key: true; k: "Channel"; v: root.channel-text; }
                     KVRow { muted-key: true; k: "Role"; v: "—"; }
@@ -972,18 +974,18 @@ component DevicesPage inherits VerticalLayout {
     }
     Card {
         VerticalLayout {
-            padding-top: 6px;
-            padding-bottom: 6px;
+            padding-top: root.devices.length == 0 ? 8px : 0px;
+            padding-bottom: root.devices.length == 0 ? 8px : 0px;
             if root.devices.length == 0: MutedText { text: "No devices yet"; horizontal-alignment: center; }
             for name[i] in root.devices: VerticalLayout {
                 Rectangle {
-                    height: 62px;
+                    height: 64px;
                     HorizontalLayout {
                         padding-left: 16px; padding-right: 16px; spacing: 12px;
                         Rectangle {
                             width: 10px; height: 10px; border-radius: 5px;
                             background: i == 0 ? Theme.accent : Theme.muted;
-                            y: 26px;
+                            y: 27px;
                         }
                         BodyText { text: name; wrap: word-wrap; }
                         Rectangle { }
@@ -994,6 +996,14 @@ component DevicesPage inherits VerticalLayout {
                 if i < root.devices.length - 1: Rectangle { height: 1px; background: Theme.border; }
             }
         }
+    }
+    SecondaryButton {
+        label: "Reset this device identity";
+        clicked => { root.action("device-reset-identity"); }
+    }
+    MutedText {
+        text: "Use this if this PC was cloned from another one and both show as the same device.";
+        wrap: word-wrap;
     }
     Rectangle { }
 }
@@ -1063,8 +1073,8 @@ component DevicePage inherits VerticalLayout {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     MutedText { text: "No activity yet"; horizontal-alignment: center; }
                 }
             }
@@ -1072,8 +1082,8 @@ component DevicePage inherits VerticalLayout {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     HorizontalLayout {
                         padding-top: 14px;
                         padding-bottom: 14px;
@@ -1243,8 +1253,8 @@ component SettingsPage inherits VerticalLayout {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     HorizontalLayout {
                         padding-top: 14px;
                         padding-bottom: 14px;
@@ -1416,8 +1426,8 @@ component HealthPage inherits VerticalLayout {
         VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;
-            padding-top: 6px;
-            padding-bottom: 6px;
+            padding-top: 8px;
+            padding-bottom: 8px;
             CheckRow { label: "Result"; value: root.status-text; last: root.health-text == ""; }
             if root.health-text != "": Text {
                 text: root.health-text;
@@ -1440,8 +1450,8 @@ component TrashRow inherits VerticalLayout {
     in property <bool> last: false;
     callback clicked;
     HorizontalLayout {
-        padding-top: 14px;
-        padding-bottom: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
         spacing: 12px;
         VerticalLayout {
             spacing: 4px;
@@ -1496,8 +1506,8 @@ component TrashPage inherits VerticalLayout {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     if root.items.length == 0: MutedText { text: "Trash is empty"; horizontal-alignment: center; }
                     for item[idx] in root.items: TrashRow {
                         name: item;

@@ -81,10 +81,28 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// নাম মেলানোর চাবি: NFC normalization এর পর lowercase, আবার
+/// NFC। শুধু lowercase এ "café" র NFC (é এক codepoint) আর NFD
+/// (e + combining accent) রূপ আলাদা থেকে যেত, অথচ চোখে একই
+/// নাম, mount এ path দিয়ে খুঁজতে গেলে কোনটা আসবে ঠিক নেই।
+/// NTFS নিজে normalization করে না বলে দুটোই রাখতে পারত, কিন্তু
+/// দেখতে একই দুটো file রাখা ব্যবহারকারীর জন্যই ফাঁদ, তাই এখানে
+/// canonically equivalent নাম একই ধরা হয়। Compatibility রূপ
+/// (ﬁ ligature বনাম fi) আলাদাই থাকে, Windows এও আলাদা।
+pub fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
+
 /// দুটো নাম একই folder এ গুলিয়ে যাবে কিনা। Windows file system
-/// case-insensitive, তাই "Note.txt" আর "note.txt" একই নাম।
+/// case-insensitive, তাই "Note.txt" আর "note.txt" একই নাম,
+/// Unicode normalization এর ভিন্ন রূপও একই নাম।
 pub fn names_collide(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    name_key(a) == name_key(b)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,7 +491,13 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     for _ in 0..count {
         parts.push(read_part_meta(r)?);
     }
-    let manifest = Manifest {
+    // এখানে manifest.validate() নয়: অসম্পূর্ণ file (কিছু part
+    // হারানো) র manifest এ শুধু পাওয়া part গুলো থাকে, সেটা
+    // validate এ আটকাবে অথচ entry টা snapshot এ রাখতেই হবে,
+    // নইলে একটা অসম্পূর্ণ file পুরো snapshot অকেজো করে দিত।
+    // গঠন যাচাই entry স্তরে হয় (`file_entry_structure_ok`),
+    // সম্পূর্ণ file এ সেখানে পুরো manifest validate হয়।
+    Ok(Manifest {
         file_id,
         total_plaintext_len,
         part_size,
@@ -481,9 +505,132 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
         nonce_prefix,
         plaintext_blake3,
         parts,
+    })
+}
+
+/// Manifest এর মাথা (মোট মাপ, part/chunk মাপ) থেকে প্রতিটা part
+/// এর প্রত্যাশিত গঠন: (first_chunk, chunk_count, ciphertext_len)।
+/// Split এর নিয়ম নির্দিষ্ট বলে গঠনটা অঙ্কেই বের হয়। মাথার
+/// হিসাবই না মিললে (part_count অমিল, chunk বিশাল) None।
+fn expected_part_geometry(
+    total_plaintext_len: u64,
+    part_size: u64,
+    chunk_size: u32,
+    part_count: u32,
+) -> Option<Vec<(u32, u32, u64)>> {
+    if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 || part_count == 0 {
+        return None;
+    }
+    let chunk = u64::from(chunk_size);
+    let total_chunks: u64 = if total_plaintext_len == 0 {
+        1
+    } else {
+        total_plaintext_len.div_ceil(chunk)
     };
-    manifest.validate()?;
-    Ok(manifest)
+    if total_chunks > u64::from(u32::MAX) {
+        return None;
+    }
+    // Part বন্ধ হয় part_plain >= part_size হলেই, পূর্ণ chunk ধরে।
+    let chunks_per_part = part_size.div_ceil(chunk).max(1);
+    if total_chunks.div_ceil(chunks_per_part) != u64::from(part_count) {
+        return None;
+    }
+    let last_chunk_plain = if total_plaintext_len == 0 {
+        0
+    } else {
+        total_plaintext_len - (total_chunks - 1) * chunk
+    };
+    let mut out = Vec::with_capacity(part_count as usize);
+    for index in 0..u64::from(part_count) {
+        let first_chunk = index * chunks_per_part;
+        let chunk_count = chunks_per_part.min(total_chunks - first_chunk);
+        let is_last_part = index + 1 == u64::from(part_count);
+        let plain = if is_last_part {
+            (chunk_count - 1) * chunk + last_chunk_plain
+        } else {
+            chunk_count * chunk
+        };
+        let ciphertext_len = plain.checked_add(chunk_count * (4 + 16))?;
+        out.push((
+            u32::try_from(first_chunk).ok()?,
+            u32::try_from(chunk_count).ok()?,
+            ciphertext_len,
+        ));
+    }
+    Some(out)
+}
+
+/// একটা part এর হিসাব manifest এর মাথার প্রত্যাশিত গঠনের সাথে
+/// মেলে কিনা। Caption rebuild এ অসম্পূর্ণ file এর পাওয়া part
+/// গুলো এভাবেই যাচাই হয়, পুরো manifest validate তখন চলবে না
+/// কারণ হারানো part তালিকায় নেই।
+fn part_geometry_ok(
+    total_plaintext_len: u64,
+    part_size: u64,
+    chunk_size: u32,
+    part_count: u32,
+    part: &PartMeta,
+) -> bool {
+    expected_part_geometry(total_plaintext_len, part_size, chunk_size, part_count)
+        .and_then(|geometry| geometry.get(part.index as usize).copied())
+        .is_some_and(|(first, count, len)| {
+            part.first_chunk == first && part.chunk_count == count && part.ciphertext_len == len
+        })
+}
+
+/// File entry র গঠন ঠিক আছে কিনা, journal আর snapshot দুই
+/// জায়গাতেই একই নিয়ম। সম্পূর্ণ file (missing খালি) এ পুরো
+/// manifest validate হয়। অসম্পূর্ণ file এ manifest এ শুধু
+/// পাওয়া part, ঠিকানা ঠিক সেই part গুলোরই, আর ঠিকানা ও
+/// missing মিলিয়ে 0..part_count পুরোটা ঢাকা থাকতে হবে, পাওয়া
+/// part গুলোর গঠনও মাথার হিসাবের সাথে মিলতে হবে। Message id
+/// বৈধ সীমায় আর এক entry তে দুবার নয়।
+fn file_entry_structure_ok(entry: &FileEntry) -> bool {
+    if entry.manifest.file_id != entry.id || entry.wrapped_file_key.1.len() != 48 {
+        return false;
+    }
+    let manifest_indexes: BTreeSet<u32> = entry.manifest.parts.iter().map(|p| p.index).collect();
+    if manifest_indexes.len() != entry.manifest.parts.len() {
+        return false;
+    }
+    let mut address_indexes: BTreeSet<u32> = BTreeSet::new();
+    let mut message_ids: BTreeSet<i64> = BTreeSet::new();
+    for (index, message_id) in &entry.part_addresses {
+        if *message_id <= 0
+            || *message_id > i64::from(i32::MAX)
+            || !address_indexes.insert(*index)
+            || !message_ids.insert(*message_id)
+        {
+            return false;
+        }
+    }
+    if address_indexes != manifest_indexes {
+        return false;
+    }
+    let missing: BTreeSet<u32> = entry.missing_parts.iter().copied().collect();
+    if missing.len() != entry.missing_parts.len() {
+        return false;
+    }
+    let covered: BTreeSet<u32> = address_indexes.union(&missing).copied().collect();
+    let part_count = covered.len();
+    if part_count == 0
+        || part_count as u64 > MAX_PARTS
+        || covered.iter().copied().collect::<Vec<_>>() != (0..part_count as u32).collect::<Vec<_>>()
+    {
+        return false;
+    }
+    if entry.missing_parts.is_empty() {
+        return entry.manifest.validate().is_ok();
+    }
+    entry.manifest.parts.iter().all(|part| {
+        part_geometry_ok(
+            entry.manifest.total_plaintext_len,
+            entry.manifest.part_size,
+            entry.manifest.chunk_size,
+            part_count as u32,
+            part,
+        )
+    })
 }
 
 fn write_folder(w: &mut Writer, f: &FolderEntry) {
@@ -834,10 +981,13 @@ impl DriveIndex {
     /// FileAdded/FileUpdated এর entry যাচাই: নাম, folder, manifest
     /// আর part ঠিকানা সব মিলতে হবে, নইলে record প্রয়োগ নয়।
     fn check_file_entry(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
+        // Trash অবস্থা আর সময় একসাথে থাকতে হবে: সময় ছাড়া
+        // trashed entry purge candidate কখনো হতো না, চিরদিন
+        // আটকে থাকত। Caption rebuild এর অজানা সময় engine load
+        // এর সময় বসিয়ে দেয়, journal এ অজানা সময় আসবে না।
         if validate_name(&entry.name).is_err()
-            || entry.manifest.file_id != entry.id
-            || entry.manifest.validate().is_err()
-            || entry.wrapped_file_key.1.len() != 48
+            || !file_entry_structure_ok(entry)
+            || entry.trashed != entry.trashed_unix.is_some()
         {
             return Err(ConflictKind::InvalidRecord);
         }
@@ -851,20 +1001,6 @@ impl DriveIndex {
             Some(_) => {}
         }
         if self.name_taken(&entry.folder, &entry.name, Some(&entry.id), None) {
-            return Err(ConflictKind::InvalidRecord);
-        }
-        // Part ঠিকানা: প্রতিটা part এর ঠিক একটা, বৈধ message id।
-        let mut seen = std::collections::BTreeSet::new();
-        for (index, message_id) in &entry.part_addresses {
-            if *index as usize >= entry.manifest.parts.len()
-                || *message_id <= 0
-                || *message_id > i32::MAX as i64
-                || !seen.insert(*index)
-            {
-                return Err(ConflictKind::InvalidRecord);
-            }
-        }
-        if seen.len() != entry.manifest.parts.len() {
             return Err(ConflictKind::InvalidRecord);
         }
         Ok(())
@@ -883,6 +1019,7 @@ impl DriveIndex {
                     || validate_name(&entry.name).is_err()
                     || entry.parent.is_none()
                     || entry.parent == Some(entry.id)
+                    || entry.trashed != entry.trashed_unix.is_some()
                 {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
@@ -1583,7 +1720,7 @@ pub struct SnapshotMeta {
     /// journal_sequence, descriptor) AEAD এর AAD তে বাঁধা, তাই
     /// header বদলে পুরনো snapshot কে নতুন বলে চালানো যায় না।
     /// 3 থেকে per-device journal হিসাব payload এ থাকে।
-    /// 1 শুধু পুরনো channel পড়ার জন্য।
+    /// 1 আর পড়া হয় না, header বাঁধা ছিল না বলে।
     pub version: u8,
 }
 
@@ -1700,7 +1837,14 @@ pub fn read_snapshot(
         return Err(Error::SnapshotCorrupt);
     }
     let version = r.u8()?;
-    if !(1..=3).contains(&version) {
+    // Version 1 আর পড়া হয় না: ওতে payload AEAD দিয়ে বাঁধা
+    // থাকলেও header (drive_id, sequence, journal_sequence,
+    // descriptor) বাঁধা ছিল না, channel এ লিখতে পারা কেউ
+    // journal_sequence বাড়িয়ে trailer hash আবার হিসাব করে
+    // বসালে পরের journal record গুলো প্রয়োগ হওয়া বলে ধরে
+    // পুরনো অবস্থায় ফিরিয়ে নেওয়া যেত। V1 ই একমাত্র snapshot
+    // থাকলে caption+journal rebuild পথ আছে, সেটাই নিরাপদ।
+    if !(2..=3).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
     let drive_id = r.array()?;
@@ -1721,12 +1865,10 @@ pub fn read_snapshot(
         .map_err(|_| Error::SnapshotCorrupt)?;
     r.finish().map_err(|_| Error::SnapshotCorrupt)?;
 
-    let plain = if version >= 2 {
+    let plain = {
         let mut aad = SNAPSHOT_AAD.to_vec();
         aad.extend_from_slice(&body[..header_end]);
         open_with_master_key(dmk, &aad, &nonce, &ct)?
-    } else {
-        open_with_master_key(dmk, SNAPSHOT_AAD, &nonce, &ct)?
     };
     let mut pr = Reader::new(&plain);
     let folder_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
@@ -1822,7 +1964,7 @@ pub fn read_snapshot(
             }
             if !folder.trashed {
                 if let Some(parent) = folder.parent {
-                    if !live_names.insert((parent, folder.name.to_lowercase())) {
+                    if !live_names.insert((parent, name_key(&folder.name))) {
                         return Err(Error::SnapshotCorrupt);
                     }
                 }
@@ -1833,35 +1975,17 @@ pub fn read_snapshot(
         }
     }
     for file in index.files.values() {
+        // Trashed অথচ সময় নেই এমন পুরনো snapshot entry গ্রহণ
+        // হয়, engine load এর সময় বসিয়ে আবার snapshot তোলে,
+        // নইলে ওই file চিরদিন purge এর বাইরে থাকত। উল্টোটা
+        // (জীবন্ত অথচ trash সময়) নষ্ট হিসাব।
         if validate_name(&file.name).is_err()
-            || file.wrapped_file_key.1.len() != 48
+            || !file_entry_structure_ok(file)
             || (!file.trashed && file.trashed_unix.is_some())
         {
             return Err(Error::SnapshotCorrupt);
         }
-        if !file.trashed && !live_names.insert((file.folder, file.name.to_lowercase())) {
-            return Err(Error::SnapshotCorrupt);
-        }
-        let mut covered: BTreeSet<u32> = BTreeSet::new();
-        for (part_index, message_id) in &file.part_addresses {
-            if *message_id <= 0
-                || *message_id > i32::MAX as i64
-                || *part_index as usize >= file.manifest.parts.len()
-                || !covered.insert(*part_index)
-            {
-                return Err(Error::SnapshotCorrupt);
-            }
-        }
-        let mut missing: BTreeSet<u32> = BTreeSet::new();
-        for part_index in &file.missing_parts {
-            // ঠিকানা থাকলেও part missing হতে পারে (দ্বন্দ্বে
-            // থাকা part), শুধু duplicate missing নয়।
-            if *part_index as usize >= file.manifest.parts.len() || !missing.insert(*part_index) {
-                return Err(Error::SnapshotCorrupt);
-            }
-            covered.insert(*part_index);
-        }
-        if covered.len() != file.manifest.parts.len() {
+        if !file.trashed && !live_names.insert((file.folder, name_key(&file.name))) {
             return Err(Error::SnapshotCorrupt);
         }
     }
@@ -1886,7 +2010,9 @@ pub fn read_snapshot(
 /// DMK ছাড়াই। Descriptor message হারিয়ে গেলে এটাই anchor:
 /// descriptor নিজেই passphrase দিয়ে মোড়ানো, header এ থাকা
 /// নিরাপদ, আর blob এর hash trailer যাচাই হয়। ভুয়া descriptor
-/// বসালে passphrase মিলবে না, data র ক্ষতি হয় না (H4)।
+/// বসালে passphrase মিলবে না, data র ক্ষতি হয় না (H4)। Version
+/// 1 snapshot এর header থেকেও descriptor নেওয়া হয় শুধু এই
+/// anchor হিসেবে, snapshot টা নিজে আর পড়া হয় না।
 pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
     if blob.len() < 8 + 32 {
         return None;
@@ -1917,9 +2043,10 @@ pub fn choose_latest_valid_snapshot(blobs: &[Vec<u8>], dmk: &MasterKey) -> Optio
     choose_latest_valid_snapshot_for(blobs, dmk, None)
 }
 
-/// নির্দিষ্ট drive এর snapshot বাছা। Version 2 থাকলে version 1
-/// আর দেখা হয় না: পুরনো format এর header বদলানো যায় বলে
-/// ভুয়া বেশি sequence বসিয়ে সেটা জেতানো যেত। একই sequence
+/// নির্দিষ্ট drive এর snapshot বাছা। সবচেয়ে নতুন format এর
+/// pool থেকেই বাছা হয়, পুরনো format এর ভুয়া বেশি sequence
+/// দিয়ে নতুনটাকে হারানো যাবে না (version 1 তো পড়াই হয় না)।
+/// একই sequence
 /// দুটো থাকলে hash ধরে নির্দিষ্ট একটাই বাছা হয়, scan এর
 /// ক্রমের ওপর নির্ভর নয়।
 pub fn choose_latest_valid_snapshot_for(
@@ -2170,20 +2297,63 @@ fn same_caption_metadata(a: &PartCaption, b: &PartCaption) -> bool {
 /// এ থাকে না, তাই অজানা folder এর জায়গায় অস্থায়ী নামের folder
 /// বসে, journal replay হলে আসল নাম ফিরে আসে। Missing part থাকলে
 /// file অসম্পূর্ণ বলে চিহ্নিত থাকে, হারিয়ে যায় না।
-pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> RebuildReport {
+pub fn rebuild_from_captions(
+    dmk: &MasterKey,
+    drive_id: &DriveId,
+    scanned: &[ScannedCaption],
+) -> RebuildReport {
     let mut report = RebuildReport {
         index: DriveIndex::new(),
         ..Default::default()
     };
     let mut by_file: BTreeMap<FileId, Vec<(PartCaption, i64)>> = BTreeMap::new();
+    // একই message_id দুই আলাদা caption দাবি করলে কোনোটাই
+    // বিশ্বাসযোগ্য নয়: message একটাই, ঠিকানা গুলিয়ে গেছে।
+    // হুবহু একই caption একই id তে আবার এলে সেটা scan এর
+    // duplicate, একবারই গোনা হয়।
+    let mut caption_by_message: BTreeMap<i64, &str> = BTreeMap::new();
+    let mut poisoned_messages: BTreeSet<i64> = BTreeSet::new();
     for item in scanned {
+        match caption_by_message.get(&item.message_id) {
+            Some(text) if *text != item.text => {
+                poisoned_messages.insert(item.message_id);
+            }
+            Some(_) => {}
+            None => {
+                caption_by_message.insert(item.message_id, &item.text);
+            }
+        }
+    }
+    let mut seen_scanned: BTreeSet<(i64, &str)> = BTreeSet::new();
+    for item in scanned {
+        // Message id বৈধ সীমার বাইরে হলে ঠিকানাটাই ভুয়া, ওই
+        // caption দিয়ে file সম্পূর্ণ দেখানো যাবে না।
+        if item.message_id <= 0 || item.message_id > i64::from(i32::MAX) {
+            report.skipped_captions += 1;
+            continue;
+        }
+        if poisoned_messages.contains(&item.message_id) {
+            report.skipped_captions += 1;
+            continue;
+        }
+        if !seen_scanned.insert((item.message_id, &item.text)) {
+            continue;
+        }
         match parse_caption(dmk, &item.text) {
-            Ok(caption) => by_file
+            // অন্য drive এর caption (একই DMK অন্য vault এ
+            // থাকলেও) এই drive এর তালিকায় ঢুকবে না।
+            Ok(caption) if &caption.drive_id == drive_id => by_file
                 .entry(caption.file_id)
                 .or_default()
                 .push((caption, item.message_id)),
-            Err(_) => report.skipped_captions += 1,
+            _ => report.skipped_captions += 1,
         }
+    }
+    if !poisoned_messages.is_empty() {
+        report.conflicts.push(format!(
+            "{} message id claimed by two different captions, those parts were skipped",
+            poisoned_messages.len()
+        ));
     }
 
     for (file_id, mut captions) in by_file {
@@ -2207,7 +2377,7 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
                 return false;
             }
             let mut by_index: BTreeMap<u32, &PartMeta> = BTreeMap::new();
-            group.iter().all(|(c, _)| {
+            let consistent = group.iter().all(|(c, _)| {
                 same_caption_metadata(c, first)
                     && (c.part.index as usize) < first.part_count as usize
                     && match by_index.get(&c.part.index) {
@@ -2219,7 +2389,25 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
                             true
                         }
                     }
-            }) && by_index.len() == first.part_count as usize
+            }) && by_index.len() == first.part_count as usize;
+            if !consistent {
+                return false;
+            }
+            // সব part থাকলেই সম্পূর্ণ নয়: manifest এর হিসাব
+            // (মোট মাপ, chunk/part মাপ, প্রতিটা part এর গঠন)
+            // মিলতে হবে, নইলে ভুল manifest দিয়ে download
+            // চেষ্টা হতো আর snapshot ও নষ্ট হতো।
+            Manifest {
+                file_id,
+                total_plaintext_len: first.total_plaintext_len,
+                part_size: first.part_size,
+                chunk_size: first.chunk_size,
+                nonce_prefix: first.nonce_prefix,
+                plaintext_blake3: first.plaintext_blake3,
+                parts: by_index.values().map(|part| (*part).clone()).collect(),
+            }
+            .validate()
+            .is_ok()
         };
         let latest_revision = revisions
             .iter()
@@ -2282,28 +2470,81 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
             ));
         }
 
+        // Manifest এর হিসাব যাচাই: পাওয়া প্রতিটা part এর গঠন
+        // মাথার (মোট মাপ, part/chunk মাপ, part_count) হিসাবের
+        // সাথে মিলতে হবে। না মিললে কোন হিসাব ঠিক জানা নেই,
+        // metadata অমিলের মতোই সব part সন্দেহজনক।
+        let manifest_conflict = parts.values().any(|(part, _)| {
+            !part_geometry_ok(
+                first.total_plaintext_len,
+                first.part_size,
+                first.chunk_size,
+                first.part_count,
+                part,
+            )
+        }) || expected_part_geometry(
+            first.total_plaintext_len,
+            first.part_size,
+            first.chunk_size,
+            first.part_count,
+        )
+        .is_none();
+        if manifest_conflict {
+            report.conflicts.push(format!(
+                "file {}: caption manifest does not add up, marked incomplete",
+                short_hex(&file_id)
+            ));
+        }
+
         let present: BTreeSet<u32> = parts.keys().copied().collect();
         // দ্বন্দ্বে থাকা part ও missing হিসেবে চিহ্নিত, নইলে
         // is_complete() সত্য বলে ভুল file নামাতে যেত।
-        // Metadata অমিলে সব part ই সন্দেহজনক, তাই সব missing।
+        // Metadata/manifest অমিলে সব part ই সন্দেহজনক, তাই
+        // সব missing।
+        let all_suspect = metadata_conflict || manifest_conflict;
         let mut missing_parts: Vec<u32> = (0..first.part_count)
-            .filter(|i| metadata_conflict || !present.contains(i) || conflicted_indexes.contains(i))
+            .filter(|i| all_suspect || !present.contains(i) || conflicted_indexes.contains(i))
             .collect();
         missing_parts.dedup();
-        if !missing_parts.is_empty() || duplicate_conflict || metadata_conflict {
+        if !missing_parts.is_empty() || duplicate_conflict || all_suspect {
             report.incomplete_files.push(file_id);
         }
 
+        // File id root বা আগেই ফেরা folder এর id হলে entry
+        // বসালে snapshot এর id গঠন ভাঙত। Part channel এই
+        // থাকে, conflict দেখিয়ে বাদ।
+        if file_id == ROOT_FOLDER_ID || report.index.folders.contains_key(&file_id) {
+            report.conflicts.push(format!(
+                "file {}: file id collides with a folder id, skipped on rebuild",
+                short_hex(&file_id)
+            ));
+            if !report.incomplete_files.contains(&file_id) {
+                report.incomplete_files.push(file_id);
+            }
+            continue;
+        }
+        // Folder id file এর নিজের বা অন্য file এর id হলে ওই
+        // folder বানানো যাবে না, file root এ ফিরবে।
+        let folder_id =
+            if first.folder_id == file_id || report.index.files.contains_key(&first.folder_id) {
+                report.conflicts.push(format!(
+                    "file {}: folder id collides with a file id, recovered into root",
+                    short_hex(&file_id)
+                ));
+                ROOT_FOLDER_ID
+            } else {
+                first.folder_id
+            };
+
         // অজানা folder এর জন্য অস্থায়ী folder, যাতে file হারিয়ে
         // না যায়। Journal থাকলে পরে আসল folder মিলে যাবে।
-        if first.folder_id != ROOT_FOLDER_ID && !report.index.folders.contains_key(&first.folder_id)
-        {
+        if folder_id != ROOT_FOLDER_ID && !report.index.folders.contains_key(&folder_id) {
             report.index.folders.insert(
-                first.folder_id,
+                folder_id,
                 FolderEntry {
-                    id: first.folder_id,
+                    id: folder_id,
                     parent: Some(ROOT_FOLDER_ID),
-                    name: format!("Recovered folder {}", short_hex(&first.folder_id)),
+                    name: format!("Recovered folder {}", short_hex(&folder_id)),
                     revision: 0,
                     trashed: false,
                     trashed_unix: None,
@@ -2324,20 +2565,33 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
                 }
                 format!("recovered-{}", short_hex(&file_id))
             });
-        // একই folder এ একই নামে আরেকটা file আগেই ফিরে এলে
-        // দুটোই থাকবে, দ্বিতীয়টার নামে চিহ্ন বসবে, একটা আরেকটাকে
-        // ঢেকে দেবে না।
-        if report
-            .index
-            .files
-            .values()
-            .any(|f| !f.trashed && f.folder == first.folder_id && names_collide(&f.name, &name))
-        {
+        // একই folder এ একই নামে আরেকটা file/folder আগেই ফিরে
+        // এলে দুটোই থাকবে, দ্বিতীয়টার নামে চিহ্ন বসবে, একটা
+        // আরেকটাকে ঢেকে দেবে না। চিহ্ন বসানো নামটাও আবার
+        // সংঘর্ষে পড়লে আবার চিহ্ন, যতক্ষণ না ফাঁকা নাম মেলে।
+        let name_taken =
+            |index: &DriveIndex, candidate: &str| {
+                index.files.values().any(|f| {
+                    !f.trashed && f.folder == folder_id && names_collide(&f.name, candidate)
+                }) || index.folders.values().any(|f| {
+                    !f.trashed && f.parent == Some(folder_id) && names_collide(&f.name, candidate)
+                })
+            };
+        if name_taken(&report.index, &name) {
             report.conflicts.push(format!(
                 "file {}: name collides in its folder, renamed on rebuild",
                 short_hex(&file_id)
             ));
-            name = format!("{name} (recovered {})", short_hex(&file_id));
+            let base = name.clone();
+            let mut attempt = 0u32;
+            while name_taken(&report.index, &name) || validate_name(&name).is_err() {
+                attempt += 1;
+                name = if attempt == 1 {
+                    format!("{base} (recovered {})", short_hex(&file_id))
+                } else {
+                    format!("recovered-{}-{attempt}", short_hex(&file_id))
+                };
+            }
         }
         let manifest = Manifest {
             file_id,
@@ -2356,7 +2610,7 @@ pub fn rebuild_from_captions(dmk: &MasterKey, scanned: &[ScannedCaption]) -> Reb
             file_id,
             FileEntry {
                 id: file_id,
-                folder: first.folder_id,
+                folder: folder_id,
                 name,
                 manifest,
                 wrapped_file_key: first.wrapped_file_key.clone(),
@@ -2816,7 +3070,7 @@ mod tests {
             .unwrap(),
             message_id: 200,
         });
-        let report = rebuild_from_captions(&dmk, &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
         let rebuilt = &report.index.files[&old.id];
         assert_eq!(rebuilt.revision, 1);
         assert!(rebuilt.is_complete());
@@ -2842,7 +3096,7 @@ mod tests {
                 message_id: 100 + part.index as i64,
             });
         }
-        let report = rebuild_from_captions(&dmk, &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
         assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
         assert_eq!(report.incomplete_files, vec![file.id]);
         let rebuilt = &report.index.files[&file.id];
@@ -2911,7 +3165,7 @@ mod tests {
             message_id: 400,
         });
 
-        let report = rebuild_from_captions(&dmk, &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
         assert_eq!(report.skipped_captions, 1);
         assert_eq!(report.stale_parts, 1);
         assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
@@ -2983,6 +3237,10 @@ mod tests {
         }
         assert!(validate_name(&"x".repeat(256)).is_err());
         assert!(names_collide("Note.TXT", "note.txt"));
+        // NFC বনাম NFD: চোখে একই নাম, normalization আলাদা।
+        assert!(names_collide("caf\u{e9}.txt", "cafe\u{301}.txt"));
+        assert!(names_collide("CAF\u{c9}.txt", "cafe\u{301}.txt"));
+        assert!(!names_collide("caf\u{e9}.txt", "cafe.txt"));
     }
 
     #[test]
@@ -3149,6 +3407,171 @@ mod tests {
         )
         .is_none());
         assert!(choose_latest_valid_snapshot_for(&[blob], &dmk, Some(&[8; 16])).is_some());
+    }
+
+    #[test]
+    fn rebuild_rejects_bad_message_ids_and_bad_manifest() {
+        let dmk = MasterKey::generate();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        let caption = |part: &PartMeta| {
+            make_caption(&dmk, &PartCaption::from_entry([8u8; 16], &file, part)).unwrap()
+        };
+        // বৈধ নয় এমন message id: part টা বাদ, file অসম্পূর্ণ।
+        let scanned = vec![
+            ScannedCaption {
+                text: caption(&file.manifest.parts[0]),
+                message_id: 0,
+            },
+            ScannedCaption {
+                text: caption(&file.manifest.parts[1]),
+                message_id: i64::from(i32::MAX) + 1,
+            },
+        ];
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        assert_eq!(report.skipped_captions, 2);
+        assert!(report.index.files.is_empty());
+
+        // অন্য drive এর caption এই drive এ ঢুকবে না।
+        let scanned = vec![ScannedCaption {
+            text: caption(&file.manifest.parts[0]),
+            message_id: 100,
+        }];
+        let report = rebuild_from_captions(&dmk, &[9u8; 16], &scanned);
+        assert_eq!(report.skipped_captions, 1);
+        assert!(report.index.files.is_empty());
+
+        // একই message id দুই আলাদা caption দাবি করলে দুটোই বাদ।
+        let scanned = vec![
+            ScannedCaption {
+                text: caption(&file.manifest.parts[0]),
+                message_id: 100,
+            },
+            ScannedCaption {
+                text: caption(&file.manifest.parts[1]),
+                message_id: 100,
+            },
+        ];
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        assert_eq!(report.skipped_captions, 2);
+        assert!(report.index.files.is_empty());
+        assert_eq!(report.conflicts.len(), 1);
+
+        // সব part আছে কিন্তু manifest এর হিসাব মেলে না
+        // (ciphertext_len ভুল): সম্পূর্ণ নয়, সব part missing।
+        let mut bad = file.clone();
+        bad.manifest.parts[0].ciphertext_len += 1;
+        let scanned: Vec<ScannedCaption> = bad
+            .manifest
+            .parts
+            .iter()
+            .map(|part| ScannedCaption {
+                text: make_caption(&dmk, &PartCaption::from_entry([8u8; 16], &bad, part)).unwrap(),
+                message_id: 100 + i64::from(part.index),
+            })
+            .collect();
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let rebuilt = &report.index.files[&file.id];
+        assert!(!rebuilt.is_complete());
+        assert_eq!(rebuilt.missing_parts, vec![0, 1]);
+        assert_eq!(report.incomplete_files, vec![file.id]);
+    }
+
+    #[test]
+    fn incomplete_file_survives_snapshot_roundtrip() {
+        // মাঝের part হারানো file snapshot এ গেলেও snapshot
+        // পড়া যাবে, একটা অসম্পূর্ণ file পুরোটা নষ্ট করবে না।
+        let dmk = MasterKey::generate();
+        let mut file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 3);
+        file.manifest.parts.retain(|part| part.index != 1);
+        file.part_addresses.retain(|(index, _)| *index != 1);
+        file.missing_parts = vec![1];
+        let mut index = DriveIndex::new();
+        index.files.insert(file.id, file);
+        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.index, index);
+        assert!(!snap.index.files[&[1u8; 16]].is_complete());
+    }
+
+    #[test]
+    fn journal_rejects_inconsistent_entries() {
+        let mut index = DriveIndex::new();
+        // Trashed অথচ সময় নেই: purge কখনো হতো না।
+        let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        entry.trashed = true;
+        entry.trashed_unix = None;
+        let env = envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(entry),
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        // একই message id দুই part এ।
+        let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        entry.part_addresses[1].1 = entry.part_addresses[0].1;
+        let env = envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(entry),
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        // Missing তালিকায় ভুয়া index।
+        let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        entry.missing_parts = vec![7];
+        let env = envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(entry),
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::InvalidRecord
+        );
+        assert!(index.files.is_empty());
+    }
+
+    #[test]
+    fn snapshot_v1_header_is_not_trusted() {
+        // হাতে বানানো version 1 blob: payload ঠিকঠাক encrypt
+        // করা, কিন্তু header বাঁধা নয় বলে পড়া হবে না।
+        // Descriptor anchor হিসেবে তবু বের করা যাবে।
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let mut plain = Writer::new();
+        plain.varint(index.folders.len() as u64);
+        for folder in index.folders.values() {
+            write_folder(&mut plain, folder);
+        }
+        plain.varint(0);
+        let (nonce, ct) = seal_with_master_key(&dmk, SNAPSHOT_AAD, &plain.0);
+        let mut blob = Writer::new();
+        blob.fixed(SNAPSHOT_MAGIC);
+        blob.u8(1);
+        blob.fixed(&[8u8; 16]);
+        blob.varint(99);
+        blob.varint(u64::MAX);
+        blob.i64(0);
+        blob.fixed(&[0u8; 32]);
+        blob.bytes(b"descriptor-bytes");
+        blob.fixed(&nonce);
+        blob.bytes(&ct);
+        let hash = *blake3::hash(&blob.0).as_bytes();
+        blob.fixed(&hash);
+        assert!(read_snapshot(&blob.0, &dmk, None).is_err());
+        assert!(choose_latest_valid_snapshot(&[blob.0.clone()], &dmk).is_none());
+        assert_eq!(
+            extract_snapshot_descriptor(&blob.0).unwrap(),
+            b"descriptor-bytes"
+        );
     }
 
     #[test]
