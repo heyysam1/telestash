@@ -13,3 +13,4 @@ argon2.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
