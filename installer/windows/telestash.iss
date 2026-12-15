@@ -549,37 +549,27 @@ begin
   end;
 end;
 
-{ StateDir registry value is writable by authenticated users,
-  so the elevated uninstaller only deletes the exact shape
-  X:\Users\<one name>\.telegram-drive, nothing else. }
-function ValidStateDir(S: String): Boolean;
+{ The elevated uninstaller never trusts a registry path for
+  deletion: HKLM\SOFTWARE\TeleStash is writable by authenticated
+  users, so a planted StateDir value could point the admin
+  uninstaller at another user's folder. Only this user's own
+  profile folder is offered, with the exact path in the prompt,
+  and reparse points (junctions) are never followed. }
+function GetFileAttributesW(FileName: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsReparsePoint(const Path: String): Boolean;
 var
-  Rest: String;
-  P: Integer;
-  Name: String;
+  Attrs: Cardinal;
 begin
-  Result := False;
-  if Length(S) < 24 then Exit;
-  if not (((S[1] >= 'A') and (S[1] <= 'Z')) or
-          ((S[1] >= 'a') and (S[1] <= 'z'))) then Exit;
-  if (S[2] <> ':') or (S[3] <> '\') then Exit;
-  if Pos('/', S) > 0 then Exit;
-  if LowerCase(Copy(S, 4, 6)) <> 'users\' then Exit;
-  if Copy(S, Length(S) - 15, 16) <> '\.telegram-drive' then Exit;
-  Rest := Copy(S, 10, Length(S) - 25);
-  P := Pos('\', Rest);
-  if P > 0 then Exit;
-  Name := Rest;
-  if (Name = '') or (Name = '.') or (Name = '..') then Exit;
-  if (Name[Length(Name)] = ' ') or (Name[Length(Name)] = '.') then Exit;
-  Result := True;
+  Attrs := GetFileAttributesW(Path);
+  Result := (Attrs <> $FFFFFFFF) and ((Attrs and $400) <> 0);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CacheDir: String;
   StateDir: String;
-  RecordedStateDir: String;
   Letter: String;
 begin
   if CurUninstallStep = usUninstall then
@@ -602,12 +592,6 @@ begin
       ClearDriveIcon('T');
     { Drive state and the per-user autostart entry the app may
       have written; the HKLM Run entry goes via uninsdeletevalue. }
-    { State folder of the user who ran the app, recorded by the
-      app itself. The profile constant here can be an admin
-      profile when uninstall is elevated, the wrong folder. }
-    if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash',
-        'StateDir', RecordedStateDir) then
-      RecordedStateDir := '';
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
     RegDeleteValue(HKCU,
       'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
@@ -619,26 +603,34 @@ begin
       { Local state lives in %USERPROFILE%\.telegram-drive and
         the cache inside it. Ask about each, delete neither
         silently. Channel data in Telegram is never touched. }
-      StateDir := RecordedStateDir;
-      { Only ever delete a folder that is plainly ours: exact
-        profile shape, and our own marker files inside. }
-      if not ValidStateDir(StateDir) then
-        StateDir := ExpandConstant('{userprofile}\.telegram-drive');
+      { Only this user's own profile folder, never a path from
+        the registry. If uninstall was elevated with another
+        admin's credentials this is that admin's folder and the
+        original user's state simply stays, which is the safe
+        outcome. }
+      StateDir := ExpandConstant('{userprofile}\.telegram-drive');
+      if IsReparsePoint(StateDir) then
+        StateDir := '';
       if not (FileExists(StateDir + '\settings.txt') or
               FileExists(StateDir + '\channel.txt') or
               FileExists(StateDir + '\device-id.txt')) then
         StateDir := '';
-      CacheDir := StateDir + '\cache';
-      if (StateDir <> '') and DirExists(CacheDir) then
+      if StateDir = '' then
+        CacheDir := ''
+      else
+        CacheDir := StateDir + '\cache';
+      if (CacheDir <> '') and IsReparsePoint(CacheDir) then
+        CacheDir := '';
+      if (CacheDir <> '') and DirExists(CacheDir) then
       begin
-        if MsgBox('Delete the local cache on this PC?' + #13#10 +
+        if MsgBox('Delete the local cache in ' + CacheDir + '?' + #13#10 +
                   'Your files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
           DelTree(CacheDir, True, True, True);
       end;
       if (StateDir <> '') and DirExists(StateDir) then
       begin
-        if MsgBox('Also delete local sign-in, settings and unfinished uploads?' + #13#10 + 'You will need your passphrase or a recovery code ' +
+        if MsgBox('Also delete local sign-in, settings and unfinished uploads in ' + StateDir + '?' + #13#10 + 'You will need your passphrase or a recovery code ' +
                   'to open the drive again. Files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
           DelTree(StateDir, True, True, True);
