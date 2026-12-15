@@ -176,7 +176,7 @@ jobs:
           }
           # Drive state lives in HKLM\SOFTWARE\TeleStash: the
           # service reads DriveLetter/DriveEnabled at start, the
-          # app writes them from Settings (authusers-modify), and
+          # app writes them from Settings (users-modify), and
           # users may start/stop the service without admin
           # (sdset). The Explorer logo follows the current letter
           # from code, never a hard-coded DriveIcons\T entry.
@@ -193,7 +193,7 @@ jobs:
             "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T')",
             "RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then",
             "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1')",
-            "Permissions: authusers-modify",
+            "Permissions: users-modify",
             "Explorer\DriveIcons",
             "procedure SetDriveIcon",
             "procedure ClearDriveIcon",
