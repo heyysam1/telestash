@@ -144,7 +144,7 @@ Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait p
 ; original user: the elevated uninstaller's HKCU may be a
 ; different admin's hive. The app clears its own icon/label
 ; (restoring backups) and Run entry, then exits.
-Filename: "{app}\TeleStash.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "UserCleanup"
+Filename: "{app}\TeleStash.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "UserCleanup"
 ; Backstop only; CurUninstallStepChanged already stopped and
 ; deleted the service before files go. Full {sys} path so a
 ; planted sc.exe earlier in PATH never runs as admin.
