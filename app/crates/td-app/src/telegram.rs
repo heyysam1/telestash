@@ -1575,8 +1575,11 @@ impl ChannelTransport for GrammersTransport {
         }
         descriptor_ids.sort_unstable_by(|a, b| b.cmp(a));
         snapshot_ids.sort_unstable_by(|a, b| b.cmp(a));
+        // Descriptor ছোট (কয়েক KB), তাই অনেকগুলো রাখা যায়:
+        // মাত্র 32টা রাখলে ভুয়া descriptor বন্যা বসিয়ে আসলটা
+        // scan এর বাইরে ঠেলে unlock আটকানো যেত।
         let keep_descriptors: std::collections::HashSet<i64> =
-            descriptor_ids.into_iter().take(32).collect();
+            descriptor_ids.into_iter().take(256).collect();
         let keep_snapshots: std::collections::HashSet<i64> =
             snapshot_ids.into_iter().take(32).collect();
         let mut out = Vec::new();
@@ -1585,7 +1588,8 @@ impl ChannelTransport for GrammersTransport {
                 if !keep_descriptors.contains(&message.message_id) {
                     continue;
                 }
-                Some(1024 * 1024u64)
+                // আসল descriptor কয়েক KB এর বেশি নয়।
+                Some(32 * 1024u64)
             } else if caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
                 if !keep_snapshots.contains(&message.message_id) {
                     continue;

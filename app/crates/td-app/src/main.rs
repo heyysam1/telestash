@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use slint::ComponentHandle;
 use td_app::engine::{
-    format_bytes, now_unix, state_dir, AdminPreset, AdminRef, ChannelRef, ChannelTransport, Engine,
-    EngineError, KeyringSessionStore, LoginStep, QueueStep, Result, ScannedMessage, Settings,
-    SetupState, UnavailableTransport,
+    ensure_state_dir, format_bytes, now_unix, state_dir, AdminPreset, AdminRef, ChannelRef,
+    ChannelTransport, Engine, EngineError, KeyringSessionStore, LoginStep, QueueStep, Result,
+    ScannedMessage, Settings, SetupState, UnavailableTransport,
 };
 use td_app::telegram::{GrammersTransport, RateLimits, TelegramConfig};
 use td_core::activity::ActivityFilter;
@@ -790,8 +790,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }
     let dir = state_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    td_app::install::record_state_dir(&dir);
+    if let Err(e) = ensure_state_dir(&dir) {
+        eprintln!("Tele Stash state folder ব্যবহার করা যাচ্ছে না: {e}");
+        std::process::exit(1);
+    }
     // Logon এ Run entry দিয়ে উঠলে (--autostart) settings এ
     // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
     // এর HKLM entry admin ছাড়া সরানো যায় না, এই পথেই toggle

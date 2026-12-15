@@ -360,7 +360,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                 let cache = engine
                     .download_to_cache(id, now_unix())
                     .map_err(|_| VfsError::Io)?;
-                std::fs::copy(&cache, &staging_path).map_err(|_| VfsError::Io)?;
+                let copied = std::fs::copy(&cache, &staging_path).map_err(|_| VfsError::Io);
+                // সীমার চেয়ে বড় file cache এ পড়ে থাকবে না।
+                engine.release_cache_file(&cache);
+                copied?;
             }
             None => {
                 std::fs::File::create(&staging_path).map_err(|_| VfsError::Io)?;
@@ -493,7 +496,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         let cache = engine
             .download_to_cache(id, now_unix())
             .map_err(|_| VfsError::Io)?;
-        read_range(&cache, offset, size)
+        let data = read_range(&cache, offset, size);
+        engine.release_cache_file(&cache);
+        data
     }
 
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
@@ -1236,7 +1241,16 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
         let backend = server_backend;
         let mut first = true;
         loop {
-            match accept_pipe(first) {
+            // Pipe নামে এই user এর SID: অন্য user এর app এর
+            // pipe আলাদা, service নামের SID এর সাথে server
+            // process এর আসল SID মিলিয়ে তবেই জুড়বে।
+            let Some(pipe_name) =
+                current_user_sid().and_then(|sid| td_mount::ipc::pipe_name_for_sid(&sid))
+            else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            };
+            match accept_pipe(first, &pipe_name) {
                 Ok(mut stream) => {
                     first = false;
                     let backend = backend.clone();
@@ -1255,8 +1269,54 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     backend
 }
 
+/// এই process এর user SID, pipe নামের জন্য।
 #[cfg(windows)]
-fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
+fn current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut sid_string: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string) == 0 || sid_string.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
+        LocalFree(sid_string as _);
+        Some(sid)
+    }
+}
+
+#[cfg(windows)]
+fn accept_pipe(first: bool, pipe_name: &str) -> io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
@@ -1271,9 +1331,7 @@ fn accept_pipe(first: bool) -> io::Result<std::fs::File> {
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    let name: Vec<u16> = format!("{}\0", td_mount::ipc::PIPE_NAME)
-        .encode_utf16()
-        .collect();
+    let name: Vec<u16> = format!("{pipe_name}\0").encode_utf16().collect();
     // D:P = protected DACL, SY = LocalSystem (service),
     // OW = owner (এই user)। দুজনকেই full access।
     let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)\0".encode_utf16().collect();

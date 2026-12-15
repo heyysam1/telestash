@@ -26,9 +26,9 @@ use td_core::crypto::{
 use td_core::devices::{Decision, DeviceAction, DeviceRegistry, DeviceState};
 use td_core::index::{
     choose_latest_valid_snapshot_for, extract_snapshot_descriptor, make_caption, make_snapshot,
-    names_collide, open_journal_batch, parse_caption, rebuild_from_captions, seal_journal_batch,
-    validate_name, DriveId, DriveIndex, FileEntry, FileId, FolderEntry, FolderId, JournalEnvelope,
-    JournalRecord, PartCaption, ScannedCaption, ROOT_FOLDER_ID,
+    names_collide, open_journal_batch, parse_caption, read_snapshot, rebuild_from_captions,
+    seal_journal_batch, validate_name, DriveId, DriveIndex, FileEntry, FileId, FolderEntry,
+    FolderId, JournalEnvelope, JournalRecord, PartCaption, ScannedCaption, ROOT_FOLDER_ID,
 };
 use td_core::parts::{split_and_encrypt_streaming, PartMeta, PartSinkEvent, DEFAULT_PART_SIZE};
 use td_core::queue::UploadQueue;
@@ -816,6 +816,13 @@ impl PendingUpload {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct KnownHead {
+    snapshot_sequence: u64,
+    snapshot_hash: [u8; 32],
+    descriptor_generation: u64,
+}
+
 pub struct Engine<T: ChannelTransport> {
     pub transport: Arc<Mutex<T>>,
     pub state: SetupState,
@@ -866,6 +873,18 @@ pub struct Engine<T: ChannelTransport> {
     /// sequence পিছিয়ে যাওয়া ধরা পড়বে, লেখা বন্ধ থাকবে।
     known_snapshot_sequence: u64,
     known_snapshot_hash: [u8; 32],
+    /// এই PC তে আগে দেখা সবচেয়ে নতুন আসল descriptor
+    /// generation। Channel থেকে নতুন descriptor মুছে পুরনোটা
+    /// ফিরিয়ে আনলে (rollback) পুরনো passphrase/code আবার
+    /// জীবন্ত হবে না, unlock আটকাবে।
+    known_descriptor_generation: u64,
+    /// Drive অনুযায়ী মনে রাখা snapshot/descriptor মাথা।
+    /// Channel বদলালে আগের drive এর চিহ্ন মুছে যাবে না,
+    /// ফিরে এলে rollback আবার ধরা পড়বে। Local state এ থাকে।
+    known_heads: HashMap<[u8; 16], KnownHead>,
+    /// DeviceSeen/DeviceRejoined journal ব্যর্থ হলে আবার
+    /// চেষ্টা বাকি আছে, sync এর সময় আবার যাবে।
+    device_journal_pending: bool,
     snapshot_created_unix: Option<i64>,
     /// আগের version গুলো, journal ইতিহাস থেকে তৈরি হয়।
     pub versions: VersionStore,
@@ -968,6 +987,9 @@ impl<T: ChannelTransport> Engine<T> {
             snapshot_hash: [0u8; 32],
             known_snapshot_sequence: 0,
             known_snapshot_hash: [0u8; 32],
+            known_descriptor_generation: 0,
+            known_heads: HashMap::new(),
+            device_journal_pending: false,
             snapshot_created_unix: None,
             versions: VersionStore::new(),
             pending_purges: Default::default(),
@@ -1083,6 +1105,7 @@ impl<T: ChannelTransport> Engine<T> {
     /// নইলে পুরনো index/queue/device নতুন drive এ গুলিয়ে যেত,
     /// snapshot এর sequence/hash ও আগের drive এর থেকে যেত।
     fn reset_drive_state(&mut self) {
+        self.remember_known_head();
         self.index = DriveIndex::new();
         self.queue = UploadQueue::new();
         self.log.clear();
@@ -1104,6 +1127,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.snapshot_hash = [0u8; 32];
         self.known_snapshot_sequence = 0;
         self.known_snapshot_hash = [0u8; 32];
+        self.known_descriptor_generation = 0;
         self.snapshot_created_unix = None;
         self.versions = VersionStore::new();
         self.pending_purges.clear();
@@ -1118,6 +1142,137 @@ impl<T: ChannelTransport> Engine<T> {
             return self.descriptor_candidates.clone();
         }
         self.descriptor.clone().into_iter().collect()
+    }
+
+    /// Channel scan থেকে descriptor candidate সব: descriptor
+    /// message আর snapshot header এর anchor copy দুটোই।
+    /// শুধু descriptor message দেখলে নতুনটা মুছে/ভুয়া বসিয়ে
+    /// পুরনো passphrase ফেরানো বা আসলটা আড়াল করা যেত;
+    /// snapshot এর ভিতরের copy তখনো আসল generation টা ধরে
+    /// রাখে। Ranking unauthenticated generation দিয়ে নয়:
+    /// এই PC তে আগে আসল বলে জানা drive_id থাকলে শুধু সেই
+    /// drive এর candidate, ভুয়া অন্য drive বাদ। বাকি যাচাই
+    /// unlock এ MAC দিয়ে, generation শুধু আসলদের মধ্যে।
+    fn collect_descriptor_candidates(
+        &self,
+        messages: &[ScannedMessage],
+    ) -> Vec<(u64, i64, VaultDescriptor)> {
+        let mut candidates: Vec<(u64, i64, VaultDescriptor)> = Vec::new();
+        for m in messages {
+            let descriptor = if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
+                m.document
+                    .as_deref()
+                    .and_then(|b| VaultDescriptor::decode(b).ok())
+            } else if m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
+                m.document
+                    .as_deref()
+                    .and_then(extract_snapshot_descriptor)
+                    .and_then(|d| VaultDescriptor::decode(&d).ok())
+            } else {
+                None
+            };
+            if let Some(d) = descriptor {
+                candidates.push((d.generation, m.message_id, d));
+            }
+        }
+        if candidates
+            .iter()
+            .any(|(_, _, d)| self.known_heads.contains_key(&d.drive_id))
+        {
+            candidates.retain(|(_, _, d)| self.known_heads.contains_key(&d.drive_id));
+        }
+        candidates.sort_by_key(|(generation, message_id, _)| {
+            (
+                std::cmp::Reverse(*generation),
+                std::cmp::Reverse(*message_id),
+            )
+        });
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        candidates.retain(|(_, _, d)| {
+            let encoded = d.encode();
+            if seen.contains(&encoded) {
+                false
+            } else {
+                seen.push(encoded);
+                true
+            }
+        });
+        candidates
+    }
+
+    /// বর্তমান drive এর মনে রাখা মাথা map এ তোলা। শুধু
+    /// এগিয়ে যায়, পিছিয়ে নয়: rollback অবস্থায় save হলেও
+    /// আগের নতুন চিহ্ন মুছবে না।
+    fn remember_known_head(&mut self) {
+        let Some(descriptor) = &self.descriptor else {
+            return;
+        };
+        let drive_id = descriptor.drive_id;
+        let sequence = self.known_snapshot_sequence.max(self.snapshot_sequence);
+        let hash = if self.snapshot_sequence >= self.known_snapshot_sequence
+            && self.snapshot_sequence > 0
+        {
+            self.snapshot_hash
+        } else {
+            self.known_snapshot_hash
+        };
+        let generation = self.known_descriptor_generation;
+        let head = self.known_heads.entry(drive_id).or_default();
+        if sequence > head.snapshot_sequence {
+            head.snapshot_sequence = sequence;
+            head.snapshot_hash = hash;
+        } else if sequence == head.snapshot_sequence
+            && sequence > 0
+            && head.snapshot_hash == [0u8; 32]
+        {
+            head.snapshot_hash = hash;
+        }
+        head.descriptor_generation = head.descriptor_generation.max(generation);
+    }
+
+    /// Drive বাছার পর ওই drive এর মনে রাখা মাথা ফিরিয়ে আনা।
+    /// পুরনো format এর চিহ্নে drive পরিচয় ছিল না, সেটা
+    /// শূন্য পরিচয়ে থাকে আর প্রথম drive এই প্রযোজ্য হয়।
+    fn apply_known_head(&mut self, drive_id: [u8; 16]) {
+        if !self.known_heads.contains_key(&drive_id) {
+            if let Some(legacy) = self.known_heads.remove(&[0u8; 16]) {
+                self.known_heads.insert(drive_id, legacy);
+            }
+        }
+        let head = self.known_heads.get(&drive_id).copied().unwrap_or_default();
+        self.known_snapshot_sequence = head.snapshot_sequence;
+        self.known_snapshot_hash = head.snapshot_hash;
+        self.known_descriptor_generation = head.descriptor_generation;
+    }
+
+    /// আসল (MAC মেলা) descriptor দেখা গেছে: generation মনে
+    /// রাখা, যাতে পরে নতুনটা মুছে পুরনোটা ফেরালে ধরা পড়ে।
+    fn note_authentic_descriptor(&mut self, descriptor: &VaultDescriptor) {
+        self.known_descriptor_generation =
+            self.known_descriptor_generation.max(descriptor.generation);
+        let head = self.known_heads.entry(descriptor.drive_id).or_default();
+        head.descriptor_generation = head.descriptor_generation.max(descriptor.generation);
+    }
+
+    /// এই drive এ আগে এর চেয়ে নতুন descriptor দেখা গেছে কিনা।
+    fn descriptor_rolled_back(&self, descriptor: &VaultDescriptor) -> bool {
+        let known = self
+            .known_heads
+            .get(&descriptor.drive_id)
+            .map(|h| h.descriptor_generation)
+            .unwrap_or(0)
+            .max(
+                if self
+                    .descriptor
+                    .as_ref()
+                    .is_some_and(|d| d.drive_id == descriptor.drive_id)
+                {
+                    self.known_descriptor_generation
+                } else {
+                    0
+                },
+            );
+        descriptor.generation < known
     }
 
     pub fn create_channel(&mut self, title: &str) -> Result<ChannelRef> {
@@ -1225,7 +1380,7 @@ impl<T: ChannelTransport> Engine<T> {
             .get(&self.device_id)
             .map(|d| d.state == DeviceState::Blocked)
             .unwrap_or(false);
-        if (is_new || reactivated)
+        if (is_new || reactivated || self.device_journal_pending)
             && !blocked
             && self.state == SetupState::Ready
             && self.channel.is_some()
@@ -1247,7 +1402,20 @@ impl<T: ChannelTransport> Engine<T> {
                     at_unix: now,
                 }
             };
-            let _ = self.journal(record, now);
+            match self.journal(record, now) {
+                Ok(()) => self.device_journal_pending = false,
+                Err(e) => {
+                    // চুপচাপ ফেলা নয়: অন্য device এই device কে
+                    // চিনবে না, পরের sync এ আবার চেষ্টা হবে।
+                    self.device_journal_pending = true;
+                    self.last_error =
+                        Some(format!("device এর খবর channel এ যায়নি, আবার চেষ্টা হবে: {e}"));
+                }
+            }
+        } else if (is_new || reactivated) && !blocked {
+            // এখনো Ready নয় (recovery unlock এর মাঝপথ):
+            // journal পরে যাবে, Ready হলে আবার register হবে।
+            self.device_journal_pending = true;
         }
     }
 
@@ -1294,6 +1462,10 @@ impl<T: ChannelTransport> Engine<T> {
             None if self.devices.removed.contains(&self.device_id) => {
                 self.lock();
                 Err(state_err("এই device তালিকা থেকে সরানো হয়েছে, drive lock"))
+            }
+            _ if self.device_journal_pending => {
+                self.register_self_device(now_unix(), false);
+                Ok(true)
             }
             None => {
                 // তালিকায় নেই মানেই সরানো নয়: DeviceSeen
@@ -1359,35 +1531,61 @@ impl<T: ChannelTransport> Engine<T> {
         let (Some(channel), Some(descriptor)) = (&self.channel, &self.descriptor) else {
             return Ok(false);
         };
-        let target = format!("drive-{}", hex(&descriptor.drive_id));
-        let Some(secret) = self.session_store.load(&target)? else {
+        let channel_id = channel.id;
+        // সবচেয়ে নতুন candidate টা ভুয়া অন্য drive এর হলে
+        // শুধু তার drive_id দিয়ে keyring খুঁজলে আসল session
+        // পাওয়া যেত না। Candidate দের প্রতিটা drive_id ধরে
+        // session খোঁজা হয়, MAC মেলা আসলটাই শেষ কথা।
+        let candidates = self.descriptor_candidate_list();
+        let mut drive_ids: Vec<DriveId> = vec![descriptor.drive_id];
+        for candidate in &candidates {
+            if !drive_ids.contains(&candidate.drive_id) {
+                drive_ids.push(candidate.drive_id);
+            }
+        }
+        let mut found: Option<(VaultDescriptor, MasterKey)> = None;
+        for drive_id in drive_ids {
+            let target = format!("drive-{}", hex(&drive_id));
+            let Some(secret) = self.session_store.load(&target)? else {
+                continue;
+            };
+            let secret = zeroize::Zeroizing::new(secret);
+            let parts: Vec<&str> = secret.split(':').collect();
+            if parts.len() != 4
+                || parts[0] != "v1"
+                || parts[1].parse::<i64>().ok() != Some(channel_id)
+                || parts[2] != hex(&drive_id)
+            {
+                continue;
+            }
+            let Some(key) = unhex32(parts[3]) else {
+                continue;
+            };
+            let dmk = MasterKey(key);
+            // Session DMK দিয়ে MAC যাচাই: বদলানো copy session
+            // দিয়ে খুলবে না, পরের আসল candidate নেওয়া হবে।
+            if let Some(authentic) = candidates
+                .iter()
+                .filter(|d| d.drive_id == drive_id && d.verify_metadata(&dmk))
+                .max_by_key(|d| d.generation)
+            {
+                found = Some((authentic.clone(), dmk));
+                break;
+            }
+        }
+        let Some((authentic, dmk)) = found else {
             return Ok(false);
         };
-        let secret = zeroize::Zeroizing::new(secret);
-        let parts: Vec<&str> = secret.split(':').collect();
-        if parts.len() != 4
-            || parts[0] != "v1"
-            || parts[1].parse::<i64>().ok() != Some(channel.id)
-            || parts[2] != hex(&descriptor.drive_id)
-        {
+        // নতুন descriptor মুছে পুরনোটা ফেরানো হলে session
+        // দিয়েও খুলবে না, passphrase পথেও একই বাধা।
+        if self.descriptor_rolled_back(&authentic) {
+            self.last_error = Some(
+                "channel এর vault descriptor আগের দেখা descriptor এর চেয়ে পুরনো, unlock বন্ধ রাখা হয়েছে"
+                    .to_string(),
+            );
             return Ok(false);
         }
-        let Some(key) = unhex32(parts[3]) else {
-            return Ok(false);
-        };
-        let dmk = MasterKey(key);
-        // Session DMK দিয়ে descriptor এর MAC যাচাই: বদলানো
-        // copy (generation/Used উল্টানো) session দিয়ে খুলবে
-        // না, পরের আসল candidate টা নেওয়া হবে। MAC ছাড়া
-        // পুরনো descriptor এ session চলবে না, passphrase দিয়ে
-        // একবার ঢুকলে MAC বসে যাবে।
-        let Some(authentic) = self
-            .descriptor_candidate_list()
-            .into_iter()
-            .find(|d| d.drive_id == descriptor.drive_id && d.verify_metadata(&dmk))
-        else {
-            return Ok(false);
-        };
+        self.note_authentic_descriptor(&authentic);
         self.descriptor = Some(authentic);
         self.dmk = Some(dmk);
         if let Err(e) = self.load_index_from_channel() {
@@ -1419,10 +1617,23 @@ impl<T: ChannelTransport> Engine<T> {
         Ok(true)
     }
 
+    /// Device তালিকার স্থির ক্রম: নাম, তারপর পরিচয়। HashMap
+    /// এর ক্রম প্রতিবার বদলাতে পারে, পর্দার সারি আর বাছাইয়ের
+    /// index একই ক্রমে না থাকলে ভুল device বাছা হতো।
+    fn sorted_devices(&self) -> Vec<&td_core::devices::DeviceRecord> {
+        let mut devices: Vec<_> = self.devices.devices.values().collect();
+        devices.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        devices
+    }
+
     pub fn device_rows(&self) -> Vec<String> {
-        self.devices
-            .devices
-            .values()
+        self.sorted_devices()
+            .into_iter()
             .map(|d| {
                 format!(
                     "{} — {:?}{}",
@@ -1440,11 +1651,9 @@ impl<T: ChannelTransport> Engine<T> {
 
     pub fn select_device_at(&mut self, index: usize) -> Result<()> {
         let id = self
-            .devices
-            .devices
-            .keys()
-            .nth(index)
-            .copied()
+            .sorted_devices()
+            .get(index)
+            .map(|d| d.id)
             .ok_or_else(|| state_err("ওই device নেই"))?;
         self.selected_device = Some(id);
         Ok(())
@@ -1517,7 +1726,7 @@ impl<T: ChannelTransport> Engine<T> {
             success: true,
         });
         if control == "remove" {
-            self.selected_device = self.devices.devices.keys().next().copied();
+            self.selected_device = self.sorted_devices().first().map(|d| d.id);
         }
         // নিজের device আটকালে সঙ্গে সঙ্গে lock।
         if id == self.device_id && matches!(control, "block" | "revoke" | "remove") {
@@ -1701,93 +1910,44 @@ impl<T: ChannelTransport> Engine<T> {
         // মেলে না) unlock পরের আসলটা নেবে; কিন্তু আসল
         // নতুনটা passphrase এ না খুললে পুরনোটায় ফেরা হবে না,
         // পুরনো passphrase/code জীবন্ত হবে না।
-        let mut candidates: Vec<(u64, i64, VaultDescriptor)>;
-        match newest_descriptor {
-            Some(_) => {
-                candidates = messages
-                    .iter()
-                    .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
-                    .filter_map(|m| {
-                        let d = m
-                            .document
-                            .as_deref()
-                            .and_then(|b| VaultDescriptor::decode(b).ok())?;
-                        Some((d.generation, m.message_id, d))
-                    })
-                    .collect();
-                if candidates.is_empty() {
-                    return Err(state_err(
-                        "vault descriptor পড়া যায়নি, channel বা connection যাচাই করে আবার চেষ্টা করুন",
-                    ));
-                }
-                // পড়া যায় এমন সবচেয়ে নতুনটার পরের descriptor
-                // download না হলে সেটাই আসল নতুন হতে পারে:
-                // পুরনোটায় ফিরলে পুরনো passphrase/code জীবন্ত
-                // হতো, তাই আবার চেষ্টা করতে বলা।
-                let newest_readable = candidates
-                    .iter()
-                    .map(|(_, id, _)| *id)
-                    .max()
-                    .unwrap_or(i64::MIN);
-                if messages.iter().any(|m| {
-                    m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor")
-                        && m.document.is_none()
-                        && m.message_id > newest_readable
-                }) {
-                    return Err(state_err(
-                        "নতুন vault descriptor পড়া যায়নি, connection যাচাই করে আবার চেষ্টা করুন",
-                    ));
-                }
+        let candidates = self.collect_descriptor_candidates(&messages);
+        if candidates.is_empty() {
+            if newest_descriptor.is_some() {
+                return Err(state_err(
+                    "vault descriptor পড়া যায়নি, channel বা connection যাচাই করে আবার চেষ্টা করুন",
+                ));
             }
-            None => {
-                // Descriptor message নেই, কিন্তু snapshot এর
-                // header এ descriptor এর copy থাকে (anchor)।
-                // সেটা পেলে পুরনো vault ই, নতুন বসানো নয় (H4)।
-                candidates = messages
-                    .iter()
-                    .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot"))
-                    .filter_map(|m| {
-                        let descriptor = m
-                            .document
-                            .as_deref()
-                            .and_then(extract_snapshot_descriptor)
-                            .and_then(|d| VaultDescriptor::decode(&d).ok())?;
-                        Some((descriptor.generation, m.message_id, descriptor))
-                    })
-                    .collect();
-                if candidates.is_empty() {
-                    // Descriptor নেই অথচ Tele Stash এর
-                    // part/record পড়ে আছে: এটা অনাথ data।
-                    // নতুন vault বসালে ওই file গুলো চিরদিন
-                    // অকেজো হয়ে যেত, তাই স্পষ্টভাবে আটকানো।
-                    let orphan = messages.iter().any(|m| {
-                        m.caption.starts_with("TD1.")
-                            || m.caption.starts_with(RECORD_CAPTION_PREFIX)
-                    });
-                    if orphan {
-                        return Err(state_err(
-                            "এই channel এ আগের Tele Stash data আছে কিন্তু vault descriptor পাওয়া যায়নি। নতুন vault বসালে আগের file গুলো আর খুলবে না, তাই বসানো হয়নি। Descriptor থাকা channel বাছুন, বা সত্যিই খালি নতুন channel বানান।",
-                        ));
-                    }
-                }
+            // Descriptor নেই অথচ Tele Stash এর part/record পড়ে
+            // আছে: অনাথ data, নতুন vault বসালে আগের file
+            // চিরদিন অকেজো হতো।
+            let orphan = messages.iter().any(|m| {
+                m.caption.starts_with("TD1.") || m.caption.starts_with(RECORD_CAPTION_PREFIX)
+            });
+            if orphan {
+                return Err(state_err(
+                    "এই channel এ আগের Tele Stash data আছে কিন্তু vault descriptor পাওয়া যায়নি। নতুন vault বসালে আগের file গুলো আর খুলবে না, তাই বসানো হয়নি। Descriptor থাকা channel বাছুন, বা সত্যিই খালি নতুন channel বানান।",
+                ));
+            }
+        } else {
+            // পড়া না যাওয়া নতুন descriptor message থাকলেও
+            // lockout নয়: ভুয়া/বড় document বসিয়ে আসল unlock
+            // আটকানো যেত। Snapshot anchor আর জানা generation
+            // দিয়ে rollback যাচাই unlock এই হয়, এখানে শুধু
+            // সতর্কতা।
+            let newest_readable = candidates
+                .iter()
+                .map(|(_, id, _)| *id)
+                .max()
+                .unwrap_or(i64::MIN);
+            if messages.iter().any(|m| {
+                m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor")
+                    && m.document.is_none()
+                    && m.message_id > newest_readable
+            }) {
+                self.last_error =
+                    Some("একটা vault descriptor পড়া যায়নি, বাকিগুলো দিয়ে যাচাই হবে".to_string());
             }
         }
-        candidates.sort_by_key(|(generation, message_id, _)| {
-            (
-                std::cmp::Reverse(*generation),
-                std::cmp::Reverse(*message_id),
-            )
-        });
-        let mut seen: Vec<Vec<u8>> = Vec::new();
-        candidates.retain(|(_, _, d)| {
-            let encoded = d.encode();
-            if seen.contains(&encoded) {
-                false
-            } else {
-                seen.push(encoded);
-                true
-            }
-        });
         let descriptor = candidates.first().map(|(_, _, d)| d.clone());
         // Startup এ আগের channel আবার বাছলে local queue/log
         // থাকবে, অন্য channel এ গেলে আগের drive এর অবস্থা যাবে।
@@ -1813,6 +1973,9 @@ impl<T: ChannelTransport> Engine<T> {
             self.passphrase_memory = None;
         }
         self.channel = Some(channel);
+        if let Some(d) = &descriptor {
+            self.apply_known_head(d.drive_id);
+        }
         self.descriptor_candidates = candidates.into_iter().map(|(_, _, d)| d).collect();
         match descriptor {
             Some(d) => {
@@ -1878,6 +2041,7 @@ impl<T: ChannelTransport> Engine<T> {
         descriptor.generation = descriptor.generation.saturating_add(1);
         descriptor.seal_metadata(&dmk);
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.dmk = Some(dmk);
         self.passphrase_memory = Some(zeroize::Zeroizing::new(passphrase.to_string()));
@@ -1929,20 +2093,18 @@ impl<T: ChannelTransport> Engine<T> {
         let Ok(messages) = self.transport().scan_channel(channel.id) else {
             return;
         };
-        let mut candidates: Vec<(u64, i64, VaultDescriptor)> = messages
-            .iter()
-            .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
-            .filter_map(|m| {
-                let d = m
-                    .document
-                    .as_deref()
-                    .and_then(|b| VaultDescriptor::decode(b).ok())?;
-                (d.drive_id == current.drive_id).then_some((d.generation, m.message_id, d))
-            })
+        let mut candidates: Vec<(u64, i64, VaultDescriptor)> = self
+            .collect_descriptor_candidates(&messages)
+            .into_iter()
+            .filter(|(_, _, d)| d.drive_id == current.drive_id)
             .collect();
         if candidates.is_empty() {
             return;
         }
+        // পড়া না যাওয়া নতুন descriptor থাকলে আগেরটাই ধরে
+        // রাখা নয়, বাকি candidate (snapshot anchor সহ) দিয়েই
+        // যাচাই হবে: ভুয়া unreadable বসিয়ে lockout নয়, আর
+        // আসল নতুনটা snapshot এ থাকলে সেটাই ধরা পড়বে।
         let newest_readable = candidates
             .iter()
             .map(|(_, id, _)| *id)
@@ -1953,25 +2115,8 @@ impl<T: ChannelTransport> Engine<T> {
                 && m.document.is_none()
                 && m.message_id > newest_readable
         }) {
-            self.last_error = Some("নতুন vault descriptor পড়া যায়নি, আগেরটাই রাখা হয়েছে".to_string());
-            return;
+            self.last_error = Some("একটা vault descriptor পড়া যায়নি, বাকিগুলো দিয়ে যাচাই হবে".to_string());
         }
-        candidates.sort_by_key(|(generation, message_id, _)| {
-            (
-                std::cmp::Reverse(*generation),
-                std::cmp::Reverse(*message_id),
-            )
-        });
-        let mut seen: Vec<Vec<u8>> = Vec::new();
-        candidates.retain(|(_, _, d)| {
-            let encoded = d.encode();
-            if seen.contains(&encoded) {
-                false
-            } else {
-                seen.push(encoded);
-                true
-            }
-        });
         // হাতে থাকা descriptor টা channel এ না থাকলেও
         // candidate তালিকায় থাকে, ভুয়া নতুনটা MAC এ আটকালে
         // আসলটা দিয়ে unlock হবে।
@@ -2000,31 +2145,54 @@ impl<T: ChannelTransport> Engine<T> {
         if self.descriptor.is_none() {
             return Err(state_err("vault descriptor নেই, আগে channel বাছুন"));
         }
-        // Candidate গুলো generation অনুযায়ী: যেটা passphrase
-        // এ খোলে সেটার MAC যাচাই হবে। MAC না মিললে ওটা
-        // বদলানো copy, পরের আসলটা চেষ্টা হবে। কোনোটাই না
-        // খুললে পুরনো descriptor এ ফেরা নয়, passphrase ভুল
-        // বা বদলানো হয়েছে। MAC ছাড়া পুরনো descriptor শুধু
-        // verifier মিললে চলবে, তারপর MAC বসে যাবে।
+        // Candidate সবগুলো চেষ্টা হয়। সবচেয়ে নতুনটা ভুয়া
+        // হলে (channel এ লিখতে পারা কেউ generation বাড়িয়ে
+        // বসিয়েছে) সেটা passphrase এ খুলবে না, কিন্তু আসলটা
+        // পরের candidate এ আছে: শুধু প্রথমটায় থামলে ভুয়া
+        // copy দিয়ে আসল unlock আটকানো যেত। আবার পুরনো
+        // passphrase দিয়ে পুরনো copy খুললেও চলবে না: খোলা
+        // DMK দিয়ে নতুন candidate গুলোর MAC যাচাই হয়,
+        // কোনোটা আসল (MAC মেলে) হলে passphrase টা পুরনো,
+        // বাতিল। ভুয়া নতুনটার MAC এই DMK দিয়ে মিলবে না।
+        let candidates = self.descriptor_candidate_list();
         let mut chosen: Option<(VaultDescriptor, MasterKey)> = None;
         let mut opened_but_tampered = false;
-        for candidate in self.descriptor_candidate_list() {
+        // একই মোড়কের ভুয়া copy অনেকগুলো বসালে প্রতিটার জন্য
+        // Argon2 চালিয়ে unlock আটকে দেওয়া যেত। মোড়ক ধরে
+        // একবারই খোলা হয়, তারপর ওই DMK দিয়ে সব candidate
+        // এর MAC যাচাই (সস্তা) করে সবচেয়ে নতুন আসলটা বাছা।
+        let mut tried_wrapped: Vec<&WrappedKey> = Vec::new();
+        for candidate in &candidates {
+            if tried_wrapped.contains(&&candidate.passphrase_wrapped) {
+                continue;
+            }
+            tried_wrapped.push(&candidate.passphrase_wrapped);
             let Ok(dmk) = unwrap_master_key(passphrase.as_bytes(), &candidate.passphrase_wrapped)
             else {
-                // না খুললে এখানেই থামা: পরের পুরনো copy দিয়ে
-                // পুরনো passphrase ফিরিয়ে আনা যাবে না। শুধু
-                // খুলে MAC না মিললেই বদলানো copy বলে পরেরটা।
-                break;
+                continue;
             };
-            if candidate.verify_metadata(&dmk)
-                || (candidate.mac.is_none()
-                    && candidate.generation <= 1
-                    && (candidate.verify_dmk(&dmk) || candidate.verifier.is_none()))
-            {
-                chosen = Some((candidate, dmk));
-                break;
+            let authentic = candidates
+                .iter()
+                .filter(|c| {
+                    // এই passphrase দিয়ে খোলা মোড়কটাই থাকতে
+                    // হবে: শুধু MAC মিললেই নতুন descriptor
+                    // বাছা যাবে না, নইলে পুরনো passphrase দিয়েও
+                    // নতুনটায় ঢোকা যেত (DMK একই)।
+                    c.drive_id == candidate.drive_id
+                        && c.passphrase_wrapped == candidate.passphrase_wrapped
+                        && (c.verify_metadata(&dmk)
+                            || (c.mac.is_none()
+                                && c.generation <= 1
+                                && (c.verify_dmk(&dmk) || c.verifier.is_none())))
+                })
+                .max_by_key(|c| c.generation);
+            match authentic {
+                Some(c) => {
+                    chosen = Some((c.clone(), dmk));
+                    break;
+                }
+                None => opened_but_tampered = true,
             }
-            opened_but_tampered = true;
         }
         let Some((descriptor, dmk)) = chosen else {
             return Err(state_err(if opened_but_tampered {
@@ -2033,6 +2201,23 @@ impl<T: ChannelTransport> Engine<T> {
                 "passphrase ভুল"
             }));
         };
+        // এর চেয়ে নতুন আসল descriptor থাকলে এই passphrase
+        // পুরনো, পুরনো copy দিয়ে ঢোকা যাবে না।
+        if candidates.iter().any(|c| {
+            c.drive_id == descriptor.drive_id
+                && c.generation > descriptor.generation
+                && c.verify_metadata(&dmk)
+        }) {
+            return Err(state_err("passphrase ভুল"));
+        }
+        // নতুন descriptor channel থেকে মুছে পুরনোটা ফেরানো
+        // হলে এই PC এর মনে থাকা generation দিয়ে ধরা পড়বে।
+        if self.descriptor_rolled_back(&descriptor) {
+            return Err(state_err(
+                "channel এর vault descriptor আগের দেখা descriptor এর চেয়ে পুরনো, unlock বন্ধ রাখা হয়েছে",
+            ));
+        }
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.dmk = Some(dmk);
         self.passphrase_memory = Some(zeroize::Zeroizing::new(passphrase.to_string()));
@@ -2070,6 +2255,7 @@ impl<T: ChannelTransport> Engine<T> {
             .post_record_verified(channel.id, "descriptor", &descriptor.encode())
             .is_ok()
         {
+            self.note_authentic_descriptor(&descriptor);
             self.descriptor = Some(descriptor);
         }
     }
@@ -2086,13 +2272,20 @@ impl<T: ChannelTransport> Engine<T> {
     /// ডাকার আগে index ঠিক অবস্থায় থাকতে হবে, কারণ ভিতরে
     /// বর্তমান descriptor দিয়ে নতুন snapshot ওঠে।
     fn cleanup_superseded_descriptors(&mut self) {
-        let (Some(channel), Some(descriptor)) = (self.channel.clone(), self.descriptor.clone())
-        else {
+        let Some(channel) = self.channel.clone() else {
+            return;
+        };
+        let Some(dmk) = self.dmk.clone() else {
             return;
         };
         // বর্তমান descriptor থাকা snapshot আগে, নইলে পুরনো
-        // snapshot মুছলে fallback anchor হারাত।
+        // snapshot মুছলে fallback anchor হারাত। Snapshot
+        // বসাতে গিয়ে descriptor upgrade হলে (MAC বসানো)
+        // বর্তমান রূপটা তার পরেই ধরা হয়।
         self.post_snapshot_best_effort(now_unix());
+        let Some(descriptor) = self.descriptor.clone() else {
+            return;
+        };
         let scan_result = self.transport().scan_channel(channel.id);
         let messages = match scan_result {
             Ok(m) => m,
@@ -2102,38 +2295,82 @@ impl<T: ChannelTransport> Engine<T> {
             }
         };
         let current = descriptor.encode();
-        // বর্তমান descriptor এর হুবহু copy টাই থাকবে, বাকি
-        // মোছা। Generation সবচেয়ে বেশি যেটার সেটা রাখা নয়:
-        // বদলানো copy তে generation বাড়িয়ে বসালে আসলটাই
-        // মুছে যেত। পড়া না যাওয়া message মোছা নয়।
-        let mut delete: Vec<i64> = messages
+        // শুধু যাচাই করা পুরনো copy মোছা হবে। অন্য device এর
+        // মধ্যে নতুন আসল descriptor বসিয়ে থাকলে (generation
+        // বেশি, MAC মেলে) সেটা মোছা যাবে না: এই device পুরনো
+        // অবস্থা থেকে cleanup চালিয়ে নতুনটাই মুছে দিত, পুরনো
+        // passphrase/code আবার জীবন্ত হতো। পড়া/বোঝা না যাওয়া
+        // descriptor ও মোছা নয়, নতুন format এর হতে পারে।
+        let mut delete: Vec<i64> = Vec::new();
+        for m in messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor"))
-            .filter(|m| {
-                m.document
-                    .as_deref()
-                    .is_some_and(|document| document != current.as_slice())
-            })
-            .map(|m| m.message_id)
-            .collect();
+        {
+            let Some(document) = m.document.as_deref() else {
+                continue;
+            };
+            if document == current.as_slice() {
+                continue;
+            }
+            let Ok(other) = VaultDescriptor::decode(document) else {
+                continue;
+            };
+            if other.drive_id == descriptor.drive_id
+                && other.generation > descriptor.generation
+                && other.verify_metadata(&dmk)
+            {
+                self.last_error =
+                    Some("অন্য device এ নতুন vault descriptor বসেছে, পুরনো copy মোছা হয়নি".to_string());
+                continue;
+            }
+            if other.drive_id != descriptor.drive_id {
+                continue;
+            }
+            delete.push(m.message_id);
+        }
+        // Snapshot মোছার আগে প্রতিটা যাচাই: DMK দিয়ে খোলে,
+        // এই drive এরই, ভিতরের descriptor বোঝা যায়। ভুয়া
+        // snapshot এ বর্তমান descriptor এর copy বসিয়ে আসল
+        // snapshot গুলো মোছানো যাবে না, আর অন্য device এর
+        // নতুন snapshot (sequence বেশি) বা নতুন descriptor
+        // থাকা snapshot ও মোছা যাবে না। যাচাই না হওয়া
+        // snapshot থাকলে snapshot মোছাই বন্ধ।
         let snapshots: Vec<&ScannedMessage> = messages
             .iter()
             .filter(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot"))
             .collect();
-        let has_current_snapshot = snapshots.iter().any(|m| {
-            m.document
-                .as_deref()
-                .and_then(extract_snapshot_descriptor)
-                .is_some_and(|d| d == current)
-        });
-        // Download ব্যর্থ snapshot (document None) বৈধ হতে পারে:
-        // পড়া যায়নি বলে মুছে ফেলা যাবে না। এমন snapshot থাকলে
-        // snapshot মোছাই বন্ধ, শুধু descriptor copy মোছা হবে।
-        let unreadable_snapshot = snapshots.iter().any(|m| m.document.is_none());
-        if has_current_snapshot && !unreadable_snapshot {
-            for m in snapshots {
-                let embedded = m.document.as_deref().and_then(extract_snapshot_descriptor);
-                if embedded.as_deref() != Some(current.as_slice()) {
+        let mut validated: Vec<(&ScannedMessage, u64, Vec<u8>)> = Vec::new();
+        let mut unvalidated_snapshot = false;
+        for m in &snapshots {
+            let Some(document) = m.document.as_deref() else {
+                unvalidated_snapshot = true;
+                continue;
+            };
+            match read_snapshot(document, &dmk, None) {
+                Ok(snapshot) if snapshot.drive_id == descriptor.drive_id => {
+                    validated.push((m, snapshot.meta.sequence, snapshot.descriptor));
+                }
+                _ => unvalidated_snapshot = true,
+            }
+        }
+        // বর্তমান descriptor থাকা সবচেয়ে নতুন বৈধ snapshot।
+        let current_snapshot_sequence = validated
+            .iter()
+            .filter(|(_, _, embedded)| embedded == &current)
+            .map(|(_, sequence, _)| *sequence)
+            .max();
+        if let (Some(anchor_sequence), false) = (current_snapshot_sequence, unvalidated_snapshot) {
+            for (m, sequence, embedded) in &validated {
+                if embedded == &current || *sequence >= anchor_sequence {
+                    continue;
+                }
+                // ভিতরে নতুন আসল descriptor থাকলে রাখা।
+                let embedded_newer = VaultDescriptor::decode(embedded).is_ok_and(|d| {
+                    d.drive_id == descriptor.drive_id
+                        && d.generation > descriptor.generation
+                        && d.verify_metadata(&dmk)
+                });
+                if !embedded_newer {
                     delete.push(m.message_id);
                 }
             }
@@ -2144,10 +2381,18 @@ impl<T: ChannelTransport> Engine<T> {
         delete.sort_unstable();
         delete.dedup();
         let delete_result = self.transport().delete_messages(channel.id, &delete);
-        if let Err(e) = delete_result {
-            self.last_error = Some(format!(
-                "পুরনো descriptor copy মোছা যায়নি ({e}), owner account দিয়ে আবার চেষ্টা করুন"
-            ));
+        match delete_result {
+            Ok(deleted) if deleted < delete.len() => {
+                self.last_error = Some(
+                    "পুরনো descriptor copy সব মোছা যায়নি, owner account দিয়ে আবার চেষ্টা করুন".to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.last_error = Some(format!(
+                    "পুরনো descriptor copy মোছা যায়নি ({e}), owner account দিয়ে আবার চেষ্টা করুন"
+                ));
+            }
         }
     }
 
@@ -2166,45 +2411,83 @@ impl<T: ChannelTransport> Engine<T> {
         }
         // কোন entry টা এই code এর, index সহ সরাসরি বের করা।
         // আগের Used entry থাকলে position() সেটাই ফেরত দিয়ে
-        // race যাচাই বাদ পড়ে যেত। Candidate বদলানো হলে
-        // (Used উল্টানো, MAC মেলে না) পরের আসলটা; আসলটায়
-        // code Used থাকলে সেটাই শেষ কথা, পুরনো copy নয়।
+        // race যাচাই বাদ পড়ে যেত। সব candidate চেষ্টা হয়:
+        // সবচেয়ে নতুনটা ভুয়া হলে code টা তাতে মিলবে না,
+        // কিন্তু আসলটা পরেরটায় আছে, ভুয়া copy দিয়ে unlock
+        // আটকানো যাবে না। পুরনো copy দিয়ে খরচ হওয়া code
+        // ফিরবেও না: খোলা DMK দিয়ে নতুন candidate এর MAC
+        // যাচাই হয়, আসল নতুন থাকলে code টা ওখানেই শেষ কথা।
         let normalized = normalize_code(code);
+        let candidates = self.descriptor_candidate_list();
         let mut chosen: Option<(VaultDescriptor, MasterKey, usize)> = None;
         let mut failure: Option<EngineError> = None;
-        for candidate in self.descriptor_candidate_list() {
+        // একই মোড়কের ভুয়া copy বারবার Argon2 চালাবে না:
+        // মোড়ক ধরে একবার খুলে MAC দিয়ে আসলদের মধ্যে
+        // সবচেয়ে নতুনটা বাছা হয়।
+        let mut tried_wrapped: Vec<&WrappedKey> = Vec::new();
+        for candidate in &candidates {
             let mut matched: Option<(usize, MasterKey)> = None;
             for (index, entry) in candidate.recovery.entries.iter().enumerate() {
+                if tried_wrapped.contains(&&entry.wrapped) {
+                    continue;
+                }
+                tried_wrapped.push(&entry.wrapped);
                 if let Ok(dmk) = unwrap_master_key(normalized.as_bytes(), &entry.wrapped) {
                     matched = Some((index, dmk));
                     break;
                 }
             }
-            let Some((index, dmk)) = matched else {
-                // এই candidate এ code টা নেই: নতুন তালিকা
-                // বসে থাকলে পুরনো code পুরনো copy দিয়ে
-                // ফিরবে না, এখানেই থামা।
-                failure = Some(td_core::Error::RecoveryCodeNotFound.into());
-                break;
-            };
-            let authentic = candidate.verify_metadata(&dmk)
-                || (candidate.mac.is_none()
-                    && candidate.generation <= 1
-                    && (candidate.verify_dmk(&dmk) || candidate.verifier.is_none()));
-            if !authentic {
-                failure = Some(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
+            let Some((_, dmk)) = matched else {
                 continue;
+            };
+            let authentic = candidates
+                .iter()
+                .filter(|c| c.drive_id == candidate.drive_id)
+                .filter_map(|c| {
+                    let index = c
+                        .recovery
+                        .entries
+                        .iter()
+                        .position(|e| tried_wrapped.last().is_some_and(|w| *w == &e.wrapped))?;
+                    let ok = c.verify_metadata(&dmk)
+                        || (c.mac.is_none()
+                            && c.generation <= 1
+                            && (c.verify_dmk(&dmk) || c.verifier.is_none()));
+                    ok.then_some((c, index))
+                })
+                .max_by_key(|(c, _)| c.generation);
+            match authentic {
+                Some((c, index)) => {
+                    chosen = Some((c.clone(), dmk, index));
+                    break;
+                }
+                None => {
+                    failure = Some(state_err("vault descriptor মিলছে না, নষ্ট হতে পারে"));
+                }
             }
-            if candidate.recovery.entries[index].used {
-                failure = Some(td_core::Error::RecoveryCodeUsed.into());
-                break;
-            }
-            chosen = Some((candidate, dmk, index));
-            break;
         }
         let Some((original, dmk, redeemed_index)) = chosen else {
             return Err(failure.unwrap_or_else(|| td_core::Error::RecoveryCodeNotFound.into()));
         };
+        // এর চেয়ে নতুন আসল descriptor থাকলে code এর অবস্থা
+        // ওখানেই ঠিক করা: খরচ হয়ে থাকলে বা তালিকা বদলে
+        // থাকলে পুরনো copy দিয়ে চলবে না।
+        if candidates.iter().any(|c| {
+            c.drive_id == original.drive_id
+                && c.generation > original.generation
+                && c.verify_metadata(&dmk)
+        }) {
+            return Err(td_core::Error::RecoveryCodeUsed.into());
+        }
+        if original.recovery.entries[redeemed_index].used {
+            return Err(td_core::Error::RecoveryCodeUsed.into());
+        }
+        if self.descriptor_rolled_back(&original) {
+            return Err(state_err(
+                "channel এর vault descriptor আগের দেখা descriptor এর চেয়ে পুরনো, unlock বন্ধ রাখা হয়েছে",
+            ));
+        }
+        self.note_authentic_descriptor(&original);
         let mut descriptor = original.clone();
         let used_before: Vec<bool> = descriptor.recovery.entries.iter().map(|e| e.used).collect();
         descriptor.recovery.entries[redeemed_index].used = true;
@@ -2287,9 +2570,11 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
         }
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.unlocked_via_recovery = true;
         self.state = SetupState::Ready;
+        self.register_self_device(now_unix(), true);
         self.restore_pending();
         self.save_session();
         // খরচ হওয়া code এর পুরনো মোড়ক থাকা copy মোছা।
@@ -2326,6 +2611,7 @@ impl<T: ChannelTransport> Engine<T> {
         descriptor.generation = descriptor.generation.saturating_add(1);
         descriptor.seal_metadata(&dmk);
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.passphrase_memory = Some(zeroize::Zeroizing::new(new.to_string()));
         self.unlocked_via_recovery = false;
@@ -2393,6 +2679,7 @@ impl<T: ChannelTransport> Engine<T> {
         descriptor.generation = descriptor.generation.saturating_add(1);
         descriptor.seal_metadata(&dmk);
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.pending_codes = vec![code.clone()];
         self.cleanup_superseded_descriptors();
@@ -2428,6 +2715,7 @@ impl<T: ChannelTransport> Engine<T> {
         descriptor.generation = descriptor.generation.saturating_add(1);
         descriptor.seal_metadata(&dmk);
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
+        self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
         self.passphrase_memory = Some(zeroize::Zeroizing::new(new.to_string()));
         self.cleanup_superseded_descriptors();
@@ -2581,6 +2869,7 @@ impl<T: ChannelTransport> Engine<T> {
             if snapshot.meta.sequence >= self.known_snapshot_sequence {
                 self.known_snapshot_sequence = snapshot.meta.sequence;
                 self.known_snapshot_hash = snapshot.meta.hash;
+                self.remember_known_head();
             }
             self.snapshot_sequence = snapshot.meta.sequence;
             self.snapshot_hash = snapshot.meta.hash;
@@ -2829,9 +3118,17 @@ impl<T: ChannelTransport> Engine<T> {
             .ok_or_else(|| state_err("locked"))?
             .clone();
         // Snapshot header এর descriptor copy ও MAC সহ যাবে,
-        // নইলে anchor থেকে বদলানো copy ফিরত।
+        // নইলে anchor থেকে বদলানো copy ফিরত। MAC বসানো মানে
+        // descriptor বদলানো, তাই generation বাড়িয়ে আসল
+        // descriptor record হিসেবেও channel এ উঠবে: শুধু
+        // snapshot এর ভিতরে নতুন রূপ থাকলে cleanup আসল
+        // descriptor message টাকে পুরনো ভেবে মুছে দিত, আর
+        // একই generation এ দুই রকম আসল copy থাকত।
         if !descriptor.verify_metadata(&dmk) {
+            descriptor.generation = descriptor.generation.saturating_add(1);
             descriptor.seal_metadata(&dmk);
+            self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
+            self.note_authentic_descriptor(&descriptor);
             self.descriptor = Some(descriptor.clone());
         }
         let sequence = self
@@ -2854,6 +3151,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.known_snapshot_sequence = sequence;
         self.known_snapshot_hash = meta.hash;
         self.snapshot_created_unix = Some(now);
+        self.remember_known_head();
         Ok(())
     }
 
@@ -4585,6 +4883,9 @@ impl<T: ChannelTransport> Engine<T> {
             .ok_or_else(|| state_err("cache folder বসানো নেই"))?;
         if path.exists() {
             if file_matches_hash(&path, &entry.manifest) {
+                // Hit হলেও বাকি cache সীমায় রাখা: এই file টা
+                // ব্যবহারের সময় থাকবে, বাকিগুলো পুরনো আগে যাবে।
+                let _ = self.prune_cache_except(Some(&path));
                 return Ok(path);
             }
             let _ = std::fs::remove_file(&path);
@@ -4611,6 +4912,17 @@ impl<T: ChannelTransport> Engine<T> {
         // চেয়ে বড় হলেও নয়, নইলে ফেরত দেওয়া path মিথ্যা হতো।
         self.prune_cache_except(Some(&path))?;
         Ok(path)
+    }
+
+    /// Cache file ব্যবহার শেষ: সীমার চেয়ে বড় একটা file
+    /// cache এ রেখে দিলে সীমা অর্থহীন হয়ে যেত (একাই সীমা
+    /// পেরিয়ে চিরদিন থাকত)। ব্যবহারের সময় path টা থাকে,
+    /// শেষ হলে বড় file টা মুছে যায়, পরেরবার আবার নামবে।
+    pub fn release_cache_file(&self, path: &Path) {
+        let limit = self.settings.cache_limit_mb.saturating_mul(1024 * 1024);
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     // ---- Auto sync: একটা বেছে দেওয়া folder ----
@@ -5171,7 +5483,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
     }
 
-    fn save_local_state_inner(&self, dir: &Path) -> Result<()> {
+    fn save_local_state_inner(&mut self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         self.settings.save(&dir.join("settings.txt"))?;
         write_atomic(&dir.join("queue.bin"), &self.queue.encode())?;
@@ -5191,18 +5503,25 @@ impl<T: ChannelTransport> Engine<T> {
             )?;
         }
         write_atomic(&dir.join("device-id.txt"), hex(&self.device_id).as_bytes())?;
-        // আগে দেখা সবচেয়ে নতুন snapshot এর চিহ্ন, rollback
-        // ধরার জন্য। গোপন কিছু নয়, শুধু sequence আর hash।
-        let known_sequence = self.known_snapshot_sequence.max(self.snapshot_sequence);
-        let known_hash = if self.snapshot_sequence >= self.known_snapshot_sequence {
-            self.snapshot_hash
-        } else {
-            self.known_snapshot_hash
-        };
-        write_atomic(
-            &dir.join("snapshot-head.txt"),
-            format!("{known_sequence}\n{}\n", hex(&known_hash)).as_bytes(),
-        )?;
+        // আগে দেখা সবচেয়ে নতুন snapshot/descriptor এর চিহ্ন,
+        // rollback ধরার জন্য। Drive অনুযায়ী আলাদা সারি:
+        // channel বদলে save হলেও আগের drive এর চিহ্ন মুছবে
+        // না, আর এক drive এর sequence অন্য drive এ লাগবে না।
+        // গোপন কিছু নয়, শুধু sequence, hash, generation।
+        self.remember_known_head();
+        let mut heads: Vec<_> = self.known_heads.iter().collect();
+        heads.sort_by_key(|(drive_id, _)| **drive_id);
+        let mut head_text = String::new();
+        for (drive_id, head) in heads {
+            head_text.push_str(&format!(
+                "{} {} {} {}\n",
+                hex(drive_id),
+                head.snapshot_sequence,
+                hex(&head.snapshot_hash),
+                head.descriptor_generation
+            ));
+        }
+        write_atomic(&dir.join("snapshot-head.txt"), head_text.as_bytes())?;
         // Device তালিকা: নাম, অবস্থা, read-only, সীমা। গোপন কিছু নয়।
         let mut devices_text = String::new();
         for d in self.devices.devices.values() {
@@ -5342,14 +5661,47 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         if let Ok(text) = std::fs::read_to_string(dir.join("snapshot-head.txt")) {
-            let mut lines = text.lines();
-            if let (Some(sequence), Some(hash)) = (lines.next(), lines.next()) {
-                if let (Ok(sequence), Some(hash)) =
-                    (sequence.trim().parse::<u64>(), unhex32(hash.trim()))
-                {
-                    self.known_snapshot_sequence = sequence;
-                    self.known_snapshot_hash = hash;
+            let lines: Vec<&str> = text.lines().collect();
+            // পুরনো format: দুই সারিতে sequence আর hash, drive
+            // পরিচয় ছিল না। শূন্য পরিচয়ে রাখা হয়, প্রথম
+            // বাছা drive এই প্রযোজ্য হবে।
+            let legacy = lines.len() == 2
+                && lines[0].trim().parse::<u64>().is_ok()
+                && unhex32(lines[1].trim()).is_some();
+            if legacy {
+                self.known_heads.insert(
+                    [0u8; 16],
+                    KnownHead {
+                        snapshot_sequence: lines[0].trim().parse().unwrap_or(0),
+                        snapshot_hash: unhex32(lines[1].trim()).unwrap_or([0u8; 32]),
+                        descriptor_generation: 0,
+                    },
+                );
+            } else {
+                for line in lines {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    if f.len() != 4 {
+                        continue;
+                    }
+                    if let (Some(drive_id), Ok(sequence), Some(hash), Ok(generation)) = (
+                        unhex16(f[0]),
+                        f[1].parse::<u64>(),
+                        unhex32(f[2]),
+                        f[3].parse::<u64>(),
+                    ) {
+                        let head = self.known_heads.entry(drive_id).or_default();
+                        if sequence > head.snapshot_sequence {
+                            head.snapshot_sequence = sequence;
+                            head.snapshot_hash = hash;
+                        }
+                        head.descriptor_generation = head.descriptor_generation.max(generation);
+                    }
                 }
+            }
+            // Descriptor আগেই বাছা থাকলে ওই drive এর চিহ্ন
+            // এখনই কার্যকর।
+            if let Some(descriptor) = self.descriptor.clone() {
+                self.apply_known_head(descriptor.drive_id);
             }
         }
         if let Ok(text) = std::fs::read_to_string(dir.join("devices.txt")) {
@@ -5447,20 +5799,76 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TD_HOME") {
-        return PathBuf::from(dir);
-    }
-    // HOME/USERPROFILE না থাকলে চলতি folder ("." ) নয়: সেটা
-    // যেকোনো জায়গা হতে পারে, session সেখানে পড়ে থাকত।
-    // Windows এ LOCALAPPDATA, শেষ ভরসা temp folder।
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if std::env::var("USERPROFILE").is_err() && std::env::var("HOME").is_err() {
-            return PathBuf::from(local).join("TeleStash");
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
         }
     }
-    match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        Ok(home) if !home.is_empty() => PathBuf::from(home).join(".telegram-drive"),
-        _ => std::env::temp_dir().join("telegram-drive-state"),
+    // Windows এ profile এর .telegram-drive ই আসল জায়গা
+    // (আগের state ওখানেই, বদলালে হারাত)। সেটা না থাকলে
+    // LOCALAPPDATA, HOME নয়: HOME অন্য tool বসিয়ে থাকতে পারে।
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile).join(".telegram-drive");
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("TeleStash");
+            }
+        }
     }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".telegram-drive");
+            }
+        }
+    }
+    // শেষ ভরসা temp, কিন্তু সবার জন্য একই অনুমানযোগ্য নাম নয়:
+    // shared temp এ অন্য user আগে থেকে ওই নামে symlink/folder
+    // বসিয়ে state নিজের দিকে টানতে পারত। User নাম থাকলে
+    // সেটা, না থাকলে এই process এর নিজের নাম।
+    let who = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .map(|name| {
+            name.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    std::env::temp_dir().join(format!("telegram-drive-state-{who}"))
+}
+
+/// State folder নিরাপদে বানানো: symlink হলে চলবে না (অন্য
+/// কেউ বসিয়ে থাকলে state তার folder এ যেত), Unix এ শুধু
+/// owner এর অধিকার।
+pub fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "state folder symlink, ব্যবহার করা যাবে না",
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "state folder symlink, ব্যবহার করা যাবে না",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5780,6 +6188,116 @@ mod tests {
     }
 
     #[test]
+    fn forged_newest_descriptor_does_not_block_unlock() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.as_ref().unwrap().id;
+        let old_descriptor = engine.descriptor.clone().unwrap().encode();
+        engine
+            .change_passphrase(
+                "river lantern mango bridge cloud",
+                "ocean velvet harbor meadow stone",
+            )
+            .unwrap();
+        // পুরনো copy আবার post, আর generation বাড়ানো ভুয়া
+        // copy যার মোড়ক অন্য DMK এর: আসল unlock আটকাবে না,
+        // পুরনো passphrase ও ফিরবে না।
+        engine.transport().post(
+            channel_id,
+            format!("{RECORD_CAPTION_PREFIX}descriptor"),
+            old_descriptor,
+        );
+        let mut forged = engine.descriptor.clone().unwrap();
+        forged.generation += 100;
+        forged.passphrase_wrapped = wrap_master_key(
+            b"attacker guessed passphrase words",
+            &MasterKey::generate(),
+            engine.kdf,
+        )
+        .unwrap();
+        engine.transport().post(
+            channel_id,
+            format!("{RECORD_CAPTION_PREFIX}descriptor"),
+            forged.encode(),
+        );
+        engine.lock();
+        assert!(engine.unlock("river lantern mango bridge cloud").is_err());
+        engine.unlock("ocean velvet harbor meadow stone").unwrap();
+        assert_eq!(engine.state, SetupState::Ready);
+    }
+
+    #[test]
+    fn deleted_newest_descriptor_rollback_is_blocked() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let channel = engine.channel.clone().unwrap();
+        let old_descriptor = engine.descriptor.clone().unwrap().encode();
+        engine
+            .change_passphrase(
+                "river lantern mango bridge cloud",
+                "ocean velvet harbor meadow stone",
+            )
+            .unwrap();
+        engine.save_local_state(&dir).unwrap();
+        // নতুন descriptor মুছে পুরনোটা ফিরিয়ে আনা।
+        engine
+            .transport()
+            .messages
+            .retain(|(_, _, caption, _)| caption != &format!("{RECORD_CAPTION_PREFIX}descriptor"));
+        engine.transport().post(
+            channel.id,
+            format!("{RECORD_CAPTION_PREFIX}descriptor"),
+            old_descriptor,
+        );
+        let transport = engine.transport_handle();
+        let mut fresh =
+            Engine::with_transport_handle(transport, Settings::default()).with_test_params();
+        fresh.load_local_state(&dir);
+        fresh.login_phone("+8801000000000").unwrap();
+        fresh.login_code("12345").unwrap();
+        fresh.login_password("hunter2").unwrap();
+        fresh.choose_existing_channel(channel).unwrap();
+        assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_rows_sorted_and_selection_matches() {
+        let (mut engine, _codes) = setup_engine();
+        let b_id = [2u8; 16];
+        let a_id = [1u8; 16];
+        engine.devices.register(b_id, "Zebra".to_string(), 100);
+        engine.devices.register(a_id, "apple".to_string(), 100);
+        let rows = engine.device_rows();
+        let apple_row = rows.iter().position(|r| r.starts_with("apple")).unwrap();
+        let zebra_row = rows.iter().position(|r| r.starts_with("Zebra")).unwrap();
+        assert!(apple_row < zebra_row);
+        engine.select_device_at(apple_row).unwrap();
+        assert_eq!(engine.selected_device, Some(a_id));
+        engine.select_device_at(zebra_row).unwrap();
+        assert_eq!(engine.selected_device, Some(b_id));
+    }
+
+    #[test]
+    fn known_head_persists_per_drive() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-known-head-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.post_snapshot_best_effort(1_700_000_000);
+        engine.save_local_state(&dir).unwrap();
+        let drive_id = engine.descriptor.as_ref().unwrap().drive_id;
+        let mut fresh = Engine::new(FakeTransport::default(), Settings::default());
+        fresh.load_local_state(&dir);
+        let head = fresh.known_heads.get(&drive_id).copied().unwrap();
+        assert!(head.snapshot_sequence > 0);
+        assert!(head.descriptor_generation > 0);
+        // Drive বদলের reset এ চিহ্ন মুছবে না।
+        fresh.reset_drive_state();
+        assert!(fresh.known_heads.contains_key(&drive_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_restore_and_lock_clears() {
         let (mut engine, _codes) = setup_engine();
         let channel = engine.channel.clone().unwrap();
@@ -5974,10 +6492,26 @@ mod tests {
         let path = engine.download_to_cache(file_id, 200).unwrap();
         assert!(path.exists(), "সদ্য নামানো cache prune এ যাবে না");
         assert!(dir.join("keep-me.txt").exists(), "অন্যের file মোছা হবে না");
+        // সীমার (0) চেয়ে বড় file ব্যবহার শেষে cache এ থাকবে না।
+        engine.release_cache_file(&path);
+        assert!(!path.exists(), "বড় cache file release এ মুছবে");
+        let path = engine.download_to_cache(file_id, 200).unwrap();
         engine.clear_cache().unwrap();
         assert!(!path.exists());
         assert!(dir.join("keep-me.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_state_dir_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("td-state-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert!(ensure_state_dir(&base.join("link")).is_err());
+        assert!(ensure_state_dir(&base.join("fresh")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
