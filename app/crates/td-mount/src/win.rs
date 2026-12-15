@@ -92,7 +92,9 @@ fn process_user_sid(pid: u32) -> Option<(String, u64)> {
             CloseHandle(token);
             return None;
         }
-        let mut buffer = vec![0u8; needed as usize];
+        // TOKEN_USER pointer-aligned; Vec<u8> cast করলে
+        // misaligned reference (UB) হতো।
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -291,6 +293,11 @@ pub struct WinFs {
     /// আবার চেষ্টা হয়। Cleanup এর error ফেরত দেওয়ার পথ
     /// WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয় (M7)।
     pending_deletes: Mutex<Vec<(String, bool)>>,
+    /// Cleanup এ flush ব্যর্থ হলে এখানে জমে, পরের ডাকে
+    /// আবার চেষ্টা হয়। Handle বন্ধই লেখা শেষের সংকেত,
+    /// app FlushFileBuffers না ডাকলে cleanup ছাড়া staged
+    /// সম্পাদনা queue তে যাওয়ার আর কোনো মুহূর্ত নেই।
+    pending_flushes: Mutex<Vec<String>>,
     /// যাচাই করা app process এর owner user SID। একবার জানা
     /// হলে drive শুধু ওই user আর SYSTEM এর, অন্য interactive
     /// user এর নয়। App বন্ধ হলেও থাকে।
@@ -348,6 +355,7 @@ impl WinFs {
             last_connect_try: Mutex::new(None),
             last_state_try: Mutex::new(None),
             pending_deletes: Mutex::new(Vec::new()),
+            pending_flushes: Mutex::new(Vec::new()),
             owner_sid: Mutex::new(None),
             sd_cache: Mutex::new(None),
         }
@@ -429,6 +437,17 @@ impl WinFs {
         pending.retain(|(path, directory)| backend.as_mut().remove(path, *directory).is_err());
     }
 
+    fn retry_pending_flushes(&self, backend: &mut Backend) {
+        let mut pending = self
+            .pending_flushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() || backend.is_off() {
+            return;
+        }
+        pending.retain(|path| backend.as_mut().flush(path).is_err());
+    }
+
     fn security_descriptor(&self) -> Vec<u8> {
         let owner = self
             .owner_sid
@@ -482,6 +501,7 @@ impl WinFs {
             return Err(VfsError::ReadOnly);
         }
         self.retry_pending_deletes(&mut backend);
+        self.retry_pending_flushes(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
             *backend = Backend::Off(AppOffBackend { locked: false });
@@ -499,6 +519,7 @@ impl WinFs {
             return Err(VfsError::ReadOnly);
         }
         self.retry_pending_deletes(&mut backend);
+        self.retry_pending_flushes(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
             *backend = Backend::Off(AppOffBackend { locked: false });
@@ -672,6 +693,22 @@ impl FileSystemContext for WinFs {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((path, context.directory));
+            }
+        } else if !context.directory {
+            // Handle বন্ধ: লেখা শেষ। FlushFileBuffers ডাকা
+            // না হলেও staged সম্পাদনা এখন queue তে যাবে,
+            // নইলে copy শেষ দেখালেও file কখনো উঠত না।
+            // Dirty না হলে flush no-op। ব্যর্থ হলে পরের
+            // ডাকে আবার চেষ্টার জন্য জমা থাকে।
+            let path = context.path();
+            if self.write_op(|backend| backend.flush(&path)).is_err() {
+                let mut pending = self
+                    .pending_flushes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !pending.contains(&path) {
+                    pending.push(path);
+                }
             }
         }
     }

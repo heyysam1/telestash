@@ -923,23 +923,12 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
                 return;
             }
         };
+        // Parent ino backend lookup দিয়ে: path map এ parent
+        // entry না থাকলে (শুধু child জানা থাকলে) root বলে
+        // ভুল parent দেখাত, ".." ভুল folder এ যেত।
         let parent_ino = self
-            .path_of(ino)
-            .map(|path| {
-                if path == "/" {
-                    ROOT_INO
-                } else {
-                    // Parent এর ino map থেকে, না থাকলে root।
-                    let parent = parent_path(&path);
-                    self.paths
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .find(|(_, p)| **p == parent)
-                        .map(|(ino, _)| *ino)
-                        .unwrap_or(ROOT_INO)
-                }
-            })
+            .lookup_ino(ino, "..")
+            .map(|node| node.ino)
             .unwrap_or(ROOT_INO);
         let mut all = vec![
             (ino, FileType::Directory, ".".to_string()),
