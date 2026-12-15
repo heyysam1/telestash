@@ -152,7 +152,7 @@ jobs:
             "{app}\TeleStash.ico",
             "RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash')",
             "sdset {#ServiceName}",
-            "(A;;LCRPWPCR;;;AU)",
+            "(A;;CCLCSWRPWPLORC;;;IU)",
             "failureflag {#ServiceName} 1",
             "runasoriginaluser",
             "--autostart"
@@ -228,10 +228,9 @@ jobs:
           # after start and fail Setup if it did not, silent
           # mode included: a broken install must not look done.
           foreach ($phrase in @(
-            "function ServiceRunning",
+            "function ServiceStateCode",
             "Output: TExecOutput",
-            "Pos(Needle, Output.StdOut[I])",
-            "'RUNNING'",
+            "ServiceStateCode = 4",
             "RaiseException('The Tele Stash drive service did not start."
           )) {
             if ($script -notmatch [regex]::Escape($phrase)) {
