@@ -229,7 +229,9 @@ jobs:
           # mode included: a broken install must not look done.
           foreach ($phrase in @(
             "function ServiceRunning",
-            "Pos('RUNNING', String(Output))",
+            "Output: TExecOutput",
+            "Pos(Needle, Output.StdOut[I])",
+            "'RUNNING'",
             "RaiseException('The Tele Stash drive service did not start."
           )) {
             if ($script -notmatch [regex]::Escape($phrase)) {
