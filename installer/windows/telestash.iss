@@ -22,8 +22,11 @@
 ; HKLM\SOFTWARE\TeleStash (DriveLetter, DriveEnabled), which the
 ; service reads at every start. Setup creates the key with
 ; Authenticated Users modify rights so the app can change the
-; letter from Settings without admin, and grants the same users
-; start/stop rights on the service itself (sc sdset). Upgrades
+; letter from Settings without admin, and grants interactive
+; users start/stop rights on the service itself (sc sdset).
+; The key holds only DriveLetter/DriveEnabled and the service
+; validates both strictly, so the worst a signed-in user can
+; do is what Settings already allows. Upgrades
 ; keep the existing letter/enabled values.
 
 #define AppName "Tele Stash"
@@ -97,13 +100,11 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; or remove the drive without admin. createvalueifnotexists
 ; keeps the user's letter/on-off choice across upgrades.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: authusers-modify; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveLetter"; ValueData: "T"; Flags: uninsdeletevalue
-Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveEnabled"; ValueData: "1"; Flags: uninsdeletevalue
-; Explorer drive icon key: the app moves the logo/label when
-; the letter changes, so it needs write access here too. The
-; icon itself is written from code (SetDriveIcon) for whatever
-; letter is current, not hard-coded to T.
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons"; ValueType: none; Permissions: authusers-modify
+Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveLetter"; ValueData: "T"; Flags: createvalueifnotexists uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: string; ValueName: "DriveEnabled"; ValueData: "1"; Flags: createvalueifnotexists uninsdeletevalue
+; No HKLM DriveIcons grant: the icon/label live under the
+; per-user HKCU DriveIcons key (Explorer reads it), so no
+; signed-in user gets modify rights over every drive's icon.
 ; "Start with Windows" task: per-machine Run key (Setup runs as
 ; admin and installs per-machine). --autostart lets the app
 ; honour its own autostart toggle even when this entry cannot
@@ -248,10 +249,43 @@ begin
   Result := ExecSc('query {#ServiceName}');
 end;
 
+function ServiceStateCode: Integer;
+var
+  ResultCode: Integer;
+  Output: TExecOutput;
+  I: Integer;
+  Line: String;
+  Value: String;
+  Code: Integer;
+begin
+  { sc.exe text is localized, the numeric STATE code is not:
+    1=STOPPED 2=START_PENDING 3=STOP_PENDING 4=RUNNING.
+    The STATE line comes before CHECKPOINT/WAIT_HINT, and the
+    TYPE line above it has a value above 7, so the first
+    value in 1..7 is the state. }
+  Result := 0;
+  if ExecAndCaptureOutput(ExpandConstant('{sys}\sc.exe'),
+      'query {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated,
+      ResultCode, Output) then
+    for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+    begin
+      Line := Output.StdOut[I];
+      if Pos(':', Line) > 0 then
+      begin
+        Value := Trim(Copy(Line, Pos(':', Line) + 1, Length(Line)));
+        Code := StrToIntDef(Copy(Value, 1, Pos(' ', Value + ' ') - 1), 0);
+        if (Code >= 1) and (Code <= 7) then
+        begin
+          Result := Code;
+          Exit;
+        end;
+      end;
+    end;
+end;
+
 function ServiceRunning: Boolean;
 begin
-  Result := ExecOutputContains(ExpandConstant('{sys}\sc.exe'),
-    'query {#ServiceName}', 'RUNNING');
+  Result := ServiceStateCode = 4;
 end;
 
 procedure StopServiceAndWait;
@@ -265,8 +299,7 @@ begin
     service exe is not locked during upgrade/uninstall. }
   for I := 1 to 60 do
   begin
-    if ExecOutputContains(ExpandConstant('{sys}\sc.exe'),
-        'query {#ServiceName}', 'STOPPED') then
+    if ServiceStateCode = 1 then
       Exit;
     Sleep(500);
   end;
@@ -280,18 +313,18 @@ var
   Key: String;
   Existing: String;
 begin
-  Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
-  if not RegValueExists(HKLM, Key, 'TeleStashBackupIcon') then
-    if RegQueryStringValue(HKLM, Key + '\DefaultIcon', '', Existing) then
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
+  if not RegValueExists(HKCU, Key, 'TeleStashBackupIcon') then
+    if RegQueryStringValue(HKCU, Key + '\DefaultIcon', '', Existing) then
       if Pos('TeleStash.ico', Existing) = 0 then
-        RegWriteStringValue(HKLM, Key, 'TeleStashBackupIcon', Existing);
-  if not RegValueExists(HKLM, Key, 'TeleStashBackupLabel') then
-    if RegQueryStringValue(HKLM, Key + '\DefaultLabel', '', Existing) then
+        RegWriteStringValue(HKCU, Key, 'TeleStashBackupIcon', Existing);
+  if not RegValueExists(HKCU, Key, 'TeleStashBackupLabel') then
+    if RegQueryStringValue(HKCU, Key + '\DefaultLabel', '', Existing) then
       if Existing <> 'Tele Stash' then
-        RegWriteStringValue(HKLM, Key, 'TeleStashBackupLabel', Existing);
-  RegWriteStringValue(HKLM, Key + '\DefaultIcon', '',
+        RegWriteStringValue(HKCU, Key, 'TeleStashBackupLabel', Existing);
+  RegWriteStringValue(HKCU, Key + '\DefaultIcon', '',
     ExpandConstant('{app}\TeleStash.ico'));
-  RegWriteStringValue(HKLM, Key + '\DefaultLabel', '', 'Tele Stash');
+  RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', 'Tele Stash');
 end;
 
 { Remove our icon/label for one letter, restoring any backup.
@@ -308,24 +341,29 @@ var
   HasBackupIcon: Boolean;
   HasBackupLabel: Boolean;
 begin
-  Key := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
-  IconOurs := RegQueryStringValue(HKLM, Key + '\DefaultIcon', '', Icon) and
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\' + Letter;
+  IconOurs := RegQueryStringValue(HKCU, Key + '\DefaultIcon', '', Icon) and
     (Pos('TeleStash.ico', Icon) > 0);
-  LabelOurs := RegQueryStringValue(HKLM, Key + '\DefaultLabel', '', LabelText) and
+  LabelOurs := RegQueryStringValue(HKCU, Key + '\DefaultLabel', '', LabelText) and
     (LabelText = 'Tele Stash');
   if not (IconOurs or LabelOurs) then
     Exit;
-  HasBackupIcon := RegQueryStringValue(HKLM, Key, 'TeleStashBackupIcon', BackupIcon);
-  HasBackupLabel := RegQueryStringValue(HKLM, Key, 'TeleStashBackupLabel', BackupLabel);
-  RegDeleteKeyIncludingSubkeys(HKLM, Key);
+  HasBackupIcon := RegQueryStringValue(HKCU, Key, 'TeleStashBackupIcon', BackupIcon);
+  HasBackupLabel := RegQueryStringValue(HKCU, Key, 'TeleStashBackupLabel', BackupLabel);
+  { Delete only our subkeys/values: other values another
+    program put under this letter key must survive. }
+  RegDeleteKeyIncludingSubkeys(HKCU, Key + '\DefaultIcon');
+  RegDeleteKeyIncludingSubkeys(HKCU, Key + '\DefaultLabel');
+  RegDeleteValue(HKCU, Key, 'TeleStashBackupIcon');
+  RegDeleteValue(HKCU, Key, 'TeleStashBackupLabel');
   if IconOurs and HasBackupIcon then
-    RegWriteStringValue(HKLM, Key + '\DefaultIcon', '', BackupIcon)
+    RegWriteStringValue(HKCU, Key + '\DefaultIcon', '', BackupIcon)
   else if not IconOurs and (Icon <> '') then
-    RegWriteStringValue(HKLM, Key + '\DefaultIcon', '', Icon);
+    RegWriteStringValue(HKCU, Key + '\DefaultIcon', '', Icon);
   if LabelOurs and HasBackupLabel then
-    RegWriteStringValue(HKLM, Key + '\DefaultLabel', '', BackupLabel)
+    RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', BackupLabel)
   else if not LabelOurs and (LabelText <> '') then
-    RegWriteStringValue(HKLM, Key + '\DefaultLabel', '', LabelText);
+    RegWriteStringValue(HKCU, Key + '\DefaultLabel', '', LabelText);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -364,11 +402,13 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   { A failed WinFsp install used to pass silently and leave a
     service that could never mount. Say so now. }
-  if WinFspMissing and not WizardSilent then
-    MsgBox('Drive support (WinFsp) could not be installed, so the ' +
+  if WinFspMissing then
+  begin
+    Log('WinFsp install failed.');
+    RaiseException('Drive support (WinFsp) could not be installed, so the ' +
       'Tele Stash drive will not appear yet.' + #13#10 +
-      'Please run Setup again, or install WinFsp from winfsp.dev.',
-      mbError, MB_OK);
+      'Please run Setup again, or install WinFsp from winfsp.dev.');
+  end;
 end;
 
 procedure InstallService;
@@ -395,30 +435,37 @@ begin
   if not ExecSc(Params + ' {#ServiceName} binPath= "' + BinPath +
       '" start= auto DisplayName= "Tele Stash Service"') then
   begin
-    if not WizardSilent then
-      MsgBox('The Tele Stash drive service could not be installed.' + #13#10 + 'Please restart Windows and run Setup again.',
-        mbError, MB_OK);
-    Exit;
+    Log('Service create/config failed.');
+    RaiseException('The Tele Stash drive service could not be installed.' +
+      #13#10 + 'Please restart Windows and run Setup again.');
   end;
   ExecSc('description {#ServiceName} "Holds the Tele Stash drive in File Explorer."');
   { Restart on failure, with growing waits. failureflag makes
     recovery also apply when the service reports STOPPED with a
     non-zero exit code (mount failed, e.g. letter in use);
     without it those restarts never happen. }
-  ExecSc('failure {#ServiceName} reset= 86400 actions= restart/5000/restart/30000/restart/60000');
-  ExecSc('failureflag {#ServiceName} 1');
-  { Let signed-in users start/stop the service from Settings
-    without admin. Query status, start, stop and user-defined
-    control only: no change-config, so binPath stays admin-only.
-    The first four entries are the Windows defaults. }
+  if not ExecSc('failure {#ServiceName} reset= 86400 actions= restart/5000/restart/30000/restart/60000') or
+     not ExecSc('failureflag {#ServiceName} 1') then
+  begin
+    Log('Service recovery actions could not be set.');
+    RaiseException('The Tele Stash drive service could not be configured.' +
+      #13#10 + 'Please restart Windows and run Setup again.');
+  end;
+  { Let the interactive (logged-on) user start/stop the
+    service from Settings without admin. Query status, start
+    and stop only: no change-config, no user-defined control,
+    so binPath stays admin-only, and network/service accounts
+    (Authenticated Users) get nothing. SYSTEM, administrators
+    and service-logon entries are the Windows defaults. }
   if not ExecSc('sdset {#ServiceName} ' +
       'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)' +
       '(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)' +
-      '(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)' +
-      '(A;;LCRPWPCR;;;AU)') then
-    if not WizardSilent then
-      MsgBox('Drive controls in Settings may ask for administrator ' +
-        'rights on this PC.', mbInformation, MB_OK);
+      '(A;;CCLCSWRPWPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)') then
+  begin
+    Log('Service sdset failed.');
+    RaiseException('Drive controls in Settings could not be set up.' +
+      #13#10 + 'Please restart Windows and run Setup again.');
+  end;
   { Respect a drive the user removed in Settings: do not start
     it again on upgrade, and do not warn about it either. }
   if not ReadDriveEnabled then
@@ -492,7 +539,13 @@ begin
     Letter := ReadDriveLetter;
     { Stop and really wait, then delete, before files go. }
     StopServiceAndWait;
-    ExecSc('delete {#ServiceName}');
+    if ServiceExists and not ExecSc('delete {#ServiceName}') then
+    begin
+      Log('Service delete failed during uninstall.');
+      if not UninstallSilent then
+        MsgBox('The Tele Stash drive service could not be removed.' + #13#10 +
+          'Please restart Windows and uninstall again.', mbError, MB_OK);
+    end;
     { Remove the Explorer drive icon/label for the letter that
       is actually in use (not always T:), restoring any backup,
       and clear our old hard-coded T: icon if the letter moved. }
