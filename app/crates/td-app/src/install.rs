@@ -192,20 +192,16 @@ pub fn valid_state_dir(path: &str) -> bool {
     let Some(leaf) = parts.next() else {
         return false;
     };
-    if parts.next().is_some()
-        || !users.eq_ignore_ascii_case("Users")
-        || leaf != ".telegram-drive"
-        || name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.ends_with([' ', '.'])
-        || name
+    parts.next().is_none()
+        && users.eq_ignore_ascii_case("Users")
+        && leaf == ".telegram-drive"
+        && !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with([' ', '.'])
+        && !name
             .chars()
             .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-    {
-        return false;
-    }
-    true
 }
 
 pub fn record_state_dir(dir: &std::path::Path) {
