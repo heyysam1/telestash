@@ -85,6 +85,9 @@ pub enum DenyReason {
     ReadOnly,
     FolderNotAllowed,
     RecoveryCodesHidden,
+    /// মালিকের কাজ (recovery code, passphrase) সীমাবদ্ধ
+    /// device করতে পারবে না।
+    OwnerOnly,
     MonthlyLimitReached,
 }
 
@@ -338,6 +341,28 @@ impl DeviceRegistry {
         Decision::Allow
     }
 
+    /// মালিকের কাজের অনুমতি: recovery code যোগ, passphrase
+    /// বদল/reset। Folder সীমাবদ্ধ বা read-only device এগুলো
+    /// করতে পারবে না, নইলে সীমাবদ্ধ device নিজের recovery
+    /// code বানিয়ে পুরো drive এর মালিক হয়ে যেত, বা
+    /// passphrase বদলে মালিককেই lock করে দিত। শুধু
+    /// অনিয়ন্ত্রিত (সব folder, read-only নয়) সক্রিয় device।
+    pub fn authorize_owner(&self, id: &DeviceId) -> Decision {
+        let Some(device) = self.devices.get(id) else {
+            return Decision::Deny(DenyReason::UnknownDevice);
+        };
+        match device.state {
+            DeviceState::Revoked => return Decision::Deny(DenyReason::Revoked),
+            DeviceState::Blocked => return Decision::Deny(DenyReason::Blocked),
+            DeviceState::Paused => return Decision::Deny(DenyReason::Paused),
+            DeviceState::Active => {}
+        }
+        if device.read_only || device.allowed_folders.is_some() {
+            return Decision::Deny(DenyReason::OwnerOnly);
+        }
+        Decision::Allow
+    }
+
     /// গতির সীমা (byte/second), না থাকলে None মানে সীমা নেই।
     pub fn speed_limit(&self, id: &DeviceId, upload: bool) -> Option<u64> {
         self.devices.get(id).and_then(|device| {
@@ -459,6 +484,31 @@ mod tests {
         assert_eq!(
             registry.can_see_folder(&[1; 16], &[9; 16]),
             Decision::Deny(DenyReason::FolderNotAllowed)
+        );
+    }
+
+    #[test]
+    fn owner_actions_need_unrestricted_device() {
+        let mut registry = registry();
+        assert!(registry.authorize_owner(&[1; 16]).is_allowed());
+        // Folder সীমাবদ্ধ device মালিকের কাজ পারবে না, যদিও
+        // সাধারণ Modify (folder ছাড়া) পেরিয়ে যেত।
+        registry.devices.get_mut(&[1; 16]).unwrap().allowed_folders =
+            Some([[8; 16]].into_iter().collect());
+        assert!(allow(&registry, 1, DeviceAction::Modify).is_allowed());
+        assert_eq!(
+            registry.authorize_owner(&[1; 16]),
+            Decision::Deny(DenyReason::OwnerOnly)
+        );
+        // Read-only ও নয়।
+        registry.devices.get_mut(&[2; 16]).unwrap().read_only = true;
+        assert_eq!(
+            registry.authorize_owner(&[2; 16]),
+            Decision::Deny(DenyReason::OwnerOnly)
+        );
+        assert_eq!(
+            registry.authorize_owner(&[9; 16]),
+            Decision::Deny(DenyReason::UnknownDevice)
         );
     }
 

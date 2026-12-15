@@ -526,16 +526,17 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     })
 }
 
-/// Manifest এর মাথা (মোট মাপ, part/chunk মাপ) থেকে প্রতিটা part
-/// এর প্রত্যাশিত গঠন: (first_chunk, chunk_count, ciphertext_len)।
-/// Split এর নিয়ম নির্দিষ্ট বলে গঠনটা অঙ্কেই বের হয়। মাথার
-/// হিসাবই না মিললে (part_count অমিল, chunk বিশাল) None।
-fn expected_part_geometry(
+/// Manifest এর মাথা (মোট মাপ, part/chunk মাপ) নিজে ঠিক আছে
+/// কিনা, আর ঠিক থাকলে হিসাবের ধ্রুবকগুলো: (chunk, total_chunks,
+/// chunks_per_part, last_chunk_plain)। Split এর নিয়ম নির্দিষ্ট
+/// বলে গঠনটা অঙ্কেই বের হয়। মাথার হিসাবই না মিললে (part_count
+/// অমিল, chunk বিশাল) None।
+fn geometry_head(
     total_plaintext_len: u64,
     part_size: u64,
     chunk_size: u32,
     part_count: u32,
-) -> Option<Vec<(u32, u32, u64)>> {
+) -> Option<(u64, u64, u64, u64)> {
     if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 || part_count == 0 {
         return None;
     }
@@ -558,24 +559,41 @@ fn expected_part_geometry(
     } else {
         total_plaintext_len - (total_chunks - 1) * chunk
     };
-    let mut out = Vec::with_capacity(part_count as usize);
-    for index in 0..u64::from(part_count) {
-        let first_chunk = index * chunks_per_part;
-        let chunk_count = chunks_per_part.min(total_chunks - first_chunk);
-        let is_last_part = index + 1 == u64::from(part_count);
-        let plain = if is_last_part {
-            (chunk_count - 1) * chunk + last_chunk_plain
-        } else {
-            chunk_count * chunk
-        };
-        let ciphertext_len = plain.checked_add(chunk_count * (4 + 16))?;
-        out.push((
-            u32::try_from(first_chunk).ok()?,
-            u32::try_from(chunk_count).ok()?,
-            ciphertext_len,
-        ));
+    Some((chunk, total_chunks, chunks_per_part, last_chunk_plain))
+}
+
+/// একটা নির্দিষ্ট part এর প্রত্যাশিত গঠন: (first_chunk,
+/// chunk_count, ciphertext_len)। পুরো part_count এর তালিকা
+/// বানানো হয় না: ভুয়া caption এ part_count দশ লাখ বসালে
+/// প্রতিটা যাচাইয়ে তত বড় Vec allocation হতো, অথচ দরকার
+/// শুধু ওই একটা part এর হিসাব, সেটা O(1) অঙ্কেই হয়।
+fn expected_part_geometry_at(
+    total_plaintext_len: u64,
+    part_size: u64,
+    chunk_size: u32,
+    part_count: u32,
+    index: u32,
+) -> Option<(u32, u32, u64)> {
+    if index >= part_count {
+        return None;
     }
-    Some(out)
+    let (chunk, total_chunks, chunks_per_part, last_chunk_plain) =
+        geometry_head(total_plaintext_len, part_size, chunk_size, part_count)?;
+    let index = u64::from(index);
+    let first_chunk = index * chunks_per_part;
+    let chunk_count = chunks_per_part.min(total_chunks - first_chunk);
+    let is_last_part = index + 1 == u64::from(part_count);
+    let plain = if is_last_part {
+        (chunk_count - 1) * chunk + last_chunk_plain
+    } else {
+        chunk_count * chunk
+    };
+    let ciphertext_len = plain.checked_add(chunk_count * (4 + 16))?;
+    Some((
+        u32::try_from(first_chunk).ok()?,
+        u32::try_from(chunk_count).ok()?,
+        ciphertext_len,
+    ))
 }
 
 /// একটা part এর হিসাব manifest এর মাথার প্রত্যাশিত গঠনের সাথে
@@ -589,11 +607,16 @@ fn part_geometry_ok(
     part_count: u32,
     part: &PartMeta,
 ) -> bool {
-    expected_part_geometry(total_plaintext_len, part_size, chunk_size, part_count)
-        .and_then(|geometry| geometry.get(part.index as usize).copied())
-        .is_some_and(|(first, count, len)| {
-            part.first_chunk == first && part.chunk_count == count && part.ciphertext_len == len
-        })
+    expected_part_geometry_at(
+        total_plaintext_len,
+        part_size,
+        chunk_size,
+        part_count,
+        part.index,
+    )
+    .is_some_and(|(first, count, len)| {
+        part.first_chunk == first && part.chunk_count == count && part.ciphertext_len == len
+    })
 }
 
 /// File entry র গঠন ঠিক আছে কিনা, journal আর snapshot দুই
@@ -640,15 +663,26 @@ fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     if entry.missing_parts.is_empty() {
         return entry.manifest.validate().is_ok();
     }
-    entry.manifest.parts.iter().all(|part| {
-        part_geometry_ok(
-            entry.manifest.total_plaintext_len,
-            entry.manifest.part_size,
-            entry.manifest.chunk_size,
-            part_count as u32,
-            part,
-        )
-    })
+    // Missing চিহ্নিত part সন্দেহজনক/অব্যবহারযোগ্য বলেই
+    // চিহ্নিত: caption geometry না মিললে rebuild সব part
+    // missing করে, ঠিকানা তবু থাকে যাতে পরে যাচাই/মোছা যায়।
+    // ওই part এর গঠন আবার দাবি করলে এমন entry snapshot এ
+    // লেখা যেত কিন্তু পড়া যেত না, পুরো snapshot নষ্ট হতো।
+    // Missing নয় এমন পাওয়া part এর গঠন মিলতেই হবে।
+    entry
+        .manifest
+        .parts
+        .iter()
+        .filter(|part| !missing.contains(&part.index))
+        .all(|part| {
+            part_geometry_ok(
+                entry.manifest.total_plaintext_len,
+                entry.manifest.part_size,
+                entry.manifest.chunk_size,
+                part_count as u32,
+                part,
+            )
+        })
 }
 
 fn write_folder(w: &mut Writer, f: &FolderEntry) {
@@ -903,6 +937,10 @@ pub struct Conflict {
     /// কোন device এর record, conflict দেখানোর সময় লাগে।
     pub device_id: DeviceId,
     pub kind: ConflictKind,
+    /// Record বাতিলের পাশাপাশি মাঝে ফাঁকও থাকলে
+    /// (expected, got): দুটোই জানানো হবে, একটা আরেকটাকে
+    /// ঢাকবে না।
+    pub also_gap: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -936,6 +974,7 @@ impl DriveIndex {
             sequence: seq,
             device_id: env.device_id,
             kind,
+            also_gap: None,
         };
         if seq == 0 {
             // Counter 1 থেকে শুরু। 0 এলে duplicate ধরা যেত না,
@@ -948,30 +987,52 @@ impl DriveIndex {
         if self.journal_applied(&env.device_id, seq) {
             return Err(conflict(ConflictKind::DuplicateSequence));
         }
-        self.journal_mark_seen(&env.device_id, seq);
-        self.journal_lamport = self.journal_lamport.max(env.lamport);
+        // Gap শুধু সত্যিই না-দেখা counter এর জন্য। আগের
+        // record conflict হয়ে থাকলে সেটা seen, প্রয়োগ হয়নি
+        // বলে watermark আটকে থাকে; শুধু watermark ধরে হিসাব
+        // করলে পরের প্রতিটা record এই একই ফাঁকের সতর্কতা
+        // ফিরত, যদিও মাঝের record দেখা হয়েছে আর তার
+        // conflict আগেই জানানো হয়েছে। Seen এর পরের counter
+        // এলে নতুন ফাঁক নেই; seen পেরিয়ে লাফ দিলে ফাঁকটা
+        // seen+1 থেকে।
+        let seen_before = self.journal_seen.get(&env.device_id).copied().unwrap_or(0);
         let watermark = self
             .journal_watermarks
             .get(&env.device_id)
             .copied()
             .unwrap_or(0);
-        let gap = if seq > watermark.saturating_add(1) {
+        let contiguous = watermark.max(seen_before);
+        let gap = if seq > contiguous.saturating_add(1) {
             Some(conflict(ConflictKind::SequenceGap {
-                expected: watermark.saturating_add(1),
+                expected: contiguous.saturating_add(1),
                 got: seq,
             }))
         } else {
             None
         };
+        self.journal_mark_seen(&env.device_id, seq);
+        self.journal_lamport = self.journal_lamport.max(env.lamport);
 
-        let result = self.apply_record(env);
-        if result.is_ok() {
-            self.journal_mark_applied(&env.device_id, seq);
-            if let Some(gap) = gap {
-                return Err(gap);
+        match self.apply_record(env) {
+            Ok(()) => {
+                self.journal_mark_applied(&env.device_id, seq);
+                match gap {
+                    Some(gap) => Err(gap),
+                    None => Ok(()),
+                }
+            }
+            Err(mut conflict) => {
+                // Record বাতিল হলেও মাঝের ফাঁকটা আসল: seen
+                // এগিয়ে গেছে বলে পরের record এ আর সতর্কতা
+                // আসত না, ফাঁক চিরদিন আড়ালে থাকত। দুটোই ফেরে।
+                if let Some(gap) = gap {
+                    if let ConflictKind::SequenceGap { expected, got } = gap.kind {
+                        conflict.also_gap = Some((expected, got));
+                    }
+                }
+                Err(conflict)
             }
         }
-        result
     }
 
     /// ওই folder এ ওই নামে অন্য file/folder আছে কিনা (case
@@ -996,20 +1057,55 @@ impl DriveIndex {
         })
     }
 
-    /// FileAdded/FileUpdated এর entry যাচাই: নাম, folder, manifest
-    /// আর part ঠিকানা সব মিলতে হবে, নইলে record প্রয়োগ নয়।
-    fn check_file_entry(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
+    /// অস্থায়ী recovered folder এর ফাঁকা নাম root এ। শুধু
+    /// short_hex বসালে দুটো folder এর প্রথম 4 byte মিললেই
+    /// একই নামে দুটো live folder দাঁড়াত, বা আগে থেকে ওই
+    /// নামে file/folder থাকলেও সংঘর্ষ হতো; তখন snapshot
+    /// এর live-name যাচাই পুরো snapshot বাতিল করত। নামে
+    /// চিহ্ন বসিয়ে ফাঁকা নাম নেওয়া হয়, আসল record এলে
+    /// নাম এমনিতেই বদলে যায়।
+    fn recovered_folder_name(&self, id: &FolderId) -> String {
+        let base = format!("Recovered folder {}", short_hex(id));
+        if !self.name_taken(&ROOT_FOLDER_ID, &base, None, None) {
+            return base;
+        }
+        let mut attempt = 2u32;
+        loop {
+            let candidate = format!("{base} ({attempt})");
+            if !self.name_taken(&ROOT_FOLDER_ID, &candidate, None, None) {
+                return candidate;
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Entry র নিজের গঠন যাচাই, চারপাশের অবস্থা (folder আছে
+    /// কিনা, নাম ফাঁকা কিনা) ছাড়া। Idempotent replay যাচাইয়ে
+    /// এটাই লাগে: file যোগ হওয়ার পর folder trash হলে বা
+    /// নাম অন্য কেউ নিলে পুরনো FileAdded আবার এলে সেটা
+    /// conflict নয়, আগেই প্রয়োগ হওয়া record।
+    fn check_file_entry_basic(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
         // Trash অবস্থা আর সময় একসাথে থাকতে হবে: সময় ছাড়া
         // trashed entry purge candidate কখনো হতো না, চিরদিন
-        // আটকে থাকত। Caption rebuild এর অজানা সময় engine load
-        // এর সময় বসিয়ে দেয়, journal এ অজানা সময় আসবে না।
+        // আটকে থাকত। Caption rebuild অজানা সময়ে rebuild এর
+        // সময় বসিয়ে দেয়, journal এ অজানা সময় আসবে না।
+        // File id কোনো folder এর id হলে snapshot এর id গঠন
+        // ভাঙে, root এর id ও তাই বাতিল।
         if validate_name(&entry.name).is_err()
             || entry.revision == 0
             || !file_entry_structure_ok(entry)
             || entry.trashed != entry.trashed_unix.is_some()
+            || self.folders.contains_key(&entry.id)
         {
             return Err(ConflictKind::InvalidRecord);
         }
+        Ok(())
+    }
+
+    /// FileAdded/FileUpdated এর entry যাচাই: নাম, folder, manifest
+    /// আর part ঠিকানা সব মিলতে হবে, নইলে record প্রয়োগ নয়।
+    fn check_file_entry(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
+        self.check_file_entry_basic(entry)?;
         match self.folders.get(&entry.folder) {
             None => return Err(ConflictKind::MissingFolder),
             // Trash folder এ জীবন্ত file ঢুকলে সেটা অদৃশ্য হয়ে
@@ -1031,6 +1127,7 @@ impl DriveIndex {
             sequence: seq,
             device_id: env.device_id,
             kind,
+            also_gap: None,
         };
         match &env.record {
             JournalRecord::FolderCreated { entry } => {
@@ -1040,54 +1137,64 @@ impl DriveIndex {
                     || entry.parent.is_none()
                     || entry.parent == Some(entry.id)
                     || entry.trashed != entry.trashed_unix.is_some()
+                    || self.files.contains_key(&entry.id)
                 {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                if let Some(parent) = &entry.parent {
-                    match self.folders.get(parent) {
-                        // Parent এর record হারিয়ে থাকলে অস্থায়ী
-                        // folder বসে, child টা হারায় না। Parent
-                        // এর আসল record পরে এলে সেটা এই অস্থায়ী
-                        // রূপটা বদলে দেবে (revision 0 চিহ্ন)।
-                        None => {
-                            self.folders.insert(
-                                *parent,
-                                FolderEntry {
-                                    id: *parent,
-                                    parent: Some(ROOT_FOLDER_ID),
-                                    name: format!("Recovered folder {}", short_hex(parent)),
-                                    revision: 0,
-                                    trashed: false,
-                                    trashed_unix: None,
-                                },
-                            );
-                        }
-                        Some(p) if p.trashed && !entry.trashed => {
-                            return Err(conflict(ConflictKind::InvalidRecord));
-                        }
-                        Some(_) => {}
+                // আগেই প্রয়োগ হওয়া creation আবার এলে conflict
+                // নয়: হুবহু একই entry, বা তারপর rename/move এ
+                // revision বেড়ে গিয়ে থাকলে পুরনো record টা
+                // stale, চুপচাপ বাদ। একই revision এ আলাদা
+                // entry মানেই একই id তে দুটো folder, conflict।
+                // Revision 0 অস্থায়ী recovered folder, আসল
+                // record এলে সেটা বদলে যাবে, নিচে।
+                match self.folders.get(&entry.id) {
+                    Some(existing) if existing == entry => return Ok(()),
+                    Some(existing) if existing.revision > entry.revision => return Ok(()),
+                    Some(existing) if existing.revision != 0 => {
+                        return Err(conflict(ConflictKind::DuplicateId));
                     }
-                    if self.name_taken(parent, &entry.name, None, Some(&entry.id)) {
+                    _ => {}
+                }
+                let parent = entry.parent.expect("checked above");
+                // সব যাচাই mutation এর আগে: conflict হলে index
+                // বদলাবে না, অস্থায়ী parent ও বসবে না।
+                match self.folders.get(&parent) {
+                    None if self.files.contains_key(&parent) => {
+                        // Parent id আসলে একটা file এর: ওই id তে
+                        // folder বসালে snapshot এর id গঠন ভাঙত।
+                        return Err(conflict(ConflictKind::MissingFolder));
+                    }
+                    Some(p) if p.trashed && !entry.trashed => {
                         return Err(conflict(ConflictKind::InvalidRecord));
                     }
+                    _ => {}
                 }
-                match self.folders.get(&entry.id) {
-                    Some(existing) if existing == entry => Ok(()), // আবার এলে ক্ষতি নেই
-                    // Caption rebuild এর অস্থায়ী folder (revision
-                    // 0, root এর নিচে, বানানো নাম): আসল record
-                    // এলে নাম, parent, revision সব আসলটাই বসবে।
-                    // নইলে hierarchy চিরদিন ভুল থাকত আর পরের
-                    // rename/move revision মিলত না।
-                    Some(existing) if existing.revision == 0 => {
-                        self.folders.insert(entry.id, entry.clone());
-                        Ok(())
-                    }
-                    Some(_) => Err(conflict(ConflictKind::DuplicateId)),
-                    None => {
-                        self.folders.insert(entry.id, entry.clone());
-                        Ok(())
-                    }
+                if self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                if !self.folders.contains_key(&parent) {
+                    // Parent এর record হারিয়ে থাকলে অস্থায়ী
+                    // folder বসে, child টা হারায় না। Parent
+                    // এর আসল record পরে এলে সেটা এই অস্থায়ী
+                    // রূপটা বদলে দেবে (revision 0 চিহ্ন)। নাম
+                    // root এ ফাঁকা দেখে বসে, সংঘর্ষে snapshot
+                    // নষ্ট হবে না।
+                    let name = self.recovered_folder_name(&parent);
+                    self.folders.insert(
+                        parent,
+                        FolderEntry {
+                            id: parent,
+                            parent: Some(ROOT_FOLDER_ID),
+                            name,
+                            revision: 0,
+                            trashed: false,
+                            trashed_unix: None,
+                        },
+                    );
+                }
+                self.folders.insert(entry.id, entry.clone());
+                Ok(())
             }
             JournalRecord::FolderRenamed {
                 id,
@@ -1254,31 +1361,66 @@ impl DriveIndex {
                 Ok(())
             }
             JournalRecord::FileAdded { entry } => {
+                if let Err(kind) = self.check_file_entry_basic(entry) {
+                    return Err(conflict(kind));
+                }
+                // Idempotent: একই addition আবার এলে (lost
+                // response, duplicate message নতুন counter এ)
+                // conflict নয়, file এর পরের অবস্থা যাই হোক।
+                // যোগ হওয়ার পর rename/trash/move এ revision
+                // বেড়ে থাকলেও manifest আর মোড়ানো key একই
+                // থাকে, তখন পুরনো entry stale replay; নাম/
+                // অবস্থার তফাত পরের বদল। Manifest বদলে গিয়ে
+                // থাকলে (update) পুরনো addition আর চেনা যায়
+                // না, সেটা conflict ই থাকবে, চুপচাপ বাদ নয়। চারপাশের যাচাই
+                // (folder trash, নাম অন্যের) এর আগে এই পরীক্ষা,
+                // নইলে বৈধ replay ওই কারণে আটকাত। একই id তে
+                // আলাদা manifest মানেই দুটো file, conflict।
+                match self.files.get(&entry.id) {
+                    Some(existing)
+                        if entry.revision <= existing.revision
+                            && entry.manifest == existing.manifest
+                            && entry.wrapped_file_key == existing.wrapped_file_key =>
+                    {
+                        return Ok(());
+                    }
+                    Some(_) => return Err(conflict(ConflictKind::DuplicateId)),
+                    None => {}
+                }
+                // Purge চলমান অথচ তালিকায় নেই এমন file addition
+                // দিয়ে ফিরিয়ে আনা যাবে না, part মোছা চলছে।
+                if self.purging.contains(&entry.id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if let Err(kind) = self.check_file_entry(entry) {
                     return Err(conflict(kind));
                 }
-                match self.files.get(&entry.id) {
-                    Some(existing) if existing == entry.as_ref() => Ok(()),
-                    Some(_) => Err(conflict(ConflictKind::DuplicateId)),
-                    None => {
-                        self.files.insert(entry.id, (**entry).clone());
-                        Ok(())
-                    }
-                }
+                self.files.insert(entry.id, (**entry).clone());
+                Ok(())
             }
             JournalRecord::FileUpdated {
                 entry,
                 base_revision,
             } => {
-                if let Err(kind) = self.check_file_entry(entry) {
+                if let Err(kind) = self.check_file_entry_basic(entry) {
                     return Err(conflict(kind));
                 }
                 let current = self
                     .files
                     .get(&entry.id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
-                if current == entry.as_ref() {
+                if current == entry.as_ref() || entry.revision < current.revision {
+                    // আগেই প্রয়োগ হওয়া update আবার এলে বা
+                    // তার চেয়ে নতুন revision এসে গিয়ে থাকলে
+                    // stale replay, conflict নয়।
                     return Ok(());
+                }
+                // Purge শুরু হওয়া file update করে ফিরিয়ে আনা
+                // যাবে না: part মোছা চলছে বা শেষ, নতুন
+                // version জীবন্ত দেখালে তার part ই মোছা হতো
+                // আর purging চিহ্নও থেকে যেত।
+                if self.purging.contains(&entry.id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if current.revision != *base_revision
                     || base_revision.checked_add(1) != Some(entry.revision)
@@ -1287,6 +1429,9 @@ impl DriveIndex {
                         expected: *base_revision,
                         got: current.revision,
                     }));
+                }
+                if let Err(kind) = self.check_file_entry(entry) {
+                    return Err(conflict(kind));
                 }
                 self.files.insert(entry.id, (**entry).clone());
                 Ok(())
@@ -1515,6 +1660,7 @@ impl DriveIndex {
                         sequence: env.sequence,
                         device_id: env.device_id,
                         kind: ConflictKind::DuplicateSequence,
+                        also_gap: None,
                     });
                     continue;
                 }
@@ -1524,12 +1670,22 @@ impl DriveIndex {
             }
             match self.apply_journal(env) {
                 Ok(()) => report.applied += 1,
-                Err(c) if matches!(c.kind, ConflictKind::SequenceGap { .. }) => {
-                    // Gap সতর্কতা, record প্রয়োগ হয়েছে।
-                    report.applied += 1;
+                Err(c) => {
+                    if matches!(c.kind, ConflictKind::SequenceGap { .. })
+                        && self.journal_applied(&env.device_id, env.sequence)
+                    {
+                        report.applied += 1;
+                    }
+                    if let Some((expected, got)) = c.also_gap {
+                        report.conflicts.push(Conflict {
+                            sequence: env.sequence,
+                            device_id: env.device_id,
+                            kind: ConflictKind::SequenceGap { expected, got },
+                            also_gap: None,
+                        });
+                    }
                     report.conflicts.push(c);
                 }
-                Err(c) => report.conflicts.push(c),
             }
         }
         report
@@ -1860,6 +2016,13 @@ pub struct Snapshot {
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TDSNAP01";
+/// Snapshot header এ descriptor এর সর্বোচ্চ মাপ। আসল
+/// descriptor কয়েক KB (সর্বোচ্চ 64 recovery entry ধরলেও
+/// 9KB এর নিচে), descriptor message এর scan cap ও 32KiB।
+/// Header এ 1MiB পর্যন্ত মেনে নিলে ভুয়া snapshot থেকে
+/// বিশাল জঞ্জাল descriptor candidate হিসেবে উঠত, অথচ
+/// আসল descriptor কখনোই অত বড় নয়।
+pub const MAX_DESCRIPTOR_BYTES: usize = 32 * 1024;
 const SNAPSHOT_AAD: &[u8] = b"telegram-drive/snapshot/v1";
 
 /// Index থেকে snapshot blob বানানো, channel এ document হিসেবে
@@ -1920,7 +2083,14 @@ pub fn make_snapshot(
     header.varint(index.last_journal_sequence);
     header.i64(created_unix);
     header.fixed(&previous_hash);
-    header.bytes(descriptor);
+    // Cap এর বড় descriptor লিখলে নিজের reader ই snapshot
+    // বাতিল করত। বড়টা বাদ: descriptor message ই আসল
+    // anchor, snapshot এর copy শুধু বাড়তি সুরক্ষা।
+    header.bytes(if descriptor.len() <= MAX_DESCRIPTOR_BYTES {
+        descriptor
+    } else {
+        &[]
+    });
     let mut aad = SNAPSHOT_AAD.to_vec();
     aad.extend_from_slice(&header.0);
     let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0);
@@ -1984,7 +2154,9 @@ pub fn read_snapshot(
             return Err(Error::SnapshotChainMismatch);
         }
     }
-    let descriptor = r.bytes(1024 * 1024).map_err(|_| Error::SnapshotCorrupt)?;
+    let descriptor = r
+        .bytes(MAX_DESCRIPTOR_BYTES)
+        .map_err(|_| Error::SnapshotCorrupt)?;
     let header_end = r.pos;
     let nonce = r.array()?;
     let ct = r
@@ -2170,7 +2342,7 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
     let _journal_sequence = r.varint().ok()?;
     let _created = r.i64().ok()?;
     let _previous = r.array::<32>().ok()?;
-    r.bytes(1024 * 1024).ok()
+    r.bytes(MAX_DESCRIPTOR_BYTES).ok()
 }
 
 /// অনেক snapshot প্রজন্ম থেকে সবচেয়ে নতুন বৈধটা বেছে নেওয়া। নতুনটা
@@ -2215,8 +2387,13 @@ pub fn choose_latest_valid_snapshot_for(
     // যায় না। নতুনটা channel থেকে মুছে ফেললে পুরনোটা ফেরা
     // chain দিয়ে ঠেকানো যায় না, সেটা engine স্থানীয়ভাবে
     // মনে রাখা sequence দিয়ে ধরে।
+    // Chain link সব বৈধ snapshot এর hash ধরে, শুধু সেরা
+    // version এর pool ধরে নয়: version বদলের পর প্রথম নতুন
+    // snapshot এর previous_hash আগের version এর snapshot
+    // কে ধরে, pool এ সেটা না থাকলে আসলটাই chain-বিচ্ছিন্ন
+    // দেখাত আর একই sequence এর fork জিতে যেত।
     let hashes: std::collections::BTreeSet<[u8; 32]> =
-        pool.iter().map(|snap| snap.meta.hash).collect();
+        valid.iter().map(|snap| snap.meta.hash).collect();
     let chain_linked = |snap: &Snapshot| {
         snap.meta.previous_hash == [0u8; 32] || hashes.contains(&snap.meta.previous_hash)
     };
@@ -2255,6 +2432,10 @@ pub struct PartCaption {
     /// caption পুরনো থেকে যায়, তাই rebuild এ journal থাকলে সেটাই
     /// শেষ কথা।
     pub trashed: bool,
+    /// Trash এর সময়, trashed হলে। Caption এর শেষে থাকে,
+    /// পুরনো caption এ নেই (তখন None, rebuild এর সময়
+    /// থেকে grace ধরা হয়)।
+    pub trashed_unix: Option<i64>,
     pub wrapped_file_key: ([u8; 24], Vec<u8>),
     pub total_plaintext_len: u64,
     pub part_size: u64,
@@ -2275,6 +2456,7 @@ impl PartCaption {
             revision: entry.revision,
             name: Some(entry.name.clone()),
             trashed: entry.trashed,
+            trashed_unix: entry.trashed_unix,
             wrapped_file_key: entry.wrapped_file_key.clone(),
             total_plaintext_len: entry.manifest.total_plaintext_len,
             part_size: entry.manifest.part_size,
@@ -2314,6 +2496,9 @@ pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
     plain.fixed(&caption.plaintext_blake3);
     write_part_meta(&mut plain, &caption.part);
     plain.varint(caption.part_count as u64);
+    // শেষে trashed_unix: পুরনো caption এ এই অংশ নেই, পড়ার
+    // সময় অংশটা থাকলে নেওয়া হয়, না থাকলে None।
+    plain.opt_i64(caption.trashed_unix);
 
     let (nonce, ct) = seal_with_master_key(dmk, CAPTION_AAD, &plain.0);
     let mut blob = Vec::with_capacity(24 + ct.len());
@@ -2364,6 +2549,11 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     let plaintext_blake3 = r.array()?;
     let part = read_part_meta(&mut r)?;
     let part_count = r.u32()?;
+    let trashed_unix = if r.pos < r.data.len() {
+        r.opt_i64()?
+    } else {
+        None
+    };
     r.finish()?;
     // গঠন যাচাই: part_count বিশাল হলে rebuild এ missing তালিকা
     // বানাতে গিয়ে memory ভরত, index সীমার বাইরে হলে manifest
@@ -2387,6 +2577,7 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
         revision,
         name,
         trashed,
+        trashed_unix,
         wrapped_file_key: (key_nonce, key_ct),
         total_plaintext_len,
         part_size,
@@ -2445,16 +2636,22 @@ fn same_caption_metadata(a: &PartCaption, b: &PartCaption) -> bool {
         && a.wrapped_file_key == b.wrapped_file_key
         && a.name == b.name
         && a.trashed == b.trashed
+        && a.trashed_unix == b.trashed_unix
 }
 
 /// Caption গুলো থেকে index আবার বানানো। Folder এর আসল নাম caption
 /// এ থাকে না, তাই অজানা folder এর জায়গায় অস্থায়ী নামের folder
 /// বসে, journal replay হলে আসল নাম ফিরে আসে। Missing part থাকলে
-/// file অসম্পূর্ণ বলে চিহ্নিত থাকে, হারিয়ে যায় না।
+/// file অসম্পূর্ণ বলে চিহ্নিত থাকে, হারিয়ে যায় না। Trashed file
+/// এর সময় caption এ থাকলে সেটাই, না থাকলে (পুরনো caption)
+/// `now_unix` থেকে grace period ধরা হয়: trashed অথচ সময়
+/// নেই এমন entry বানালে journal যাচাইয়ে আটকাত আর purge
+/// candidate কখনোই হতো না।
 pub fn rebuild_from_captions(
     dmk: &MasterKey,
     drive_id: &DriveId,
     scanned: &[ScannedCaption],
+    now_unix: i64,
 ) -> RebuildReport {
     let mut report = RebuildReport {
         index: DriveIndex::new(),
@@ -2510,6 +2707,10 @@ pub fn rebuild_from_captions(
         ));
     }
 
+    // সব file id আগে থেকে জানা: কোনো caption এর folder_id
+    // পরে আসা file এর id হলেও ওই id তে recovered folder
+    // বসবে না, নইলে পরে file টাই id সংঘর্ষে বাদ পড়ত।
+    let all_file_ids: BTreeSet<FileId> = by_file.keys().copied().collect();
     for (file_id, mut captions) in by_file {
         // সবচেয়ে নতুন সম্পূর্ণ revision টাই জিতবে। নতুন
         // revision এর part অর্ধেক উঠে থাকলে (upload মাঝপথে
@@ -2636,7 +2837,7 @@ pub fn rebuild_from_captions(
                 first.part_count,
                 part,
             )
-        }) || expected_part_geometry(
+        }) || geometry_head(
             first.total_plaintext_len,
             first.part_size,
             first.chunk_size,
@@ -2679,26 +2880,29 @@ pub fn rebuild_from_captions(
         }
         // Folder id file এর নিজের বা অন্য file এর id হলে ওই
         // folder বানানো যাবে না, file root এ ফিরবে।
-        let folder_id =
-            if first.folder_id == file_id || report.index.files.contains_key(&first.folder_id) {
-                report.conflicts.push(format!(
-                    "file {}: folder id collides with a file id, recovered into root",
-                    short_hex(&file_id)
-                ));
-                ROOT_FOLDER_ID
-            } else {
-                first.folder_id
-            };
+        let folder_id = if first.folder_id == file_id || all_file_ids.contains(&first.folder_id) {
+            report.conflicts.push(format!(
+                "file {}: folder id collides with a file id, recovered into root",
+                short_hex(&file_id)
+            ));
+            ROOT_FOLDER_ID
+        } else {
+            first.folder_id
+        };
 
         // অজানা folder এর জন্য অস্থায়ী folder, যাতে file হারিয়ে
         // না যায়। Journal থাকলে পরে আসল folder মিলে যাবে।
         if folder_id != ROOT_FOLDER_ID && !report.index.folders.contains_key(&folder_id) {
+            // নাম root এ ফাঁকা দেখে: দুটো recovered folder এর
+            // short_hex মিললে বা ওই নামে file থাকলে একই
+            // নামে দুটো live জিনিস দাঁড়িয়ে snapshot নষ্ট হতো।
+            let folder_name = report.index.recovered_folder_name(&folder_id);
             report.index.folders.insert(
                 folder_id,
                 FolderEntry {
                     id: folder_id,
                     parent: Some(ROOT_FOLDER_ID),
-                    name: format!("Recovered folder {}", short_hex(&folder_id)),
+                    name: folder_name,
                     revision: 0,
                     trashed: false,
                     trashed_unix: None,
@@ -2770,7 +2974,11 @@ pub fn rebuild_from_captions(
                 wrapped_file_key: first.wrapped_file_key.clone(),
                 revision: latest_revision,
                 trashed: first.trashed,
-                trashed_unix: None,
+                trashed_unix: if first.trashed {
+                    Some(first.trashed_unix.unwrap_or(now_unix))
+                } else {
+                    None
+                },
                 part_addresses,
                 missing_parts,
             },
@@ -3103,14 +3311,52 @@ mod tests {
             },
         )]);
         assert_eq!(report.applied, 1);
+        // 6 নম্বর record দেখা হয়েছে (conflict), তাই ফাঁক
+        // 7 থেকে, 6 থেকে নয়।
         assert!(matches!(
             report.conflicts[0].kind,
             ConflictKind::SequenceGap {
-                expected: 6,
+                expected: 7,
                 got: 9
             }
         ));
         assert_eq!(index.folders[&folder.id].name, "Pictures");
+        // পরের record এ একই ফাঁকের সতর্কতা আবার নয়, যদিও
+        // watermark conflict এর কারণে আটকে আছে।
+        let report = index.replay_journal(vec![envelope(
+            10,
+            JournalRecord::FolderRenamed {
+                id: folder.id,
+                name: "Photos 2026".to_string(),
+                base_revision: 2,
+            },
+        )]);
+        assert_eq!(report.applied, 1);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        // Gap সহ record conflict এ বাতিল হলেও ফাঁকের সতর্কতা
+        // হারাবে না, applied ও গোনা হবে না।
+        let report = index.replay_journal(vec![envelope(
+            13,
+            JournalRecord::FolderRenamed {
+                id: folder.id,
+                name: "Stolen".to_string(),
+                base_revision: 99,
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.conflicts.len(), 2);
+        assert!(matches!(
+            report.conflicts[0].kind,
+            ConflictKind::SequenceGap {
+                expected: 11,
+                got: 13
+            }
+        ));
+        assert!(matches!(
+            report.conflicts[1].kind,
+            ConflictKind::RevisionMismatch { .. }
+        ));
+        assert_eq!(index.folders[&folder.id].name, "Photos 2026");
     }
 
     #[test]
@@ -3224,7 +3470,7 @@ mod tests {
             .unwrap(),
             message_id: 200,
         });
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         let rebuilt = &report.index.files[&old.id];
         assert_eq!(rebuilt.revision, 1);
         assert!(rebuilt.is_complete());
@@ -3250,7 +3496,7 @@ mod tests {
                 message_id: 100 + part.index as i64,
             });
         }
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
         assert_eq!(report.incomplete_files, vec![file.id]);
         let rebuilt = &report.index.files[&file.id];
@@ -3319,7 +3565,7 @@ mod tests {
             message_id: 400,
         });
 
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         assert_eq!(report.skipped_captions, 1);
         assert_eq!(report.stale_parts, 1);
         assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
@@ -3362,7 +3608,7 @@ mod tests {
                 message_id: 100 + part.index as i64,
             })
             .collect();
-        let mut index = rebuild_from_captions(&dmk, &[8u8; 16], &scanned).index;
+        let mut index = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000).index;
         assert_eq!(index.folders[&child.id].revision, 0);
         let report = index.replay_journal(vec![
             envelope(
@@ -3642,7 +3888,7 @@ mod tests {
                 message_id: i64::from(i32::MAX) + 1,
             },
         ];
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         assert_eq!(report.skipped_captions, 2);
         assert!(report.index.files.is_empty());
 
@@ -3651,7 +3897,7 @@ mod tests {
             text: caption(&file.manifest.parts[0]),
             message_id: 100,
         }];
-        let report = rebuild_from_captions(&dmk, &[9u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[9u8; 16], &scanned, 1_700_000_000);
         assert_eq!(report.skipped_captions, 1);
         assert!(report.index.files.is_empty());
 
@@ -3666,7 +3912,7 @@ mod tests {
                 message_id: 100,
             },
         ];
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         assert_eq!(report.skipped_captions, 2);
         assert!(report.index.files.is_empty());
         assert_eq!(report.conflicts.len(), 1);
@@ -3684,11 +3930,16 @@ mod tests {
                 message_id: 100 + i64::from(part.index),
             })
             .collect();
-        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned);
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
         let rebuilt = &report.index.files[&file.id];
         assert!(!rebuilt.is_complete());
         assert_eq!(rebuilt.missing_parts, vec![0, 1]);
         assert_eq!(report.incomplete_files, vec![file.id]);
+        // সন্দেহজনক part missing চিহ্নিত entry snapshot এ
+        // লিখে আবার পড়া যাবে, পুরো snapshot নষ্ট হবে না।
+        let (_meta, blob) = make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.index, report.index);
     }
 
     #[test]
@@ -3786,6 +4037,259 @@ mod tests {
         assert_eq!(
             extract_snapshot_descriptor(&blob.0).unwrap(),
             b"descriptor-bytes"
+        );
+    }
+
+    #[test]
+    fn file_added_replay_is_idempotent_after_later_changes() {
+        let mut index = DriveIndex::new();
+        let folder = test_folder(2, "Photos");
+        let file = test_file(1, folder.id, "a.jpg", 1);
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FolderCreated {
+                    entry: folder.clone(),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FileAdded {
+                    entry: Box::new(file.clone()),
+                },
+            ),
+            envelope(
+                3,
+                JournalRecord::FileRenamed {
+                    id: file.id,
+                    name: "b.jpg".to_string(),
+                    base_revision: 1,
+                },
+            ),
+            envelope(
+                4,
+                JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: 1000,
+                    base_revision: 2,
+                },
+            ),
+            envelope(
+                5,
+                JournalRecord::FolderTrashed {
+                    id: folder.id,
+                    at_unix: 1000,
+                    base_revision: 1,
+                },
+            ),
+        ]);
+        assert_eq!(report.applied, 5, "{:?}", report.conflicts);
+        // একই addition নতুন counter এ আবার: file rename/trash
+        // হয়েছে, folder ও trash, তবু conflict নয় আর বর্তমান
+        // অবস্থা বদলায় না।
+        let report = index.replay_journal(vec![envelope(
+            6,
+            JournalRecord::FileAdded {
+                entry: Box::new(file.clone()),
+            },
+        )]);
+        assert_eq!(report.applied, 1, "{:?}", report.conflicts);
+        assert!(report.conflicts.is_empty());
+        let stored = &index.files[&file.id];
+        assert_eq!(stored.name, "b.jpg");
+        assert!(stored.trashed);
+        assert_eq!(stored.revision, 3);
+        // একই id তে আলাদা manifest মানেই আলাদা file, conflict।
+        let mut other = file.clone();
+        other.manifest.plaintext_blake3 = [42u8; 32];
+        let report = index.replay_journal(vec![envelope(
+            7,
+            JournalRecord::FileAdded {
+                entry: Box::new(other),
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.conflicts[0].kind, ConflictKind::DuplicateId);
+    }
+
+    #[test]
+    fn file_updated_cannot_resurrect_purging_file() {
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(file.clone()),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: 1000,
+                    base_revision: 1,
+                },
+            ),
+            envelope(
+                3,
+                JournalRecord::FilePurgeStarted {
+                    id: file.id,
+                    base_revision: 2,
+                },
+            ),
+        ]);
+        assert_eq!(report.applied, 3, "{:?}", report.conflicts);
+        assert!(index.purging.contains(&file.id));
+        // Purge চলমান file এর নতুন live version: বাতিল, entry
+        // trashed ই থাকে, purging চিহ্নও থাকে।
+        let mut updated = file.clone();
+        updated.revision = 3;
+        let report = index.replay_journal(vec![envelope(
+            4,
+            JournalRecord::FileUpdated {
+                entry: Box::new(updated),
+                base_revision: 2,
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.conflicts[0].kind, ConflictKind::InvalidRecord);
+        assert!(index.files[&file.id].trashed);
+        assert!(index.purging.contains(&file.id));
+    }
+
+    #[test]
+    fn rebuild_trashed_file_gets_trash_time_and_recovered_names_do_not_collide() {
+        let dmk = MasterKey::generate();
+        // দুটো folder id র প্রথম 4 byte এক, recovered নামের
+        // short_hex একই হবে; তবু দুটো live folder এক নামে
+        // দাঁড়াবে না।
+        let folder_a: FolderId = [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let folder_b: FolderId = [1, 2, 3, 4, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut trashed = test_file(1, folder_a, "old.jpg", 1);
+        trashed.trashed = true;
+        trashed.trashed_unix = Some(1234);
+        let live = test_file(2, folder_b, "new.jpg", 1);
+        let scanned = vec![
+            ScannedCaption {
+                text: make_caption(
+                    &dmk,
+                    &PartCaption::from_entry([8u8; 16], &trashed, &trashed.manifest.parts[0]),
+                )
+                .unwrap(),
+                message_id: 100,
+            },
+            ScannedCaption {
+                text: make_caption(
+                    &dmk,
+                    &PartCaption::from_entry([8u8; 16], &live, &live.manifest.parts[0]),
+                )
+                .unwrap(),
+                message_id: 101,
+            },
+        ];
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
+        // Caption এর trash সময়ই ফিরেছে, purge হিসাব চলবে।
+        let rebuilt = &report.index.files[&trashed.id];
+        assert!(rebuilt.trashed);
+        assert_eq!(rebuilt.trashed_unix, Some(1234));
+        assert_eq!(
+            report.index.purge_candidates(1234 + TRASH_GRACE_SECS),
+            vec![trashed.id]
+        );
+        let name_a = &report.index.folders[&folder_a].name;
+        let name_b = &report.index.folders[&folder_b].name;
+        assert_ne!(name_a, name_b);
+        // Snapshot এ লিখে পড়া যায়, নাম সংঘর্ষে নষ্ট নয়।
+        let (_meta, blob) = make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        assert_eq!(
+            read_snapshot(&blob, &dmk, None).unwrap().index,
+            report.index
+        );
+
+        // পুরনো caption (trashed_unix অংশ নেই) হাতে বানালে
+        // rebuild এর সময় থেকে grace ধরা হয়, সময়হীন trashed
+        // entry হয় না।
+        let mut caption = PartCaption::from_entry([8u8; 16], &trashed, &trashed.manifest.parts[0]);
+        caption.trashed_unix = None;
+        let scanned = vec![ScannedCaption {
+            text: make_caption(&dmk, &caption).unwrap(),
+            message_id: 100,
+        }];
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 5555);
+        assert_eq!(report.index.files[&trashed.id].trashed_unix, Some(5555));
+    }
+
+    #[test]
+    fn snapshot_descriptor_size_is_bounded() {
+        let dmk = MasterKey::generate();
+        let big = vec![7u8; MAX_DESCRIPTOR_BYTES + 1];
+        let (_meta, blob) =
+            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &big);
+        // বড় descriptor বাদ পড়ে, snapshot তবু পড়া যায়।
+        assert!(read_snapshot(&blob, &dmk, None).is_ok());
+        assert_eq!(
+            extract_snapshot_descriptor(&blob).unwrap(),
+            Vec::<u8>::new()
+        );
+        let ok = vec![7u8; MAX_DESCRIPTOR_BYTES];
+        let (_meta, blob) =
+            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &ok);
+        assert_eq!(extract_snapshot_descriptor(&blob).unwrap(), ok);
+    }
+
+    #[test]
+    fn snapshot_chain_link_counts_across_versions() {
+        // হাতে বানানো version 3 snapshot, তার hash ধরে version
+        // 4 এর আসলটা, একই sequence এ অজানা previous_hash এর
+        // fork। Chain link আগের version এ থাকলেও আসলটাই
+        // জিতবে।
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let mut plain = Writer::new();
+        plain.varint(index.folders.len() as u64);
+        for folder in index.folders.values() {
+            write_folder(&mut plain, folder);
+        }
+        plain.varint(0); // files
+        plain.varint(0); // watermarks
+        plain.varint(0); // applied
+        plain.varint(0); // seen
+        plain.varint(0); // lamport
+        let mut header = Writer::new();
+        header.fixed(SNAPSHOT_MAGIC);
+        header.u8(3);
+        header.fixed(&[8u8; 16]);
+        header.varint(1);
+        header.varint(0);
+        header.i64(100);
+        header.fixed(&[0u8; 32]);
+        header.bytes(b"d");
+        let mut aad = SNAPSHOT_AAD.to_vec();
+        aad.extend_from_slice(&header.0);
+        let (nonce, ct) = seal_with_master_key(&dmk, &aad, &plain.0);
+        let mut v3 = Writer(header.0);
+        v3.fixed(&nonce);
+        v3.bytes(&ct);
+        let v3_hash = *blake3::hash(&v3.0).as_bytes();
+        v3.fixed(&v3_hash);
+
+        let (_meta, genuine) = make_snapshot(&index, [8u8; 16], &dmk, 2, v3_hash, 200, b"d");
+        let (_meta, fork) = make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d");
+        let chosen = choose_latest_valid_snapshot(&[v3.0, fork, genuine], &dmk).unwrap();
+        assert_eq!(chosen.meta.sequence, 2);
+        assert_eq!(chosen.meta.previous_hash, v3_hash);
+    }
+
+    #[test]
+    fn part_geometry_at_huge_part_count_is_constant_work() {
+        // দশ লাখ part এর শেষ part এর হিসাব সরাসরি অঙ্কে,
+        // পুরো তালিকা allocation ছাড়া।
+        let geometry = expected_part_geometry_at(2_000_000_000, 2000, 1000, 1_000_000, 999_999);
+        assert_eq!(geometry, Some((1_999_998, 2, 2040)));
+        assert_eq!(
+            expected_part_geometry_at(2_000_000_000, 2000, 1000, 1_000_000, 1_000_000),
+            None
         );
     }
 
