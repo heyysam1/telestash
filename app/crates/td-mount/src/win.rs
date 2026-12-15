@@ -16,7 +16,7 @@
 //! আচরণ Windows এই যাচাই করতে হবে।
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::sync::Mutex;
 
@@ -126,9 +126,9 @@ fn process_user_sid(pid: u32) -> Option<(String, u64)> {
 /// তবে বিশ্বাস নয়: জুড়ে server process এর আসল SID নামের
 /// SID এর সাথে মেলানো হয়।
 fn list_app_pipes() -> Vec<String> {
-    use windows_sys::Win32::Foundation::{FindClose, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
+        FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
     };
     let pattern: Vec<u16> = format!("{PIPE_NAME_PREFIX}*\0").encode_utf16().collect();
     let mut names = Vec::new();
