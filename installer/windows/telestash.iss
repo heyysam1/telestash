@@ -436,8 +436,7 @@ begin
       '" start= auto DisplayName= "Tele Stash Service"') then
   begin
     Log('Service create/config failed.');
-    RaiseException('The Tele Stash drive service could not be installed.' +
-      #13#10 + 'Please restart Windows and run Setup again.');
+    RaiseException('The Tele Stash drive service could not be installed.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   ExecSc('description {#ServiceName} "Holds the Tele Stash drive in File Explorer."');
   { Restart on failure, with growing waits. failureflag makes
@@ -448,8 +447,7 @@ begin
      not ExecSc('failureflag {#ServiceName} 1') then
   begin
     Log('Service recovery actions could not be set.');
-    RaiseException('The Tele Stash drive service could not be configured.' +
-      #13#10 + 'Please restart Windows and run Setup again.');
+    RaiseException('The Tele Stash drive service could not be configured.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   { Let the interactive (logged-on) user start/stop the
     service from Settings without admin. Query status, start
@@ -463,8 +461,7 @@ begin
       '(A;;CCLCSWRPWPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)') then
   begin
     Log('Service sdset failed.');
-    RaiseException('Drive controls in Settings could not be set up.' +
-      #13#10 + 'Please restart Windows and run Setup again.');
+    RaiseException('Drive controls in Settings could not be set up.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   { Respect a drive the user removed in Settings: do not start
     it again on upgrade, and do not warn about it either. }
