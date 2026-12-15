@@ -11,7 +11,7 @@
 //! DriveEnabled)। কারণ: settings file থাকে ব্যবহারকারীর
 //! profile এ, কিন্তু service চলে LocalSystem হিসেবে, কোন
 //! ব্যবহারকারীর profile পড়বে তা সে জানে না। Installer ওই
-//! key তে Authenticated Users কে modify অধিকার দেয়, তাই
+//! key তে local Users কে modify অধিকার দেয়, তাই
 //! admin ছাড়াই app letter বদলাতে পারে; service প্রতিবার
 //! start এ registry থেকে letter পড়ে mount করে। Letter
 //! বদল মানে: যাচাই, service বন্ধ, registry তে নতুন letter,
@@ -42,11 +42,17 @@ fn valid_letter(letter: char) -> Result<char, String> {
 /// Settings থেকে আসা লেখা ("X", "x:", " X ") থেকে letter।
 /// একটার বেশি অক্ষর বা অক্ষর নয় এমন কিছু হলে পরিষ্কার error।
 pub fn parse_drive_letter_input(input: &str) -> Result<char, String> {
-    let trimmed = input.trim().trim_end_matches(':').trim();
-    let mut chars = trimmed.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => valid_letter(c),
-        _ => Err(format!("'{input}' is not a drive letter")),
+    // বাইরের ফাঁক চলবে (Settings এর লেখা), কিন্তু আকার ঠিক
+    // "X" বা "X:": "X::" service/installer এর কঠোর পড়ায়
+    // বাতিল হতো, এখানে পেরিয়ে গেলে letter অমিল হতো।
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = (bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b':'))
+        && bytes[0].is_ascii_alphabetic();
+    if valid {
+        valid_letter(bytes[0] as char)
+    } else {
+        Err(format!("'{input}' is not a drive letter"))
     }
 }
 
@@ -67,7 +73,7 @@ fn parse_reg_default(output: &str) -> Option<String> {
 pub const SERVICE_NAME: &str = "TeleStashService";
 
 /// Service যে registry key থেকে letter আর চালু/বন্ধ পড়ে।
-/// Installer বানায়, Authenticated Users modify পায়।
+/// Installer বানায়, local Users modify পায়।
 pub const DRIVE_STATE_KEY: &str = r"HKLM\SOFTWARE\TeleStash";
 pub const DRIVE_LETTER_VALUE: &str = "DriveLetter";
 pub const DRIVE_ENABLED_VALUE: &str = "DriveEnabled";
@@ -79,7 +85,7 @@ pub const DRIVE_ENABLED_VALUE: &str = "DriveEnabled";
 /// Drive Letter"। Installer install এর সময় বসায়, app drive
 /// add করলে ফিরিয়ে আনে, remove/uninstall এ সরিয়ে দেয়।
 /// Per-user key (HKCU): Explorer এটাও পড়ে, আর admin বা
-/// Authenticated Users কে HKLM DriveIcons এ modify দিতে হয়
+/// local Users কে HKLM DriveIcons এ modify দিতে হয়
 /// না, নইলে যেকোনো signed-in user সব drive এর icon/label
 /// বদলে বা মুছে দিতে পারত।
 pub const DRIVE_ICONS_KEY: &str =
@@ -200,9 +206,8 @@ pub trait DriveIconControl {
     fn clear_drive_icon(&mut self, letter: char) -> Result<(), String>;
 }
 
-/// Windows registry দিয়ে icon নিয়ন্ত্রণ। HKLM এ লিখতে
-/// installer এর দেওয়া অধিকার লাগে; না পারলে পরিষ্কার
-/// error, drive এর কাজ আটকায় না।
+/// Windows registry দিয়ে icon নিয়ন্ত্রণ, per-user HKCU
+/// তে app নিজে (installer elevated বলে HKCU ছোঁয় না)।
 pub struct SystemDriveIconControl;
 
 fn reg_value(key: &str, name: Option<&str>) -> Option<String> {
@@ -1215,6 +1220,7 @@ mod tests {
         assert_eq!(parse_drive_letter_input("x"), Ok('X'));
         assert_eq!(parse_drive_letter_input(" X: "), Ok('X'));
         assert!(parse_drive_letter_input("XY").is_err());
+        assert!(parse_drive_letter_input("X::").is_err());
         assert!(parse_drive_letter_input("7").is_err());
         assert!(parse_drive_letter_input("").is_err());
     }

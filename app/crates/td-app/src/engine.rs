@@ -60,9 +60,14 @@ pub enum EngineError {
     InvalidName(String),
     #[error("{0}")]
     Locked(String),
-    /// একই content আগেই আছে/queue তে আছে: ব্যর্থতা নয়।
+    /// একই content আগেই আছে/queue তে আছে।
     #[error("{0}")]
     Duplicate(String),
+    /// Replace এ content হুবহু আগেরটাই: ওঠার কিছু নেই,
+    /// staged ফেলে দেওয়া নিরাপদ। Duplicate থেকে আলাদা,
+    /// ওখানে staged ফেললে সম্পাদনা/নতুন নাম হারাত।
+    #[error("{0}")]
+    Unchanged(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -95,6 +100,21 @@ fn file_matches_hash(path: &Path, manifest: &td_core::parts::Manifest) -> bool {
     }
 }
 
+/// Folder entry fsync (Unix): file বানানো/মোছা/rename এর
+/// পর না করলে power loss এ entry টাই ফিরে আসতে বা হারাতে
+/// পারে, file এর নিজের fsync যথেষ্ট নয়। Windows এ folder
+/// handle এভাবে খোলা যায় না, NTFS journal এর ওপর ভরসা।
+pub fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    if !path.as_os_str().is_empty() {
+        if let Ok(dir) = std::fs::File::open(path) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// File লেখা atomic ভাবে: পাশে অস্থায়ী file এ লিখে rename।
 /// মাঝপথে PC বন্ধ হলে আগের ভালো file টাই থাকে, অর্ধেক লেখা
 /// queue/settings/pending দিয়ে app আটকায় না।
@@ -122,16 +142,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
-        // Folder entry ও fsync (Unix), নইলে rename টাই
-        // power loss এ হারাতে পারে। Windows এ folder handle
-        // এভাবে খোলা যায় না, NTFS journal এর ওপর ভরসা।
-        #[cfg(unix)]
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
+            sync_dir(parent);
         }
         Ok(())
     })();
@@ -483,11 +495,17 @@ impl Settings {
                 "drive_enabled" => s.drive_enabled = v.trim() == "true",
                 "autostart" => s.autostart = v.trim() == "true",
                 "drive_letter" => {
-                    if let Some(c) = v.trim().chars().next() {
-                        let c = c.to_ascii_uppercase();
-                        if c.is_ascii_alphabetic() {
-                            s.drive_letter = c;
-                        }
+                    // "XYZ" জাতীয় নষ্ট মান থেকে প্রথম অক্ষর ধরে
+                    // নিলে app/service/installer আলাদা letter
+                    // ভাবত। শুধু "X" বা "X:" আকারই চলবে।
+                    // শুধু "X" বা "X:"। "X::" জাতীয় মান
+                    // trim করে X বানালে service/installer এর
+                    // কঠোর পড়ার সাথে letter অমিল হতো।
+                    let value = v.trim().as_bytes();
+                    let valid = (value.len() == 1 || (value.len() == 2 && value[1] == b':'))
+                        && value[0].is_ascii_alphabetic();
+                    if valid {
+                        s.drive_letter = (value[0] as char).to_ascii_uppercase();
                     }
                 }
                 "cache_limit_mb" => s.cache_limit_mb = v.trim().parse().unwrap_or(s.cache_limit_mb),
@@ -1333,12 +1351,23 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     pub fn add_admin(&mut self, username: &str, preset: AdminPreset) -> Result<()> {
+        // Admin যোগ মালিকের কাজ: folder সীমাবদ্ধ/read-only
+        // device নিজের account কে admin বানিয়ে সীমা এড়াতে
+        // পারবে না। Lock অবস্থায়ও নয়।
+        self.require_unlocked()?;
+        self.authorize_owner_self()?;
         let channel = self
             .channel
             .clone()
             .ok_or_else(|| state_err("channel নেই"))?;
-        let username = username.trim().trim_start_matches('@');
-        if username.is_empty() {
+        // শুধু একটা leading @ চলবে। "@@user" বা ভিতরে ফাঁক
+        // থাকা নাম trim করে ঠিক বানানো হবে না, বাতিল হবে।
+        let username = username.trim();
+        let username = username.strip_prefix('@').unwrap_or(username);
+        if username.is_empty()
+            || username.starts_with('@')
+            || username.chars().any(|c| c.is_whitespace())
+        {
             return Err(state_err("admin এর username দিতে হবে"));
         }
         self.transport().add_admin(channel.id, username, preset)?;
@@ -1479,7 +1508,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
     }
 
-    fn authorize_self(
+    pub(crate) fn authorize_self(
         &self,
         action: DeviceAction,
         folder: Option<&FolderId>,
@@ -1498,6 +1527,92 @@ impl<T: ChannelTransport> Engine<T> {
                 "এই device এর অনুমতি নেই: {reason:?}"
             ))),
         }
+    }
+
+    /// মালিকের কাজের অনুমতি: recovery code যোগ, passphrase
+    /// বদল/reset, passphrase দেখা। Folder সীমাবদ্ধ বা
+    /// read-only device এগুলো পারবে না: Modify folder ছাড়া
+    /// ডাকলে সীমাবদ্ধ device ও পেরিয়ে যেত, নিজের recovery
+    /// code বানিয়ে পুরো drive দখল বা passphrase বদলে
+    /// মালিককে lock করা যেত।
+    fn authorize_owner_self(&self) -> Result<()> {
+        match self.devices.authorize_owner(&self.device_id) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(reason) => Err(EngineError::Locked(format!(
+                "এই device এর অনুমতি নেই: {reason:?}"
+            ))),
+        }
+    }
+
+    /// Folder rename/trash/restore এ নিজের folder আর parent
+    /// দুটোতেই Modify লাগবে। শুধু parent দেখলে allowed
+    /// parent এর ভিতরের না-দেখা folder (Recovery Codes সহ)
+    /// বদলানো যেত; শুধু নিজেরটা দেখলে allowed folder টা
+    /// parent এর তালিকা থেকে সরানো/নাম বদলানো যেত, অথচ
+    /// parent টা device এর নাগালের বাইরে। Parent না থাকলে
+    /// (orphan folder) মালিক device ছাড়া নয়, folder ছাড়া
+    /// Modify যাচাই সীমাবদ্ধ device কেও পেরিয়ে যেত।
+    fn authorize_folder_own_and_parent(
+        &self,
+        id: &FolderId,
+        parent: Option<&FolderId>,
+        now: i64,
+    ) -> Result<()> {
+        self.authorize_self(DeviceAction::Modify, Some(id), now)?;
+        match parent {
+            Some(parent) => self.authorize_self(DeviceAction::Modify, Some(parent), now),
+            None => self.authorize_owner_self(),
+        }
+    }
+
+    /// Mount এ folder টা সরাসরি ব্যবহার করা যাবে কিনা
+    /// (ভিতরের file দেখা/পড়া)। Allowed folder তালিকা আর
+    /// Recovery Codes লুকানো, দুটোই এখানে ধরা পড়ে।
+    pub(crate) fn device_can_access_folder(&self, folder: &FolderId, now: i64) -> bool {
+        self.authorize_self(DeviceAction::View, Some(folder), now)
+            .is_ok()
+    }
+
+    /// Folder টা পেরিয়ে allowed folder এ যাওয়া যাবে কিনা।
+    /// সরাসরি access থাকলে তো বটেই, allowed folder এর
+    /// পূর্বপুরুষ হলেও পেরোনো যাবে, কিন্তু তখন ওই folder এর
+    /// নিজের file দেখা যাবে না (সেটা access এর কাজ)।
+    pub(crate) fn device_can_traverse_folder(&self, folder: &FolderId, now: i64) -> bool {
+        if self.device_can_access_folder(folder, now) {
+            return true;
+        }
+        if self.authorize_self(DeviceAction::View, None, now).is_err() {
+            return false;
+        }
+        let Some(device) = self.devices.devices.get(&self.device_id) else {
+            return false;
+        };
+        let Some(allowed) = &device.allowed_folders else {
+            return false;
+        };
+        // Recovery Codes allowed তালিকায় থাকলেও আলাদা
+        // অনুমতি ছাড়া তার দিকে পেরোনোও নয়, নইলে folder
+        // টার নামই দেখা যেত।
+        allowed.iter().any(|target| {
+            if self.devices.recovery_folder_id.as_ref() == Some(target)
+                && !device.recovery_codes_allowed
+            {
+                return false;
+            }
+            let mut cursor = Some(*target);
+            let mut hops = 0usize;
+            while let Some(current) = cursor {
+                if &current == folder {
+                    return true;
+                }
+                hops += 1;
+                if hops > self.index.folders.len() + 1 {
+                    return false;
+                }
+                cursor = self.index.folders.get(&current).and_then(|f| f.parent);
+            }
+            false
+        })
     }
 
     fn save_session(&mut self) {
@@ -1666,6 +1781,17 @@ impl<T: ChannelTransport> Engine<T> {
         let id = self
             .selected_device
             .ok_or_else(|| state_err("device বাছা হয়নি"))?;
+        // Device নিয়ন্ত্রণ মালিকের কাজ। শুধু নিজেকে আরও
+        // আটকানো (block/revoke/pause/read-only-on) সীমাবদ্ধ
+        // device ও পারবে; অন্য device বদলানো বা নিজের সীমা
+        // তোলা (unblock/resume/read-only-off/reactivate/remove)
+        // অনিয়ন্ত্রিত মালিক device ছাড়া নয়, নইলে সীমাবদ্ধ
+        // device মালিককে block করে বা নিজেকে ছাড়িয়ে নিত।
+        let self_tightening = id == self.device_id
+            && matches!(control, "block" | "revoke" | "pause" | "read-only-on");
+        if !self_tightening {
+            self.authorize_owner_self()?;
+        }
         let before = self.devices.clone();
         let done = match control {
             "revoke" => self.devices.revoke(&id),
@@ -1744,6 +1870,10 @@ impl<T: ChannelTransport> Engine<T> {
     /// নিয়ন্ত্রণ এড়াতে পারবে না।
     pub fn reset_device_identity(&mut self, now: i64) -> Result<()> {
         self.require_unlocked()?;
+        // নতুন পরিচয় মানে নতুন অনিয়ন্ত্রিত device: folder
+        // সীমাবদ্ধ/read-only/paused device পরিচয় বদলে সীমা
+        // এড়াতে পারবে না।
+        self.authorize_owner_self()?;
         if self.passphrase_memory.is_none() {
             return Err(state_err(
                 "device identity reset করতে passphrase দিয়ে unlock করে আবার চেষ্টা করুন",
@@ -2598,6 +2728,9 @@ impl<T: ChannelTransport> Engine<T> {
                 "নতুন passphrase বসাতে recovery code দিয়ে ঢুকতে হবে, নয়তো পুরনো passphrase দিয়ে বদলান",
             ));
         }
+        // Read-only/paused/revoked device passphrase বদলাতে
+        // পারবে না: এটা মালিকের কাজ, সাধারণ file কাজ নয়।
+        self.authorize_owner_self()?;
         let channel = self
             .channel
             .clone()
@@ -2657,8 +2790,10 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     /// শুধু unlock অবস্থায়, Account page এর চোখের বোতামের জন্য।
+    /// Folder সীমাবদ্ধ/read-only device passphrase দেখতেও
+    /// পারবে না, এটা মালিকের তথ্য।
     pub fn reveal_passphrase(&self) -> Option<&str> {
-        if self.is_unlocked() {
+        if self.is_unlocked() && self.authorize_owner_self().is_ok() {
             self.passphrase_memory.as_ref().map(|p| p.as_str())
         } else {
             None
@@ -2671,6 +2806,7 @@ impl<T: ChannelTransport> Engine<T> {
         if self.state != SetupState::Ready {
             return Err(state_err("আগে setup শেষ করে drive খুলুন"));
         }
+        self.authorize_owner_self()?;
         let channel = self
             .channel
             .clone()
@@ -2695,6 +2831,7 @@ impl<T: ChannelTransport> Engine<T> {
     /// দিয়ে আবার মোড়ক, descriptor channel এ। File আবার
     /// encrypt করতে হয় না, recovery code গুলো আগের মতোই চলে।
     pub fn change_passphrase(&mut self, old: &str, new: &str) -> Result<()> {
+        self.authorize_owner_self()?;
         let channel = self
             .channel
             .clone()
@@ -2788,6 +2925,7 @@ impl<T: ChannelTransport> Engine<T> {
         // বাদ নয়, সতর্কতা থাকবে।
         let mut all_records: Vec<JournalEnvelope> = Vec::new();
         let mut unreadable_journals = 0usize;
+        let mut corrupted_journals = 0usize;
         let mut missing_journals = 0usize;
         for m in messages
             .iter()
@@ -2796,19 +2934,36 @@ impl<T: ChannelTransport> Engine<T> {
             match &m.document {
                 Some(blob) => match open_journal_batch(&dmk, blob) {
                     Ok(batch) => all_records.extend(batch),
-                    // AEAD মেলে না মানে record টা এই drive এর
-                    // আসল record নয় (ভুয়া/নষ্ট)। একটা ভুয়া
-                    // record channel এ বসিয়ে চিরদিন লেখা বন্ধ
-                    // রাখা যাবে না: সতর্কতা থাকবে, লেখা চলবে।
-                    // Download ব্যর্থ (document নেই) আলাদা:
-                    // আসল record হতে পারে, তখন লেখা বন্ধ।
-                    Err(_) => unreadable_journals += 1,
+                    Err(_) => {
+                        // আসল journal batch এর magic (TDJRNL01/02)
+                        // আর nonce+tag এর জায়গা থাকলেও AEAD
+                        // মিলছে না: এটা নষ্ট হয়ে যাওয়া আসল
+                        // record হতে পারে, অসম্পূর্ণ তালিকার ওপর
+                        // লিখলে আসল পরিবর্তন ঢেকে যাবে, তাই
+                        // লেখা বন্ধ। Magic ই নেই এমন blob ভুয়া
+                        // জঞ্জাল: একটা বসিয়ে চিরদিন লেখা বন্ধ
+                        // রাখা যাবে না, সতর্কতা থাকবে, লেখা চলবে।
+                        // Download ব্যর্থ (document নেই) আলাদা:
+                        // আসল record হতে পারে, তখনও লেখা বন্ধ।
+                        if blob.len() >= 8 + 24 + 16
+                            && (&blob[..8] == b"TDJRNL02" || &blob[..8] == b"TDJRNL01")
+                        {
+                            corrupted_journals += 1;
+                        } else {
+                            unreadable_journals += 1;
+                        }
+                    }
                 },
                 None => missing_journals += 1,
             }
         }
         if unreadable_journals > 0 {
             warnings.push(format!("{unreadable_journals} journal record পড়া যায়নি"));
+        }
+        if corrupted_journals > 0 {
+            warnings.push(format!(
+                "{corrupted_journals} journal record নষ্ট, লেখা বন্ধ রাখা হয়েছে"
+            ));
         }
         if missing_journals > 0 {
             warnings.push(format!("{missing_journals} journal record download হয়নি"));
@@ -2853,7 +3008,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.rebuild_versions_and_devices(&all_records);
 
         let snapshot = choose_latest_valid_snapshot_for(&snapshot_blobs, &dmk, drive_id.as_ref());
-        if missing_snapshots > 0 || missing_journals > 0 {
+        if missing_snapshots > 0 || missing_journals > 0 || corrupted_journals > 0 {
             self.index_incomplete = true;
         }
         if missing_snapshots > 0 {
@@ -2939,7 +3094,8 @@ impl<T: ChannelTransport> Engine<T> {
                     message_id: m.message_id,
                 })
                 .collect();
-            let report = rebuild_from_captions(&dmk, &drive_id.unwrap_or([0u8; 16]), &scanned);
+            let report =
+                rebuild_from_captions(&dmk, &drive_id.unwrap_or([0u8; 16]), &scanned, now_unix());
             if !report.conflicts.is_empty() {
                 warnings.push(format!(
                     "caption থেকে ফেরাতে {} জায়গায় অমিল",
@@ -3043,7 +3199,7 @@ impl<T: ChannelTransport> Engine<T> {
             let accepted = match sim.apply_journal(env) {
                 Ok(()) => true,
                 Err(c) if matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. }) => {
-                    true
+                    sim.journal_applied(&env.device_id, env.sequence)
                 }
                 Err(c)
                     if matches!(c.kind, td_core::index::ConflictKind::DuplicateSequence)
@@ -3257,10 +3413,12 @@ impl<T: ChannelTransport> Engine<T> {
         // channel থেকে এগিয়ে গিয়ে দুই device দুই রকম দেখত।
         let backup = self.index.clone();
         if let Err(c) = self.index.apply_journal(&env) {
-            // SequenceGap মানে record প্রয়োগ হয়েছে, শুধু
-            // মাঝে আগের counter conflict হয়ে আছে। সেটা
-            // ব্যর্থতা নয়, record channel এ যাবে।
-            if !matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. }) {
+            // SequenceGap সতর্কতা, record প্রয়োগ হয়ে থাকলে
+            // ব্যর্থতা নয়, channel এ যাবে। প্রয়োগ না হলে
+            // আসল conflict টাই ব্যর্থতা।
+            if !(matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. })
+                && self.index.journal_applied(&env.device_id, env.sequence))
+            {
                 self.index = backup;
                 return Err(state_err(&format!("journal conflict: {:?}", c.kind)));
             }
@@ -3431,8 +3589,12 @@ impl<T: ChannelTransport> Engine<T> {
             .files
             .get(&id)
             .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
-        let (base, name) = (file.revision, file.name.clone());
+        let (base, name, source) = (file.revision, file.name.clone(), file.folder);
         self.check_name_available(&folder, &name, Some(&id), None)?;
+        // উৎস আর গন্তব্য দুটোতেই অনুমতি লাগবে: শুধু গন্তব্য
+        // দেখলে allowed folder এ টেনে এনে লুকানো folder এর
+        // file বের করে আনা যেত।
+        self.authorize_self(DeviceAction::Modify, Some(&source), now)?;
         self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileMoved {
@@ -3470,7 +3632,7 @@ impl<T: ChannelTransport> Engine<T> {
         } else {
             validate_name(name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
         }
-        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
+        self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
         self.journal(
             JournalRecord::FolderRenamed {
                 id,
@@ -3495,7 +3657,7 @@ impl<T: ChannelTransport> Engine<T> {
             return Err(state_err("folder আগেই trash এ আছে"));
         }
         let (base, parent) = (folder.revision, folder.parent);
-        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
+        self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
         self.journal(
             JournalRecord::FolderTrashed {
                 id,
@@ -3521,7 +3683,10 @@ impl<T: ChannelTransport> Engine<T> {
             self.check_folder_usable(&parent)?;
             self.check_name_available(&parent, &name, None, Some(&id))?;
         }
-        self.authorize_self(DeviceAction::Modify, parent.as_ref(), now)?;
+        // নিজের folder আর parent দুটোতেই অনুমতি: Recovery
+        // Codes folder হলে parent allowed হলেও নিজের যাচাইয়ে
+        // আটকাবে, আলাদা অনুমতি ছাড়া ফেরানো যাবে না।
+        self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
         self.journal(
             JournalRecord::FolderRestored {
                 id,
@@ -3557,6 +3722,10 @@ impl<T: ChannelTransport> Engine<T> {
             cursor = self.index.folders.get(&current).and_then(|f| f.parent);
         }
         self.check_name_available(&parent, &name, None, Some(&id))?;
+        self.authorize_self(DeviceAction::Modify, Some(&id), now)?;
+        if let Some(source_parent) = folder.parent {
+            self.authorize_self(DeviceAction::Modify, Some(&source_parent), now)?;
+        }
         self.authorize_self(DeviceAction::Modify, Some(&parent), now)?;
         self.journal(
             JournalRecord::FolderMoved {
@@ -3578,7 +3747,14 @@ impl<T: ChannelTransport> Engine<T> {
         data: &[u8],
         now: i64,
     ) -> Result<u64> {
-        self.enqueue_inner(folder, name, Cursor::new(data), now, None)
+        self.enqueue_inner(
+            folder,
+            name,
+            Cursor::new(data),
+            now,
+            None,
+            Some((*blake3::hash(data).as_bytes(), data.len() as u64)),
+        )
     }
 
     /// একই file এর নতুন version তোলা। আগের রূপ version হিসেবে
@@ -3604,6 +3780,7 @@ impl<T: ChannelTransport> Engine<T> {
             Cursor::new(data),
             now,
             Some(current),
+            Some((*blake3::hash(data).as_bytes(), data.len() as u64)),
         )
     }
 
@@ -3623,6 +3800,7 @@ impl<T: ChannelTransport> Engine<T> {
         if current.trashed {
             return Err(state_err("trash এ থাকা file বদলানো যাবে না, আগে restore করুন"));
         }
+        let known = hash_file(path)?;
         let file = std::fs::File::open(path)?;
         self.enqueue_inner(
             current.folder,
@@ -3630,7 +3808,56 @@ impl<T: ChannelTransport> Engine<T> {
             file,
             now,
             Some(current),
+            Some(known),
         )
+    }
+
+    /// Content duplicate/unchanged কিনা। Spool এর আগে hash
+    /// দিয়ে আর পরে manifest দিয়ে, একই নিয়ম দুই জায়গায়।
+    fn check_content_duplicate(
+        &self,
+        folder: FolderId,
+        name: &str,
+        replacing: Option<&FileEntry>,
+        hash: &[u8; 32],
+        len: u64,
+    ) -> Result<()> {
+        if let Some(current) = replacing {
+            if &current.manifest.plaintext_blake3 == hash
+                && current.manifest.total_plaintext_len == len
+            {
+                return Err(EngineError::Unchanged(
+                    "content একই, নতুন version তোলার দরকার নেই".into(),
+                ));
+            }
+        } else {
+            match check_duplicate(&self.index, &folder, name, hash, len) {
+                DuplicateDecision::Proceed => {}
+                DuplicateDecision::AlreadyExists { name: existing, .. } => {
+                    return Err(EngineError::Duplicate(format!(
+                        "একই file আগেই আছে: {existing}, আবার তোলা হলো না"
+                    )));
+                }
+                DuplicateDecision::NameConflict { .. } => {
+                    return Err(EngineError::AlreadyExists(
+                        "একই নামে আলাদা file আছে, নাম বদলে আবার চেষ্টা করুন".into(),
+                    ));
+                }
+            }
+        }
+        // খালি file queue তে থাকলেও আরেকটা খালি file চলবে:
+        // সব খালি file এর hash এক বলে আটকানো যাবে না।
+        if len > 0
+            && self.pending.values().any(|p| {
+                &p.entry.manifest.plaintext_blake3 == hash
+                    && p.entry.manifest.total_plaintext_len == len
+            })
+        {
+            return Err(EngineError::Duplicate(
+                "একই file queue তেই আছে, আবার তোলা হলো না".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn enqueue_inner<R: Read>(
@@ -3640,6 +3867,7 @@ impl<T: ChannelTransport> Engine<T> {
         reader: R,
         now: i64,
         replacing: Option<FileEntry>,
+        known: Option<([u8; 32], u64)>,
     ) -> Result<u64> {
         let dmk = self.require_unlocked()?.clone();
         self.check_folder_usable(&folder)?;
@@ -3667,11 +3895,27 @@ impl<T: ChannelTransport> Engine<T> {
                 "এই file এর upload আগেই queue তে আছে".into(),
             ));
         }
+        // Duplicate/unchanged আগেই ধরা: নইলে প্রতিটা flush
+        // retry পুরো file আবার encrypt করে spool বানাত,
+        // শেষে duplicate বলে ফেলে দিত। Hash জানা থাকলে
+        // spool এর আগেই সিদ্ধান্ত।
+        if let Some((hash, len)) = known {
+            self.check_content_duplicate(folder, name, replacing.as_ref(), &hash, len)?;
+        }
         // Encrypted part গুলো disk এ spool হয়, RAM এ শুধু একটা
         // chunk আর একটা part এর ciphertext থাকে split এর সময়,
         // তারপর সেটাও disk এ। বড় file এ RAM ভরবে না।
         let spool_dir = self.spool_root().join(hex(&random_id()[..8]));
         std::fs::create_dir_all(&spool_dir)?;
+        // Spool folder এর entry ও টেকসই: pending.bin এ এই
+        // path লেখা হবে, power loss এ folder হারালে resume
+        // অর্ধেক part নিয়ে আটকাত।
+        sync_dir(&self.spool_root());
+        // Spool root নিজে নতুন বানানো হলে তার entry parent এ:
+        // parent sync না হলে power loss এ root টাই হারাত।
+        if let Some(parent) = self.spool_root().parent() {
+            sync_dir(parent);
+        }
         let result = self.enqueue_spooled(
             folder,
             name,
@@ -3742,49 +3986,15 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             },
         )?;
-        // Duplicate: একই content আগেই থাকলে আবার তোলা নয়,
-        // একই নামে আলাদা content হলে চুপচাপ overwrite নয়।
-        if let Some(current) = &replacing {
-            if current.manifest.plaintext_blake3 == manifest.plaintext_blake3
-                && current.manifest.total_plaintext_len == manifest.total_plaintext_len
-            {
-                return Err(EngineError::Duplicate(
-                    "content একই, নতুন version তোলার দরকার নেই".into(),
-                ));
-            }
-        } else {
-            match check_duplicate(
-                &self.index,
-                &folder,
-                name,
-                &manifest.plaintext_blake3,
-                manifest.total_plaintext_len,
-            ) {
-                DuplicateDecision::Proceed => {}
-                DuplicateDecision::AlreadyExists { name: existing, .. } => {
-                    return Err(EngineError::Duplicate(format!(
-                        "একই file আগেই আছে: {existing}, আবার তোলা হলো না"
-                    )));
-                }
-                DuplicateDecision::NameConflict { .. } => {
-                    return Err(EngineError::AlreadyExists(
-                        "একই নামে আলাদা file আছে, নাম বদলে আবার চেষ্টা করুন".into(),
-                    ));
-                }
-            }
-        }
-        // খালি file queue তে থাকলেও আরেকটা খালি file চলবে:
-        // সব খালি file এর hash এক বলে আটকানো যাবে না।
-        if manifest.total_plaintext_len > 0
-            && self.pending.values().any(|p| {
-                p.entry.manifest.plaintext_blake3 == manifest.plaintext_blake3
-                    && p.entry.manifest.total_plaintext_len == manifest.total_plaintext_len
-            })
-        {
-            return Err(EngineError::Duplicate(
-                "একই file queue তেই আছে, আবার তোলা হলো না".into(),
-            ));
-        }
+        // Duplicate আবার যাচাই: hash জানা না থাকলে, বা
+        // hash করার পর file বদলে গেলে, এখানেই ধরা পড়বে।
+        self.check_content_duplicate(
+            folder,
+            name,
+            replacing.as_ref(),
+            &manifest.plaintext_blake3,
+            manifest.total_plaintext_len,
+        )?;
         let total_len = manifest.total_plaintext_len;
         let entry = FileEntry {
             id: file_id,
@@ -3813,6 +4023,10 @@ impl<T: ChannelTransport> Engine<T> {
                 path,
             });
         }
+        // Part file গুলো নিজে fsync হয়েছে, এবার spool
+        // folder এর entry গুলোও: pending save এর আগে, নইলে
+        // power loss এ pending থাকত, part file থাকত না।
+        sync_dir(spool_dir);
         let parts_total = parts.len() as u32;
         let job_id = self
             .queue
@@ -3856,8 +4070,9 @@ impl<T: ChannelTransport> Engine<T> {
         if !meta.is_file() {
             return Err(state_err("এটা file নয়"));
         }
+        let known = hash_file(path)?;
         let file = std::fs::File::open(path)?;
-        self.enqueue_inner(folder, name, file, now, None)
+        self.enqueue_inner(folder, name, file, now, None, Some(known))
     }
 
     /// Queue তে থাকা job টা কোন file এর। Mount flush এর পর
@@ -4371,11 +4586,16 @@ impl<T: ChannelTransport> Engine<T> {
 
     /// Trash এর সারি UI র জন্য: (file_id, নাম, কত দিন বাকি)।
     pub fn trash_rows(&self, now: i64) -> Vec<(FileId, String, i64)> {
+        // Lock অবস্থায় বা folder সীমার বাইরের file এর নাম
+        // দেখানো হবে না।
+        if !self.is_unlocked() {
+            return Vec::new();
+        }
         let mut rows: Vec<(FileId, String, i64)> = self
             .index
             .files
             .values()
-            .filter(|f| f.trashed)
+            .filter(|f| f.trashed && self.device_can_access_folder(&f.folder, now))
             .map(|f| {
                 let left = f
                     .trashed_unix
@@ -4408,6 +4628,15 @@ impl<T: ChannelTransport> Engine<T> {
                 candidates.push(*id);
             }
         }
+        // Folder সীমার বাইরের file purge হবে না। Entry নেই
+        // এমন pending purge এর folder জানা নেই, সেটা শুধু
+        // অনিয়ন্ত্রিত মালিক device শেষ করতে পারবে।
+        candidates.retain(|id| match self.index.files.get(id) {
+            Some(file) => self
+                .authorize_self(DeviceAction::Modify, Some(&file.folder), now)
+                .is_ok(),
+            None => self.authorize_owner_self().is_ok(),
+        });
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -4603,7 +4832,16 @@ impl<T: ChannelTransport> Engine<T> {
     /// (file_id, revision, লেখা)।
     pub fn version_rows(&self) -> Vec<(FileId, u64, String)> {
         let mut rows = Vec::new();
-        for file in self.index.files.values() {
+        if !self.is_unlocked() {
+            return rows;
+        }
+        let now = now_unix();
+        for file in self
+            .index
+            .files
+            .values()
+            .filter(|f| self.device_can_access_folder(&f.folder, now))
+        {
             for v in self.versions.versions_of(&file.id) {
                 rows.push((
                     file.id,
@@ -4625,13 +4863,15 @@ impl<T: ChannelTransport> Engine<T> {
     /// বসে, বর্তমান রূপটাও version হয়ে থাকে, ইতিহাস মোছে না।
     pub fn restore_version(&mut self, file_id: FileId, revision: u64, now: i64) -> Result<()> {
         self.require_unlocked()?;
-        self.authorize_self(DeviceAction::Modify, None, now)?;
         let current = self
             .index
             .files
             .get(&file_id)
             .cloned()
             .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
+        // Folder ছাড়া Modify যাচাই সীমাবদ্ধ device কেও
+        // লুকানো folder এর file বদলাতে দিত।
+        self.authorize_self(DeviceAction::Modify, Some(&current.folder), now)?;
         let restored = self
             .versions
             .restore_entry(&current, revision)
@@ -6091,6 +6331,15 @@ mod tests {
             });
             Ok(())
         }
+        fn self_user_id(&mut self) -> Result<Option<i64>> {
+            Ok(Some(42))
+        }
+        fn delete_messages(&mut self, channel_id: i64, ids: &[i64]) -> Result<usize> {
+            let before = self.messages.len();
+            self.messages
+                .retain(|(c, id, _, _)| !(*c == channel_id && ids.contains(id)));
+            Ok(before - self.messages.len())
+        }
         fn scan_channel(&mut self, channel_id: i64) -> Result<Vec<ScannedMessage>> {
             Ok(self
                 .messages
@@ -6282,6 +6531,10 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::decode(&settings.encode()), settings);
+        // "X::" trim করে X হবে না, default T থাকবে।
+        assert_eq!(Settings::decode("drive_letter=X::\n").drive_letter, 'T');
+        assert_eq!(Settings::decode("drive_letter=x:\n").drive_letter, 'X');
+        assert_eq!(Settings::decode("drive_letter=XY\n").drive_letter, 'T');
     }
 
     #[test]
@@ -6312,6 +6565,9 @@ mod tests {
         assert!(admins[0].can_post && !admins[0].can_delete && !admins[0].can_add_admins);
         assert!(admins[1].can_delete && admins[1].can_add_admins);
         assert!(engine.add_admin("  ", AdminPreset::Full).is_err());
+        // "@@user" trim করে ঠিক বানানো হবে না।
+        assert!(engine.add_admin("@@uploader", AdminPreset::Full).is_err());
+        assert!(engine.add_admin("@up loader", AdminPreset::Full).is_err());
     }
 
     #[test]
@@ -6386,6 +6642,126 @@ mod tests {
         fresh.choose_existing_channel(channel).unwrap();
         assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_restricted_device_cannot_do_owner_actions() {
+        let (mut engine, _codes) = setup_engine();
+        let folder = engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        // সীমা বসার আগে root এ version, trash আর লুকানো
+        // folder তৈরি, Photos এও trash candidate।
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "secret.bin", b"v1", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let secret_id = *engine.index.files.keys().next().unwrap();
+        engine
+            .enqueue_replace_upload(secret_id, b"v2", 101)
+            .unwrap();
+        engine.run_queue(101).unwrap();
+        engine
+            .enqueue_upload(folder, "keep.bin", b"keep", 102)
+            .unwrap();
+        engine.run_queue(102).unwrap();
+        let keep_id = engine
+            .index
+            .files
+            .values()
+            .find(|f| f.name == "keep.bin")
+            .unwrap()
+            .id;
+        let hidden = engine.create_folder(ROOT_FOLDER_ID, "Hidden", 103).unwrap();
+        engine.trash_folder(hidden, 104).unwrap();
+        engine.trash_file(secret_id, 105).unwrap();
+        engine.trash_file(keep_id, 105).unwrap();
+        engine.transport().admins.push(AdminRef {
+            user_id: 42,
+            name: "Owner".into(),
+            username: None,
+            creator: true,
+            can_post: true,
+            can_delete: true,
+            can_add_admins: true,
+        });
+        // নিজের device কে একটা folder এ সীমাবদ্ধ করা হলো।
+        engine
+            .devices
+            .devices
+            .get_mut(&engine.device_id)
+            .unwrap()
+            .allowed_folders = Some([folder].into_iter().collect());
+        assert!(engine.add_recovery_code().is_err());
+        assert!(engine.add_admin("uploader", AdminPreset::Full).is_err());
+        assert!(engine.reset_device_identity(200).is_err());
+        // অন্য device নিয়ন্ত্রণ আর নিজের সীমা তোলা নয়,
+        // নিজেকে আটকানো চলবে (এখানে pause করে দেখা নয়,
+        // তাতে বাকি যাচাই আটকাত)।
+        engine.devices.register([9; 16], "Other".into(), 200);
+        engine.selected_device = Some([9; 16]);
+        assert!(engine.device_control("block").is_err());
+        engine.selected_device = Some(engine.device_id);
+        assert!(engine.device_control("read-only-off").is_err());
+        // Trash/version সারিতে শুধু allowed folder।
+        let trash = engine.trash_rows(200);
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].1, "keep.bin");
+        assert!(engine.version_rows().is_empty());
+        assert!(engine.restore_version(secret_id, 1, 200).is_err());
+        assert!(engine.restore_folder(hidden, 200).is_err());
+        // Purge শুধু allowed folder এর candidate, root এরটা
+        // trash এই থেকে যাবে।
+        let purged = engine.purge_trash(105 + 31 * 86_400, true).unwrap();
+        assert_eq!(purged, 1);
+        assert!(engine.index.files.contains_key(&secret_id));
+        assert!(!engine.index.files.contains_key(&keep_id));
+        assert!(engine
+            .change_passphrase(
+                "river lantern mango bridge cloud",
+                "ocean velvet harbor meadow stone",
+            )
+            .is_err());
+        assert!(engine.reveal_passphrase().is_none());
+        // সীমা তুললে মালিকের কাজ আবার চলে।
+        engine
+            .devices
+            .devices
+            .get_mut(&engine.device_id)
+            .unwrap()
+            .allowed_folders = None;
+        assert!(engine.add_recovery_code().is_ok());
+    }
+
+    #[test]
+    fn folder_rename_trash_restore_need_own_and_parent() {
+        let (mut engine, _codes) = setup_engine();
+        let parent = engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        let child = engine.create_folder(parent, "Child", 101).unwrap();
+        let trashed = engine.create_folder(parent, "Old", 102).unwrap();
+        engine.trash_folder(trashed, 103).unwrap();
+        let set_allowed = |engine: &mut Engine<FakeTransport>, folders: &[FolderId]| {
+            engine
+                .devices
+                .devices
+                .get_mut(&engine.device_id)
+                .unwrap()
+                .allowed_folders = Some(folders.iter().copied().collect());
+        };
+        // Parent allowed, নিজের folder নয়: rename/trash/
+        // restore তিনটাই আটকাবে।
+        set_allowed(&mut engine, &[parent]);
+        assert!(engine.rename_folder(child, "Kid", 200).is_err());
+        assert!(engine.trash_folder(child, 200).is_err());
+        assert!(engine.restore_folder(trashed, 200).is_err());
+        // নিজের folder allowed, parent নয়: তাও আটকাবে।
+        set_allowed(&mut engine, &[child, trashed]);
+        assert!(engine.rename_folder(child, "Kid", 200).is_err());
+        assert!(engine.trash_folder(child, 200).is_err());
+        assert!(engine.restore_folder(trashed, 200).is_err());
+        // দুটোই allowed হলে তিনটাই চলবে।
+        set_allowed(&mut engine, &[parent, child, trashed]);
+        engine.rename_folder(child, "Kid", 200).unwrap();
+        engine.trash_folder(child, 201).unwrap();
+        engine.restore_folder(trashed, 202).unwrap();
     }
 
     #[test]
@@ -6495,6 +6871,35 @@ mod tests {
         assert_eq!(fresh.download_file(file_id, 1_700_000_200).unwrap(), data);
         assert!(fresh.transport().messages.len() > before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forged_journal_junk_warns_corrupted_journal_blocks_writes() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        // Magic ছাড়া ভুয়া journal blob: সতর্কতা, লেখা চলবে।
+        engine
+            .transport()
+            .post_record(channel_id, "journal", b"not a journal at all, forged junk")
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete);
+        engine
+            .create_folder(ROOT_FOLDER_ID, "StillWritable", 100)
+            .unwrap();
+        // আসল magic সহ নষ্ট blob: আসল record হতে পারে,
+        // অসম্পূর্ণ তালিকার ওপর লেখা বন্ধ।
+        let mut corrupted = b"TDJRNL02".to_vec();
+        corrupted.extend_from_slice(&[7u8; 64]);
+        engine
+            .transport()
+            .post_record(channel_id, "journal", &corrupted)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.index_incomplete);
+        assert!(engine
+            .create_folder(ROOT_FOLDER_ID, "Blocked", 101)
+            .is_err());
     }
 
     #[test]
@@ -6684,7 +7089,15 @@ mod tests {
         assert!(engine
             .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", now)
             .is_err());
-        engine.device_control("read-only-off").unwrap();
+        // Read-only device নিজের সীমা নিজে তুলতে পারবে না।
+        assert!(engine.device_control("read-only-off").is_err());
+        // অন্য মালিক device তুলেছে ধরে সরাসরি বদল।
+        engine
+            .devices
+            .devices
+            .get_mut(&engine.device_id)
+            .unwrap()
+            .read_only = false;
         assert!(engine
             .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", now)
             .is_ok());

@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use slint::ComponentHandle;
 use td_app::engine::{
-    ensure_state_dir, format_bytes, now_unix, state_dir, AdminPreset, AdminRef, ChannelRef,
-    ChannelTransport, Engine, EngineError, KeyringSessionStore, LoginStep, QueueStep, Result,
-    ScannedMessage, Settings, SetupState, UnavailableTransport,
+    ensure_state_dir, format_bytes, now_unix, state_dir, sync_dir, AdminPreset, AdminRef,
+    ChannelRef, ChannelTransport, Engine, EngineError, KeyringSessionStore, LoginStep, QueueStep,
+    Result, ScannedMessage, Settings, SetupState, UnavailableTransport,
 };
 use td_app::telegram::{GrammersTransport, RateLimits, TelegramConfig};
 use td_core::activity::ActivityFilter;
@@ -774,6 +774,9 @@ fn clear_plaintext(dir: &std::path::Path) {
     sweep_staging(&dir.join("mount-staging"));
     sweep_download_spool(&dir.join("pending-spool"));
     let _ = std::fs::remove_file(dir.join("activity.log"));
+    // মোছা টেকসই: power loss এ plaintext entry ফিরে
+    // আসা চলবে না।
+    sync_dir(dir);
 }
 
 /// Mount staging এর পড়ে থাকা stage-* plaintext মোছা।
@@ -786,6 +789,7 @@ fn sweep_staging(dir: &std::path::Path) {
             }
         }
     }
+    sync_dir(dir);
 }
 
 /// Download spool এর পড়ে থাকা download-* file মোছা। Upload
@@ -802,9 +806,29 @@ fn sweep_download_spool(dir: &std::path::Path) {
             }
         }
     }
+    sync_dir(dir);
 }
 
 fn main() -> std::result::Result<(), slint::PlatformError> {
+    // Uninstaller original user হিসেবে ডাকে: per-user HKCU
+    // icon/label (backup ফিরিয়ে) আর autostart entry মোছা,
+    // তারপর বেরিয়ে যাওয়া। Elevated uninstaller এর HKCU
+    // অন্য admin এর হতে পারত বলে installer নিজে ছোঁয় না।
+    if std::env::args().any(|a| a == "--uninstall-cleanup") {
+        #[cfg(windows)]
+        {
+            use td_app::install::{DriveIconControl, DriveStateStore};
+            let mut store = td_app::install::SystemDriveStateStore;
+            let letter = store.read_letter().unwrap_or('T');
+            let mut icon = td_app::install::SystemDriveIconControl;
+            let _ = icon.clear_drive_icon(letter);
+            if letter != 'T' {
+                let _ = icon.clear_drive_icon('T');
+            }
+            set_autostart(false);
+        }
+        return Ok(());
+    }
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }

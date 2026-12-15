@@ -545,23 +545,43 @@ mod dpapi {
 /// Plaintext ও থাকলে সেটাই জীবন্ত (crash এর পরের অবস্থা),
 /// মোড়ানোটা পুরনো বলে ফেলা হয়।
 #[cfg(windows)]
+fn write_session_part(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = session_sidecar_path(path, ".tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn unwrap_session_file(session_path: &std::path::Path) -> Result<()> {
     let wrapped = session_wrapped_path(session_path);
     if !wrapped.exists() {
         return Ok(());
     }
-    if session_path.exists() {
-        let _ = std::fs::remove_file(&wrapped);
-        return Ok(());
-    }
+    // মোড়ানো copy থাকলে সেটাই authoritative: plaintext ও
+    // থাকলে সেটা wrap/unwrap এর মাঝপথে crash এর অর্ধেক
+    // জোড়া হতে পারে (main নতুন, WAL পুরনো)। মোড়ানো
+    // জোড়াটা আবার পুরো বসিয়ে তবেই wrapped মোছা হয়,
+    // crash হলে পরের বার আবার একই কাজ হবে।
     let protected = std::fs::read(&wrapped)?;
     let bundle = dpapi::unprotect(&protected)
         .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে খোলা যায়নি".into()))?;
     let (main, wal) = decode_session_bundle(&bundle)
         .ok_or_else(|| TelegramError::Config("মোড়ানো session নষ্ট".into()))?;
-    std::fs::write(session_path, &main)?;
-    if !wal.is_empty() {
-        std::fs::write(session_sidecar_path(session_path, "-wal"), &wal)?;
+    write_session_part(session_path, &main)?;
+    let wal_path = session_sidecar_path(session_path, "-wal");
+    if wal.is_empty() {
+        let _ = std::fs::remove_file(&wal_path);
+    } else {
+        write_session_part(&wal_path, &wal)?;
     }
     let _ = std::fs::remove_file(session_sidecar_path(session_path, "-shm"));
     std::fs::remove_file(&wrapped)?;
@@ -575,12 +595,25 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     if !session_path.exists() {
         return Ok(());
     }
-    // WAL আগে ও পরে পড়া: মাঝে checkpoint হলে main এ নতুন
-    // data, wal ছোট/মোছা। পরে wal থাকলে সেটাই নতুন, না
-    // থাকলে checkpoint হয়ে main এই আছে ধরা হয়।
-    let _wal_before = std::fs::read(session_sidecar_path(session_path, "-wal")).unwrap_or_default();
-    let main = std::fs::read(session_path)?;
-    let wal = std::fs::read(session_sidecar_path(session_path, "-wal")).unwrap_or_default();
+    // Main+WAL একই মুহূর্তের জোড়া হতে হবে। Main পড়ার
+    // মাঝে checkpoint হলে WAL ছোট/মোছা হয়ে যেত, পুরনো
+    // main এর সাথে খালি WAL বাঁধলে checkpoint হওয়া
+    // transaction হারাত। WAL আগে-পরে একই থাকলেই জোড়া
+    // স্থির; বদলালে আবার পড়া, বারবার বদলালে wrap নয়
+    // (plaintext যেমন আছে থাকবে, error ফেরে)।
+    let wal_path = session_sidecar_path(session_path, "-wal");
+    let mut pair = None;
+    for _ in 0..8 {
+        let wal_before = std::fs::read(&wal_path).unwrap_or_default();
+        let main = std::fs::read(session_path)?;
+        let wal_after = std::fs::read(&wal_path).unwrap_or_default();
+        if wal_before == wal_after {
+            pair = Some((main, wal_after));
+            break;
+        }
+    }
+    let (main, wal) =
+        pair.ok_or_else(|| TelegramError::Config("session এখনো লেখা হচ্ছে, মোড়ানো যায়নি".into()))?;
     let bundle = encode_session_bundle(&main, &wal);
     let protected = dpapi::protect(&bundle)
         .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে মোড়ানো যায়নি".into()))?;
@@ -1134,7 +1167,10 @@ impl TelegramAdapter {
         let mut out = Vec::new();
         while let Some(message) = iter.next().await? {
             let text = message.text();
-            if !text.is_empty() {
+            // শুধু Tele Stash caption: channel এর অন্য লম্বা
+            // message text জমিয়ে RAM ভরবে না। Part caption
+            // সীমা 1024 character, record caption ছোট।
+            if text.len() <= 8192 && (text.starts_with("TD1.") || text.starts_with("TDREC1:")) {
                 out.push((
                     MessageRef {
                         channel_id: channel.bare_id,
@@ -1582,34 +1618,78 @@ impl ChannelTransport for GrammersTransport {
             descriptor_ids.into_iter().take(256).collect();
         let keep_snapshots: std::collections::HashSet<i64> =
             snapshot_ids.into_iter().take(32).collect();
-        let mut out = Vec::new();
-        for (message, caption) in captions {
-            let cap = if caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
+        // Per-record cap এর পাশাপাশি মোট budget: ভুয়া
+        // journal/snapshot বন্যা বসালে প্রতিটা cap এর ভিতরে
+        // থাকলেও মোট RAM অনির্দিষ্ট হতো। নতুন থেকে নামানো
+        // হয় যাতে budget শেষ হলে পুরনোটাই বাদ পড়ে, আর
+        // বাদ পড়া record document=None হয়ে engine কে
+        // index_incomplete জানায় (চুপচাপ এগোনো নয়)।
+        // অজানা TDREC ধরন নামানোই হয় না, engine ওগুলো
+        // ব্যবহার করে না।
+        let mut snapshot_budget: u64 = 96 * 1024 * 1024;
+        let mut journal_budget: u64 = 64 * 1024 * 1024;
+        let mut documents: std::collections::HashMap<i64, Option<Vec<u8>>> =
+            std::collections::HashMap::new();
+        for (message, caption) in captions.iter().rev() {
+            let (cap, budget) = if caption == &format!("{RECORD_CAPTION_PREFIX}descriptor") {
                 if !keep_descriptors.contains(&message.message_id) {
                     continue;
                 }
-                // আসল descriptor কয়েক KB এর বেশি নয়।
-                Some(32 * 1024u64)
-            } else if caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
+                (Some(32 * 1024u64), None)
+            } else if caption == &format!("{RECORD_CAPTION_PREFIX}snapshot") {
                 if !keep_snapshots.contains(&message.message_id) {
                     continue;
                 }
-                Some(64 * 1024 * 1024)
-            } else if caption == format!("{RECORD_CAPTION_PREFIX}journal") {
-                Some(16 * 1024 * 1024)
-            } else if caption.starts_with(RECORD_CAPTION_PREFIX) {
-                Some(1024 * 1024)
+                (Some(64 * 1024 * 1024), Some(&mut snapshot_budget))
+            } else if caption == &format!("{RECORD_CAPTION_PREFIX}journal") {
+                (Some(16 * 1024 * 1024), Some(&mut journal_budget))
             } else {
-                None
+                (None, None)
             };
             let document = match cap {
-                Some(cap) => self.download_capped(channel_id, message.message_id, cap),
+                Some(cap) => {
+                    let allowed = match &budget {
+                        Some(remaining) => cap.min(**remaining),
+                        None => cap,
+                    };
+                    if allowed == 0 {
+                        None
+                    } else {
+                        let downloaded =
+                            self.download_capped(channel_id, message.message_id, allowed);
+                        if let Some(remaining) = budget {
+                            // ব্যর্থ/বড় download ও budget খরচ
+                            // ধরা হয়, নইলে অসংখ্য বড় ভুয়া
+                            // record নামানোর চেষ্টাতেই সময় যেত।
+                            let spent = downloaded
+                                .as_ref()
+                                .map(|d| d.len() as u64)
+                                .unwrap_or(allowed);
+                            *remaining = remaining.saturating_sub(spent);
+                        }
+                        downloaded
+                    }
+                }
                 None => None,
             };
+            documents.insert(message.message_id, document);
+        }
+        let mut out = Vec::new();
+        for (message, caption) in captions {
+            if caption == format!("{RECORD_CAPTION_PREFIX}descriptor")
+                && !keep_descriptors.contains(&message.message_id)
+            {
+                continue;
+            }
+            if caption == format!("{RECORD_CAPTION_PREFIX}snapshot")
+                && !keep_snapshots.contains(&message.message_id)
+            {
+                continue;
+            }
             out.push(ScannedMessage {
                 message_id: message.message_id,
                 caption,
-                document,
+                document: documents.remove(&message.message_id).flatten(),
             });
         }
         Ok(out)
