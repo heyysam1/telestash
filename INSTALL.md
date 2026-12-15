@@ -43,13 +43,33 @@ build artifact.
 ## Linux
 
 Planned: AppImage or .deb package. The drive mounts as a
-folder, for example `~/TeleStash`, using FUSE, which most
-Linux systems already have. Remove it from Settings, **Remove
-drive**, or uninstall the package. Packaging is not done yet;
-the FUSE mount layer is written and unit-tested, real-mount
-testing on a normal Linux PC is still pending.
+folder, `~/TeleStash`, using FUSE, which most Linux systems
+already have, while the app is running. Remove it from
+Settings, **Remove drive**, or uninstall the package.
+Packaging is not done yet; real-mount testing on a normal
+Linux PC is still pending.
 
 ## Mac
 
-Planned later. It will need macFUSE and a recent macOS.
-Not tested yet.
+No drive letter on a Mac: Tele Stash mounts as a folder,
+`~/TeleStash`, and works like a drive inside it while the app
+is running. Quitting the app unmounts the folder; locking it
+leaves only a notice file inside. Remove or add it back from
+Settings, **Remove drive**. If `~/TeleStash` already holds
+your own files, the app refuses to mount over them; move them
+first.
+
+1. Install [macFUSE](https://macfuse.github.io/) and a recent
+   macOS. The first time, allow macFUSE in System Settings,
+   General, Login Items & Extensions, File System Extensions.
+2. Get the app: CI builds an unsigned macOS binary
+   (`telestash-macos-binaries` artifact), or build from source
+   with `cargo build --release -p td-app` in `app/` after
+   installing macFUSE and pkgconf
+   (`brew install --cask macfuse`, `brew install pkgconf`).
+3. The build is not signed with a paid Apple certificate, so
+   the first launch may need right-click, Open, or System
+   Settings, Privacy & Security, Open Anyway. There is no
+   `.app` bundle or installer yet.
+
+Not tested on a real Mac yet.

@@ -35,7 +35,7 @@ Start now: explain the project briefly, then ask my operating system.
 ```
 
 
-Tele Stash adds a new drive to your file manager, beside your SSD and HDD drives: **Tele Stash (T:)** in Windows File Explorer, and a mounted folder on Linux. Your files live in your own private Telegram channel.
+Tele Stash adds a new drive to your file manager, beside your SSD and HDD drives: **Tele Stash (T:)** in Windows File Explorer, and a mounted folder on Linux and Mac. Your files live in your own private Telegram channel.
 
 Copy a file into the drive and it is encrypted on your PC first, then uploaded to your own private channel. Telegram only ever receives encrypted data. Open the file again and it is downloaded and decrypted on your PC.
 
@@ -65,6 +65,8 @@ Copy a file into the drive and it is encrypted on your PC first, then uploaded t
 See [INSTALL.md](INSTALL.md) for installation and building from source.
 
 Setup is simple: install the app, sign in with your Telegram account, create or choose a private channel, set a passphrase, and write down your recovery codes on paper. The drive then appears in your file manager.
+
+On a Mac there is no drive letter: Tele Stash appears as a folder, `~/TeleStash`, and works like a drive inside it. Install [macFUSE](https://macfuse.github.io/) first, and the first time, allow it in System Settings, General, Login Items & Extensions, File System Extensions. The Mac build is not signed with a paid Apple certificate, so the first launch may also need right-click, Open. See [INSTALL.md](INSTALL.md).
 
 To remove the drive, use **Remove drive** in Settings. Uninstalling removes the drive and the background service completely. Your files in the Telegram channel are never touched by removing or uninstalling.
 
