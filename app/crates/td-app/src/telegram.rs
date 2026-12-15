@@ -1623,13 +1623,12 @@ impl ChannelTransport for GrammersTransport {
         &mut self,
         channel_id: i64,
         message_ids: &[i64],
-    ) -> std::result::Result<(), EngineError> {
+    ) -> std::result::Result<usize, EngineError> {
         let channel = self.channel(channel_id)?;
         map_err(
             self.runtime
                 .block_on(self.adapter.delete_messages(&channel, message_ids)),
-        )?;
-        Ok(())
+        )
     }
 }
 
