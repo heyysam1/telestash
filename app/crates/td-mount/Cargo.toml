@@ -28,7 +28,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
+[features]
+# Mac code অন্য system থেকে compile-check করার জন্য: আসল mount
+# হয় না, কিন্তু fuse.rs এর macOS পথটা যাচাই হয়। Release build
+# এ এই feature কখনো নয়।
+macos-no-mount = ["fuser/macos-no-mount"]
+
 [target.'cfg(unix)'.dependencies]
-# MIT, compatible with GPL-3.0. No libfuse feature: talks to
-# /dev/fuse directly, no libfuse3-dev needed to build.
+# MIT, compatible with GPL-3.0. Linux এ libfuse feature ছাড়া
+# /dev/fuse দিয়ে সরাসরি কথা বলে, libfuse3-dev লাগে না।
+# Mac এ fuser macFUSE এর libfuse দিয়ে mount করে, তাই Mac এ
+# build আর চালানো দুটোতেই macFUSE install থাকা লাগবে।
 fuser = "0.18"
+libc = "0.2"
