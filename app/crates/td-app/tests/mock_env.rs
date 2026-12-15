@@ -1030,7 +1030,11 @@ fn device_pause_readonly_block_revoke_cycle() {
         .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", NOW)
         .is_err());
     assert!(engine.download_file(file_id, NOW).is_err());
-    engine.device_control("resume").unwrap();
+    // Paused device নিজের pause নিজে তুলতে পারবে না।
+    assert!(engine.device_control("resume").is_err());
+    // অন্য মালিক device resume করেছে ধরে সরাসরি বদল।
+    let self_id = engine.device_id();
+    assert!(engine.devices.resume(&self_id));
     assert!(engine.download_file(file_id, NOW).is_ok());
     // Read-only: download চলে, upload/rename/trash আটকায়।
     engine.device_control("read-only-on").unwrap();
@@ -1040,7 +1044,8 @@ fn device_pause_readonly_block_revoke_cycle() {
         .is_err());
     assert!(engine.rename_file(file_id, "z.bin", NOW).is_err());
     assert!(engine.trash_file(file_id, NOW).is_err());
-    engine.device_control("read-only-off").unwrap();
+    assert!(engine.device_control("read-only-off").is_err());
+    engine.devices.devices.get_mut(&self_id).unwrap().read_only = false;
     // অজানা নিয়ন্ত্রণ error।
     assert!(engine.device_control("explode").is_err());
     // Revoke: সঙ্গে সঙ্গে lock, passphrase দিয়ে ফিরলে আবার চলে।
