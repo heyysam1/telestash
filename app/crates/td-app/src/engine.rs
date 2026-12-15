@@ -2343,7 +2343,7 @@ impl<T: ChannelTransport> Engine<T> {
                 return Err(state_err(&format!("journal conflict: {:?}", c.kind)));
             }
         }
-        let blob = seal_journal_batch(&dmk, &[env.clone()]);
+        let blob = seal_journal_batch(&dmk, std::slice::from_ref(&env));
         if let Err(e) = self.transport.post_record(channel.id, "journal", &blob) {
             self.index = backup;
             // Counter টা পোড়ানো থাকল: post ব্যর্থ দেখালেও
