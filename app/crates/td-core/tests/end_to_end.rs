@@ -167,6 +167,7 @@ impl Client {
             sequence: self.sequence,
             device_id: DEVICE_ID,
             timestamp_unix: 1_700_000_000 + self.sequence as i64,
+            lamport: self.sequence,
             record,
         };
         self.index
@@ -353,6 +354,7 @@ fn full_journey_setup_upload_wipe_recover_download() {
         sequence: client.sequence + 1,
         device_id: [2u8; 16],
         timestamp_unix: 1_700_000_400,
+        lamport: client.sequence + 1,
         record: JournalRecord::FileRenamed {
             id: big_id,
             name: "other-device.mp4".to_string(),
@@ -383,9 +385,9 @@ fn full_journey_setup_upload_wipe_recover_download() {
     let snapshot = choose_latest_valid_snapshot(&snapshot_blobs, &dmk).expect("snapshot");
     let mut index = snapshot.index;
     let mut later_records = Vec::new();
-    for blob in channel.blobs_with_magic(b"TDJRNL01") {
+    for blob in channel.blobs_with_magic(b"TDJRNL02") {
         for env in open_journal_batch(&dmk, &blob).unwrap() {
-            if env.sequence > snapshot.journal_sequence {
+            if !index.journal_applied(&env.device_id, env.sequence) {
                 later_records.push(env);
             }
         }
