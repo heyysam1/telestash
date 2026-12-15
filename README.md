@@ -57,7 +57,7 @@ Copy a file into the drive and it is encrypted on your PC first, then uploaded t
 - **Recovery codes:** forget your passphrase and a recovery code gets you back in. You get a list to write on paper, so losing one still leaves the others.
 - **Light and automatic:** built in Rust as a small tray app using very little memory, and large files are split, checked and rejoined for you.
 - **Trash, versions and queue:** deleted files stay recoverable for 30 days, previous versions can be restored, and uploads can be paused, resumed, and restart on their own if your internet drops.
-- **Devices and limits:** use the same drive on several devices, revoke or block any device, set per-device upload, download and speed limits, and see storage and activity in the app.
+- **Devices and limits:** use the same drive on several devices, revoke or block any device, set per-device upload, download and speed limits, and see storage and activity in the app. Revoke and block are enforced by the app when that device next syncs: they stop an honest Tele Stash client, but they are not cryptographic removal. A device that already has the drive key and a copy of the channel data keeps that copy; for a lost or untrusted device, also change the passphrase and treat already-downloaded files as exposed.
 - **Auto sync (upcoming, not released yet):** choose one folder and new or changed files in it will upload to your drive by themselves.
 
 ## Install and use
