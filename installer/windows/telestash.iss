@@ -549,6 +549,32 @@ begin
   end;
 end;
 
+{ StateDir registry value is writable by authenticated users,
+  so the elevated uninstaller only deletes the exact shape
+  X:\Users\<one name>\.telegram-drive, nothing else. }
+function ValidStateDir(S: String): Boolean;
+var
+  Rest: String;
+  P: Integer;
+  Name: String;
+begin
+  Result := False;
+  if Length(S) < 24 then Exit;
+  if not (((S[1] >= 'A') and (S[1] <= 'Z')) or
+          ((S[1] >= 'a') and (S[1] <= 'z'))) then Exit;
+  if (S[2] <> ':') or (S[3] <> '\') then Exit;
+  if Pos('/', S) > 0 then Exit;
+  if LowerCase(Copy(S, 4, 6)) <> 'users\' then Exit;
+  if Copy(S, Length(S) - 15, 16) <> '\.telegram-drive' then Exit;
+  Rest := Copy(S, 10, Length(S) - 25);
+  P := Pos('\', Rest);
+  if P > 0 then Exit;
+  Name := Rest;
+  if (Name = '') or (Name = '.') or (Name = '..') then Exit;
+  if (Name[Length(Name)] = ' ') or (Name[Length(Name)] = '.') then Exit;
+  Result := True;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CacheDir: String;
@@ -594,19 +620,23 @@ begin
         the cache inside it. Ask about each, delete neither
         silently. Channel data in Telegram is never touched. }
       StateDir := RecordedStateDir;
-      { Only ever delete a folder that is plainly ours. }
-      if (StateDir = '') or
-         (Copy(StateDir, Length(StateDir) - 15, 16) <> '\.telegram-drive') then
+      { Only ever delete a folder that is plainly ours: exact
+        profile shape, and our own marker files inside. }
+      if not ValidStateDir(StateDir) then
         StateDir := ExpandConstant('{userprofile}\.telegram-drive');
+      if not (FileExists(StateDir + '\settings.txt') or
+              FileExists(StateDir + '\channel.txt') or
+              FileExists(StateDir + '\device-id.txt')) then
+        StateDir := '';
       CacheDir := StateDir + '\cache';
-      if DirExists(CacheDir) then
+      if (StateDir <> '') and DirExists(CacheDir) then
       begin
         if MsgBox('Delete the local cache on this PC?' + #13#10 +
                   'Your files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
           DelTree(CacheDir, True, True, True);
       end;
-      if DirExists(StateDir) then
+      if (StateDir <> '') and DirExists(StateDir) then
       begin
         if MsgBox('Also delete local sign-in, settings and unfinished uploads?' + #13#10 + 'You will need your passphrase or a recovery code ' +
                   'to open the drive again. Files in Telegram are not touched.',
