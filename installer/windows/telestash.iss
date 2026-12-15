@@ -48,7 +48,9 @@ DefaultDirName={autopf}\Tele Stash
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
-DisableDirPage=no
+DisableDirPage=yes
+; Service runs as LocalSystem: install folder must not be
+; user-writable, so the folder page is fixed to Program Files.
 DisableReadyPage=no
 DisableFinishedPage=no
 OutputBaseFilename=TeleStashSetup
@@ -551,6 +553,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CacheDir: String;
   StateDir: String;
+  RecordedStateDir: String;
   Letter: String;
 begin
   if CurUninstallStep = usUninstall then
@@ -573,6 +576,12 @@ begin
       ClearDriveIcon('T');
     { Drive state and the per-user autostart entry the app may
       have written; the HKLM Run entry goes via uninsdeletevalue. }
+    { State folder of the user who ran the app, recorded by the
+      app itself. {userprofile} here can be an admin profile
+      when uninstall is elevated, which is the wrong folder. }
+    if not RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash',
+        'StateDir', RecordedStateDir) then
+      RecordedStateDir := '';
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
     RegDeleteValue(HKCU,
       'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
@@ -584,7 +593,11 @@ begin
       { Local state lives in %USERPROFILE%\.telegram-drive and
         the cache inside it. Ask about each, delete neither
         silently. Channel data in Telegram is never touched. }
-      StateDir := ExpandConstant('{userprofile}\.telegram-drive');
+      StateDir := RecordedStateDir;
+      { Only ever delete a folder that is plainly ours. }
+      if (StateDir = '') or
+         (Copy(StateDir, Length(StateDir) - 15, 16) <> '\.telegram-drive') then
+        StateDir := ExpandConstant('{userprofile}\.telegram-drive');
       CacheDir := StateDir + '\cache';
       if DirExists(CacheDir) then
       begin
