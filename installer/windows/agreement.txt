@@ -16,6 +16,12 @@ only ever receives encrypted data; your file contents, file names
 and folder names are not readable by Telegram. Telegram can still
 see encrypted file sizes, file counts and timing.
 
+
+The app sends no data to the developers: no analytics, no
+crash reports, no telemetry. The only network connection it
+makes is to Telegram, with your own account. A problem report
+is sent only if you choose to send one from Settings.
+
 You can remove the drive at any time from Settings inside the app.
 Uninstalling removes the drive and the background service
 completely. Removing or uninstalling never deletes the files in

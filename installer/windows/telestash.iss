@@ -116,6 +116,13 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; and a plain value entry here would overwrite on upgrade.)
 ; Uninstall deletes the whole key in CurUninstallStepChanged.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: users-modify; Flags: uninsdeletekey
+; Drive owner SID lives here (service writes it on first claim).
+; No users-modify grant on purpose: default ACL means only
+; SYSTEM/Administrators can change the owner, so another
+; signed-in user cannot take over the drive by rewriting it.
+; Preserved on upgrade (no value written here), deleted on
+; uninstall with the key.
+Root: HKLM; Subkey: "SOFTWARE\TeleStashService"; ValueType: none; Flags: uninsdeletekey
 ; No HKLM DriveIcons grant: the icon/label live under the
 ; per-user HKCU DriveIcons key (Explorer reads it), so no
 ; signed-in user gets modify rights over every drive's icon.
