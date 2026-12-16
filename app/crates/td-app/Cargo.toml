@@ -26,6 +26,9 @@ grammers-client = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs", "net", "io-util"] }
 getrandom.workspace = true
+# System local timezone offset (DST সহ), দিন/মাসের সীমানার জন্য।
+# Slint এর ভিতর দিয়ে এমনিতেই dependency tree তে আছে।
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 blake3.workspace = true
 zeroize.workspace = true
 
