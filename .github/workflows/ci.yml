@@ -9,20 +9,27 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   linux-test:
     name: Linux test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: System libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev cmake nasm \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app
       - name: Format and clippy
@@ -38,7 +45,9 @@ jobs:
     name: macOS build and test
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: macFUSE
         # Folder mount runs through macFUSE; fuser's build script
         # probes it with pkg-config, so it must be installed first.
@@ -51,8 +60,10 @@ jobs:
             export PKG_CONFIG_PATH="/Library/Filesystems/macfuse.fs/Contents/Resources/pkgconfig:/usr/local/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:$PKG_CONFIG_PATH"
           echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
           pkg-config --modversion fuse
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app
       - name: Format and clippy
@@ -67,7 +78,7 @@ jobs:
         working-directory: app
         run: cargo build --release --locked -p td-app
       - name: Upload macOS binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: telestash-macos-binaries
           path: app/target/release/td-app
@@ -78,9 +89,13 @@ jobs:
     name: Windows build, test and installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app
       # This is the first real Windows compile: it catches WinFsp,
@@ -200,7 +215,9 @@ jobs:
             "(A;;CCLCSWRPWPLORC;;;IU)",
             "failureflag {#ServiceName} 1",
             "runasoriginaluser",
-            "--autostart"
+            "--autostart",
+            "--uninstall-delete-cache",
+            "--uninstall-delete-state"
           )) {
             if ($script -notmatch [regex]::Escape($phrase)) {
               throw "Installer drive state/icon code missing: $phrase"
@@ -208,6 +225,12 @@ jobs:
           }
           if ($script -match [regex]::Escape('DriveIcons\T\DefaultIcon')) {
             throw "Installer still hard-codes the drive icon on T:"
+          }
+          # Elevated uninstaller must never delete the user's
+          # state tree itself (junction-swap race); the app
+          # deletes as the original user instead.
+          if ($script -match "DelTree") {
+            throw "Installer deletes user state elevated again"
           }
           if ($script -match "createvalueifnotexists") {
             throw "Installer uses createvalueifnotexists, which CI's Inno Setup does not recognise"
@@ -299,13 +322,13 @@ jobs:
           if ($size -le 0) { throw "Installer is empty: $setup" }
           Write-Host "Installer built: $setup ($size bytes)"
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: TeleStashSetup
           path: installer/windows/Output/TeleStashSetup.exe
           if-no-files-found: error
       - name: Upload binaries artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: telestash-windows-binaries
           path: |
