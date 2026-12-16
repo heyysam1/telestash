@@ -171,22 +171,46 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// সব staged plaintext ফেলে দেওয়া (lock/quit)। সম্পাদনা
     /// queue তে না গিয়ে থাকলে সেটা হারাবে, কিন্তু lock এর
     /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ।
-    pub fn clear_staged(&mut self) {
-        for (_, staged) in self.staged.drain() {
-            let _ = std::fs::remove_file(&staged.path);
-        }
-        // Map এ নেই এমন stage-* file ও (আগের crash এর) যাবে।
-        if let Ok(entries) = std::fs::read_dir(&self.staging_dir) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("stage-") {
-                    let _ = std::fs::remove_file(entry.path());
+    pub fn clear_staged(&mut self) -> std::io::Result<()> {
+        // ব্যর্থতা ফেরত যায়: lock এর পর plaintext পড়ে
+        // থাকলে caller user কে জানাবে, নীরব সফল নয়।
+        // সবগুলো মোছার চেষ্টা হয়, প্রথম error টা থাকে।
+        let mut first_error: Option<std::io::Error> = None;
+        let mut note = |result: std::io::Result<()>| {
+            if let Err(e) = result {
+                if e.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                    first_error = Some(e);
                 }
             }
+        };
+        for (_, staged) in self.staged.drain() {
+            note(std::fs::remove_file(&staged.path));
+        }
+        // Map এ নেই এমন stage-* file ও (আগের crash এর) যাবে।
+        match std::fs::read_dir(&self.staging_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            if entry.file_name().to_string_lossy().starts_with("stage-") {
+                                note(std::fs::remove_file(entry.path()));
+                            }
+                        }
+                        Err(e) => note(Err(e)),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => note(Err(e)),
         }
         // মোছা টেকসই: folder fsync না হলে power loss এ
         // staged plaintext entry ফিরে আসতে পারত, lock এর
         // পরিষ্কার তখন কাগজেই থাকত।
-        sync_dir(&self.staging_dir);
+        note(sync_dir(&self.staging_dir));
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn ensure_ready(&self) -> Result<(), VfsError> {
@@ -319,7 +343,7 @@ impl<T: ChannelTransport> MountBackend<T> {
         for path in dropped {
             let _ = std::fs::remove_file(&path);
         }
-        sync_dir(&self.staging_dir);
+        let _ = sync_dir(&self.staging_dir);
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -351,7 +375,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             if finalized {
                 if let Some(staged) = self.staged.remove(&key) {
                     let _ = std::fs::remove_file(&staged.path);
-                    sync_dir(&self.staging_dir);
+                    let _ = sync_dir(&self.staging_dir);
                 }
             } else if !staged.path.exists() && engine.cancel_upload(job_id) {
                 // Queued staged এর staging file বাইরে থেকে
@@ -576,7 +600,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 let _ = std::fs::remove_file(&old.path);
                 // মোছা টেকসই: dir sync না হলে power loss এ
                 // plaintext entry ফিরে আসতে পারত।
-                sync_dir(&self.staging_dir);
+                let _ = sync_dir(&self.staging_dir);
             }
         }
         let (parent, name) = parent_and_name(path)?;
@@ -653,19 +677,24 @@ impl<T: ChannelTransport> MountBackend<T> {
         drop(staging_file);
         // নতুন staging entry টেকসই করা: power loss এ entry
         // হারালে staged সম্পাদনার ভিত্তিটাই থাকত না।
-        sync_dir(&self.staging_dir);
-        let expected_len =
-            match staged_len.and_then(|len| sync_result.map(|()| len).map_err(|_| VfsError::Io)) {
-                Ok(len) => len,
-                Err(e) => {
-                    // আংশিক plaintext staging পড়ে থাকবে না।
-                    let _ = std::fs::remove_file(&staging_path);
-                    // মোছা টেকসই: dir sync না হলে power loss এ
-                    // plaintext entry ফিরে আসতে পারত।
-                    sync_dir(&self.staging_dir);
-                    return Err(e);
-                }
-            };
+        // Sync ব্যর্থ হলে সম্পাদনা গৃহীত বলে চালানো নয়।
+        let dir_sync = sync_dir(&self.staging_dir);
+        let expected_len = match staged_len.and_then(|len| {
+            sync_result
+                .map_err(|_| VfsError::Io)
+                .and(dir_sync.map_err(|_| VfsError::Io))
+                .map(|()| len)
+        }) {
+            Ok(len) => len,
+            Err(e) => {
+                // আংশিক plaintext staging পড়ে থাকবে না।
+                let _ = std::fs::remove_file(&staging_path);
+                // মোছা টেকসই: dir sync না হলে power loss এ
+                // plaintext entry ফিরে আসতে পারত।
+                let _ = sync_dir(&self.staging_dir);
+                return Err(e);
+            }
+        };
         // Insert এর আগে শেষ যাচাই: মাঝখানে lock হলে বা
         // আসল file বদলে/সরে গেলে এই staging রূপটা ভুল
         // ভিত্তির ওপর দাঁড়াত, মুছে error।
@@ -676,7 +705,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     let _ = std::fs::remove_file(&staging_path);
                     // মোছা টেকসই: dir sync না হলে power loss এ
                     // plaintext entry ফিরে আসতে পারত।
-                    sync_dir(&self.staging_dir);
+                    let _ = sync_dir(&self.staging_dir);
                     return Err(e);
                 }
             };
@@ -694,7 +723,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 let _ = std::fs::remove_file(&staging_path);
                 // মোছা টেকসই: dir sync না হলে power loss এ
                 // plaintext entry ফিরে আসতে পারত।
-                sync_dir(&self.staging_dir);
+                let _ = sync_dir(&self.staging_dir);
                 return Err(VfsError::Io);
             }
         }
@@ -993,7 +1022,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 let _ = std::fs::remove_file(&staged.path);
                 // মোছা টেকসই: dir sync না হলে power loss এ
                 // plaintext entry ফিরে আসতে পারত।
-                sync_dir(&self.staging_dir);
+                let _ = sync_dir(&self.staging_dir);
             }
             return Ok(());
         }
@@ -1198,7 +1227,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     let _ = std::fs::remove_file(&old.path);
                     // মোছা টেকসই: dir sync না হলে power loss এ
                     // plaintext entry ফিরে আসতে পারত।
-                    sync_dir(&self.staging_dir);
+                    let _ = sync_dir(&self.staging_dir);
                 }
             }
             let mut staged = self
@@ -1403,7 +1432,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             let _ = std::fs::remove_file(&old.path);
             // মোছা টেকসই: dir sync না হলে power loss এ
             // plaintext entry ফিরে আসতে পারত।
-            sync_dir(&self.staging_dir);
+            let _ = sync_dir(&self.staging_dir);
         }
         // Staged key নতুন path এ: file নিজে, আর folder হলে
         // তার ভিতরের সব staged file এর path prefix।
@@ -1542,7 +1571,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                             let _ = std::fs::remove_file(&staged.path);
                             // মোছা টেকসই: dir sync না হলে power loss এ
                             // plaintext entry ফিরে আসতে পারত।
-                            sync_dir(&self.staging_dir);
+                            let _ = sync_dir(&self.staging_dir);
                         }
                     }
                 }
@@ -1560,7 +1589,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     let _ = std::fs::remove_file(&staged.path);
                     // মোছা টেকসই: dir sync না হলে power loss এ
                     // plaintext entry ফিরে আসতে পারত।
-                    sync_dir(&self.staging_dir);
+                    let _ = sync_dir(&self.staging_dir);
                 }
                 Ok(())
             }
@@ -1654,7 +1683,7 @@ fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> 
     if let Request::Hello { .. } = req {
         let state = backend.state();
         if state == AppState::Locked {
-            backend.clear_staged();
+            let _ = backend.clear_staged();
         }
         return Response::Hello {
             version: PROTOCOL_VERSION,
@@ -1663,7 +1692,7 @@ fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> 
     }
     if backend.state() == AppState::Locked {
         // Lock এর পর staged plaintext disk এ থাকবে না।
-        backend.clear_staged();
+        let _ = backend.clear_staged();
         return Response::Error(VfsError::ReadOnly);
     }
     // Drive ব্যবহারও activity: lock timeout শুধু UI দেখলে
@@ -1835,7 +1864,7 @@ fn accept_pipe(first: bool, pipe_name: &str, owner_sid: &str) -> io::Result<std:
     // আর চলমান user এর নিজের SID। OW নয়: elevated
     // অবস্থায় pipe বানালে owner Administrators হয়ে আসল
     // user বাদ পড়ত, আবার admin group অকারণে ঢুকত।
-    if !owner_sid.starts_with("S-") {
+    if !crate::engine::is_valid_sid_string(owner_sid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "pipe owner SID পাওয়া যায়নি",

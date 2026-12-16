@@ -1182,7 +1182,9 @@ fn spawn_upload_worker(
                 // Remote revoke/block: staged plaintext
                 // পড়ে থাকবে না।
                 drop(engine);
-                clear_plaintext(&dir);
+                if let Some(message) = cleanup_failure(&dir, Ok(()), clear_plaintext(&dir)) {
+                    engine_arc.lock().unwrap().last_error = Some(message);
+                }
                 running.abort();
                 return;
             }
@@ -1353,17 +1355,51 @@ fn spawn_manual_sync(
 /// download এর অস্থায়ী plaintext spool, আর activity.log
 /// (নামসহ log, শুধু দেখার জন্য বানানো হয়)। Crash এ
 /// download মাঝপথে মরলে spool plaintext পড়ে থাকত।
-fn clear_plaintext(dir: &std::path::Path) {
-    sweep_staging(&dir.join("mount-staging"));
-    sweep_download_spool(&dir.join("pending-spool"));
-    let _ = std::fs::remove_file(dir.join("activity.log"));
+fn clear_plaintext(dir: &std::path::Path) -> std::io::Result<()> {
+    // ব্যর্থতা ফেরত যায়: lock এর পর plaintext পড়ে
+    // থাকলে caller জানাবে, নীরব সফল নয়। সব চেষ্টা হয়।
+    let mut first_error: Option<std::io::Error> = None;
+    let mut note = |result: std::io::Result<()>| {
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    };
+    note(sweep_staging(&dir.join("mount-staging")));
+    note(sweep_download_spool(&dir.join("pending-spool")));
+    note(std::fs::remove_file(dir.join("activity.log")));
     // আগের version state folder এ recovery code plaintext
     // রেখে যেত, সেটা আর পড়ে থাকবে না। এখন download যায়
     // user এর Downloads folder এ, নিজের হাতে মোছার জন্য।
-    let _ = std::fs::remove_file(dir.join("recovery-codes.txt"));
+    note(std::fs::remove_file(dir.join("recovery-codes.txt")));
     // মোছা টেকসই: power loss এ plaintext entry ফিরে
     // আসা চলবে না।
-    sync_dir(dir);
+    note(sync_dir(dir));
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Cleanup ব্যর্থতা এক জায়গায়: diagnostic log এ ওঠে আর
+/// caller এর দেখানোর মতো বার্তা ফেরে। দুটো পথের
+/// (staged, plaintext sweep) যেকোনো একটা ব্যর্থ হলেই।
+fn cleanup_failure(
+    dir: &std::path::Path,
+    staged: std::io::Result<()>,
+    plain: std::io::Result<()>,
+) -> Option<String> {
+    let errors: Vec<String> = [staged, plain]
+        .into_iter()
+        .filter_map(|r| r.err().map(|e| e.to_string()))
+        .collect();
+    if errors.is_empty() {
+        return None;
+    }
+    let message = format!("lock এর পর কিছু plaintext মোছা যায়নি: {}", errors.join("; "));
+    td_app::diag::log_event(dir, now_unix(), "plaintext-cleanup-failed", &message);
+    Some(message)
 }
 
 /// Recovery code download: লুকানো state folder এ নয়, user
@@ -1407,7 +1443,7 @@ fn save_recovery_codes_to(
                 // File এর ভিতরেও সতর্কতা: পরে যে পাবে সে যেন
                 // বোঝে এটা কী। Code গুলো তার নিচে।
                 let body = zeroize::Zeroizing::new(format!(
-                    "Tele Stash recovery codes. Anyone with this file can open the drive.\nPrint or copy to paper, then delete this file.\n\n{}\n",
+                    "Tele Stash recovery codes. Anyone with this file can open the drive.\nPrint or copy to paper, then delete this file. Downloads may sync to cloud storage, so do not leave it there.\n\n{}\n",
                     codes.join("\n")
                 ));
                 let written = file
@@ -1432,36 +1468,112 @@ fn save_recovery_codes_to(
 }
 
 /// Mount staging এর পড়ে থাকা stage-* plaintext মোছা।
-fn sweep_staging(dir: &std::path::Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("stage-") {
-                let _ = std::fs::remove_file(entry.path());
+fn sweep_staging(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut first_error: Option<std::io::Error> = None;
+    let mut note = |result: std::io::Result<()>| {
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(e);
             }
         }
+    };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("stage-") {
+                            note(std::fs::remove_file(entry.path()));
+                        }
+                    }
+                    Err(e) => note(Err(e)),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => note(Err(e)),
     }
-    sync_dir(dir);
+    note(sync_dir(dir));
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Download spool এর পড়ে থাকা download-* file মোছা। Upload
 /// resume এর part spool subfolder এ থাকে, সেগুলো ছোঁয়া হয়
 /// না, শুধু উপরের স্তরের download অস্থায়ী file।
-fn sweep_download_spool(dir: &std::path::Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("download-")
-                && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-            {
-                let _ = std::fs::remove_file(entry.path());
+fn sweep_download_spool(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut first_error: Option<std::io::Error> = None;
+    let mut note = |result: std::io::Result<()>| {
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(e);
             }
         }
+    };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("download-")
+                            && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                        {
+                            note(std::fs::remove_file(entry.path()));
+                        }
+                    }
+                    Err(e) => note(Err(e)),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => note(Err(e)),
     }
-    sync_dir(dir);
+    note(sync_dir(dir));
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn main() -> std::result::Result<(), slint::PlatformError> {
+    // Installer original user হিসেবে ডাকে: নিজের SID টা
+    // দেওয়া file এ লিখে বেরিয়ে যাওয়া, যাতে elevated
+    // installer drive owner আগেই pin করতে পারে আর অন্য
+    // local user প্রথম app চালিয়ে owner দখল করতে না পারে।
+    // File create_new: আগে থেকে বসানো file/symlink এ লেখা নয়।
+    if let Some(path) = std::env::args().find_map(|a| {
+        a.strip_prefix("--write-user-sid=")
+            .map(std::path::PathBuf::from)
+    }) {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let Some(sid) = td_app::engine::current_user_sid_string() else {
+                std::process::exit(1);
+            };
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    file.write_all(sid.as_bytes())?;
+                    file.sync_all()
+                });
+            if written.is_err() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            std::process::exit(1);
+        }
+    }
     // Uninstaller original user হিসেবে ডাকে: per-user HKCU
     // icon/label (backup ফিরিয়ে) আর autostart entry মোছা,
     // তারপর বেরিয়ে যাওয়া। Elevated uninstaller এর HKCU
@@ -1537,8 +1649,12 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // Crash/kill এর পর plaintext cache আর mount staging পড়ে
     // থাকলে শুরুতেই মোছা: lock/quit এর পরিষ্কার crash এ
     // চলেনি। Staging সম্পাদনা তখন এমনিতেই queue তে যায়নি।
-    let _ = engine.clear_cache();
-    clear_plaintext(&dir);
+    if let Err(e) = engine.clear_cache() {
+        engine.last_error = Some(format!("আগের cache মোছা যায়নি: {e}"));
+    }
+    if let Some(message) = cleanup_failure(&dir, Ok(()), clear_plaintext(&dir)) {
+        engine.last_error = Some(message);
+    }
     // Drive letter/enabled এর আসল জায়গা registry, service
     // ওখান থেকেই mount করে। Settings তার সাথে মিলিয়ে নেওয়া,
     // যাতে পর্দায় যেটা দেখায় সেটাই Explorer এ থাকে।
@@ -1808,11 +1924,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 if locked_now {
                     // Engine lock ছাড়া অবস্থায় staged plaintext
                     // মোছা, backend এর map সহ।
-                    mount_backend
+                    let staged = mount_backend
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_staged();
-                    clear_plaintext(&dir);
+                    if let Some(message) = cleanup_failure(&dir, staged, clear_plaintext(&dir)) {
+                        engine.lock().unwrap().last_error = Some(message);
+                    }
                     let weak2 = weak.clone();
                     let engine2 = engine.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -2116,7 +2234,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     }
                     let path = save_recovery_codes(&codes)?;
                     status = format!(
-                        "Saved: {} — print or copy it to paper, then delete the file. Anyone with this file can open the drive.",
+                        "Saved: {} — print or copy it to paper, then delete the file. Downloads may sync to cloud storage. Anyone with this file can open the drive.",
                         path.display()
                     );
                 }
@@ -2183,11 +2301,15 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         refresh(&window, &engine, &status);
         drop(engine);
         if cleanup_now {
-            mount_backend_action
+            let staged = mount_backend_action
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
-            clear_plaintext(&dir2);
+            if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
+                let mut engine = eng.lock().unwrap();
+                engine.last_error = Some(message);
+                refresh(&window, &engine, &status);
+            }
         }
         if matches!(action.as_str(), "resume-queue" | "sync-on") {
             spawn_upload_worker(&eng, &dir2, window.as_weak(), &worker);
@@ -2434,11 +2556,19 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let _ = window.show();
                 }
             }
-            mount_backend
+            let staged = mount_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
-            clear_plaintext(&dir2);
+            if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
+                let mut engine = eng.lock().unwrap();
+                engine.last_error = Some(message);
+                if let Some(window) = weak.upgrade() {
+                    window.set_page("lock".into());
+                    refresh(&window, &engine, "");
+                    let _ = window.show();
+                }
+            }
         });
     }
     {
@@ -2453,14 +2583,18 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             // Plaintext cache আর খোলা session file রেখে
             // বন্ধ নয়: cache মোছা, session DPAPI মোড়ানো
             // (Windows) shutdown এ (H5)।
-            let _ = engine.clear_cache();
+            if let Err(e) = engine.clear_cache() {
+                td_app::diag::log_event(&dir2, now_unix(), "cache-clear-failed", &e.to_string());
+            }
             let _ = engine.transport().shutdown();
             drop(engine);
-            mount_backend
+            let staged = mount_backend
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
-            clear_plaintext(&dir2);
+            // বন্ধ হওয়ার পথে পর্দা নেই: ব্যর্থতা diagnostic
+            // log এ থাকে, পরের start এ sweep আবার চেষ্টা করে।
+            let _ = cleanup_failure(&dir2, staged, clear_plaintext(&dir2));
             // Folder unmount করে বন্ধ: mount ঝুলে থাকলে Finder
             // মরা folder দেখাত।
             #[cfg(unix)]
@@ -2512,9 +2646,9 @@ fn open_external(path: &PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        action_requires_unlock, last_sync_text, merge_api_config, resolve_api_config,
-        save_recovery_codes_to, submit_requires_unlock, tray_settings_page, AppTransport,
-        ChannelTransport, SetupState, UploadWorkerGate,
+        action_requires_unlock, cleanup_failure, clear_plaintext, last_sync_text, merge_api_config,
+        resolve_api_config, save_recovery_codes_to, submit_requires_unlock, sync_dir,
+        tray_settings_page, AppTransport, ChannelTransport, SetupState, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
 
@@ -2581,6 +2715,39 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_cleanup_failure_surfaces() {
+        // Lock cleanup ব্যর্থ হলে নীরব নয়: error ফেরে আর
+        // cleanup_failure দেখানোর বার্তা বানায়। activity.log
+        // এর জায়গায় folder থাকলে remove_file ব্যর্থ হয়।
+        let dir = std::env::temp_dir().join(format!("td-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mount-staging")).unwrap();
+        std::fs::write(dir.join("mount-staging").join("stage-x"), b"plain").unwrap();
+        std::fs::create_dir_all(dir.join("activity.log")).unwrap();
+        let result = clear_plaintext(&dir);
+        assert!(result.is_err(), "cleanup failure must surface");
+        // বাকিগুলো তবু মোছা হয়েছে।
+        assert!(!dir.join("mount-staging").join("stage-x").exists());
+        let message = cleanup_failure(&dir, Ok(()), result).unwrap();
+        assert!(message.contains("plaintext"), "{message}");
+        assert!(cleanup_failure(&dir, Ok(()), Ok(())).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_failure_surfaces() {
+        // Directory sync ব্যর্থতা atomic write এর durability
+        // ভাঙে, তাই error ফেরত যাবে, চুপচাপ Ok নয়।
+        let missing =
+            std::env::temp_dir().join(format!("td-sync-dir-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(sync_dir(&missing).is_err());
+        assert!(sync_dir(std::path::Path::new("")).is_ok());
+        assert!(sync_dir(&std::env::temp_dir()).is_ok());
     }
 
     #[test]

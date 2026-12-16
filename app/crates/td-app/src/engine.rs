@@ -124,12 +124,9 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK এর মান platform ভেদে আলাদা।
-        #[cfg(target_os = "macos")]
-        let flags = 0x0100 | 0x0004;
-        #[cfg(not(target_os = "macos"))]
-        let flags = 0o400000 | 0o4000;
-        options.custom_flags(flags);
+        // মান platform ভেদে আলাদা (Linux/macOS/BSD), তাই
+        // হাতে লেখা সংখ্যা নয়, libc র নিজের constant।
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -160,15 +157,91 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// খোলা handle থেকে hash, শুরুতে ফিরে গিয়ে।
-fn hash_reader(mut file: std::fs::File) -> Result<([u8; 32], u64)> {
-    use std::io::{Read as _, Seek as _};
-    file.seek(std::io::SeekFrom::Start(0))?;
+/// Sync folder পড়া identity যাচাইসহ: enumeration এর পর
+/// subfolder বদলে symlink/junction বসলে canonical পথ
+/// বদলে যায়, তখন entries ফেলে দেওয়া হয়। শুধু read_dir
+/// এর আগে symlink যাচাইয়ে যাচাই আর পড়ার মাঝের ফাঁকে
+/// বদল ধরা পড়ত না। Root ব্যবহারকারীর বাছা, symlink
+/// হলেও চলবে, তবে পড়ার মাঝে বদলালে সেটাও বাতিল।
+fn sync_read_dir(dir: &Path, root: bool) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    let check = |dir: &Path| -> std::io::Result<PathBuf> {
+        if !root {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "subfolder বদলে গেছে",
+                ));
+            }
+        }
+        std::fs::canonicalize(dir)
+    };
+    let before = check(dir)?;
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // DirEntry র file_type symlink অনুসরণ করে না, তবে
+        // Windows এ folder symlink/junction এর is_dir() ও
+        // true, তাই symlink স্পষ্ট করে বাদ।
+        if let Ok(kind) = entry.file_type() {
+            if !kind.is_symlink() && (kind.is_file() || kind.is_dir()) {
+                entries.push((entry.path(), kind.is_dir()));
+            }
+        }
+    }
+    if check(dir)? != before {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder পড়ার মাঝে বদলে গেছে",
+        ));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+/// খোলা handle এর নির্দিষ্ট জায়গা থেকে পড়া, handle এর
+/// নিজের offset না নাড়িয়ে। try_clone করা handle আসলটার
+/// offset ভাগ করে: seek+read দিয়ে hash করলে একই
+/// PreparedEnqueue থেকে সমান্তরাল hash/encrypt একে
+/// অন্যের জায়গা সরিয়ে ভুল hash বা আধা content দিত।
+/// Positional read (pread/seek_read) সেই ভাগাভাগিই করে না।
+struct PositionalReader {
+    file: std::fs::File,
+    offset: u64,
+}
+
+impl std::io::Read for PositionalReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt as _;
+            self.file.read_at(buf, self.offset)?
+        };
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt as _;
+            self.file.seek_read(buf, self.offset)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            use std::io::{Read as _, Seek as _};
+            let mut file = &self.file;
+            file.seek(std::io::SeekFrom::Start(self.offset))?;
+            file.read(buf)?
+        };
+        self.offset = self.offset.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// খোলা handle থেকে hash, positional পড়ে (offset অক্ষত)।
+fn hash_reader(file: std::fs::File) -> Result<([u8; 32], u64)> {
+    let mut reader = PositionalReader { file, offset: 0 };
     let mut hasher = blake3::Hasher::new();
     let mut len = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -251,15 +324,22 @@ fn cache_stamp(path: &Path) -> Option<VerifiedCacheFile> {
 /// পর না করলে power loss এ entry টাই ফিরে আসতে বা হারাতে
 /// পারে, file এর নিজের fsync যথেষ্ট নয়। Windows এ folder
 /// handle এভাবে খোলা যায় না, NTFS journal এর ওপর ভরসা।
-pub fn sync_dir(path: &Path) {
-    #[cfg(unix)]
-    if !path.as_os_str().is_empty() {
-        if let Ok(dir) = std::fs::File::open(path) {
-            let _ = dir.sync_all();
-        }
+pub fn sync_dir(path: &Path) -> std::io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
     }
-    #[cfg(not(unix))]
+    sync_dir_inner(path)
+}
+
+#[cfg(unix)]
+fn sync_dir_inner(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir_inner(path: &Path) -> std::io::Result<()> {
     let _ = path;
+    Ok(())
 }
 
 /// File লেখা atomic ভাবে: পাশে অস্থায়ী file এ লিখে rename।
@@ -271,22 +351,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     // বানিয়ে rename করলে আগের private অধিকারও নেমে যেত
     // আর অন্য local user metadata পড়তে পারত। তাই সব
     // atomic state write জন্ম থেকেই private।
-    write_atomic_inner(path, bytes, true)
+    write_atomic_inner(path, bytes)
 }
 
-/// File পড়া সীমা মেনে: সীমার বেশি হলে None, পুরোটা
-/// memory তে তোলা নয়। বসানো/নষ্ট বিশাল queue.bin দিয়ে
-/// startup আটকানো যাবে না।
-fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
+/// File পড়া সীমা মেনে, কারণ আলাদা করে: না থাকলে
+/// Ok(None), সীমার বেশি বা পড়ার ভুল হলে Err। দুটোকে
+/// এক None বানালে নষ্ট/বসানো বিশাল queue.bin চুপচাপ
+/// খালি queue হয়ে যেত, সতর্কতাই থাকত না। Symlink
+/// অনুসরণ নয়: state file অন্য জায়গা থেকে আসবে না।
+fn read_capped(path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "state file সীমার চেয়ে বড়",
+        ));
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 /// লেখা নির্দিষ্ট মাপে আটকানো: সীমা পেরোনো chunk পুরোটাই
@@ -332,10 +419,30 @@ fn hash_file_hex(path: &Path) -> Option<String> {
     Some(hex(hasher.finalize().as_bytes()))
 }
 
-/// গোপন file এর জন্য: Unix এ tmp file টাই 0600 তে তৈরি হয়,
-/// rename এর পর permission বদলানোর ফাঁক থাকে না।
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_inner(path, bytes, true)
+/// SID লেখার কড়া আকার যাচাই: `S-1-<authority>(-<sub>)+`,
+/// সব অংশ সংখ্যা, সীমার ভিতরে। SDDL এ বসানোর আগে শুধু
+/// `S-` prefix দেখলে ভেজাল লেখা DACL এর গঠনই বদলে
+/// দিতে পারত, তাই pipe/ACL এর সব জায়গায় এটাই যাচাই।
+#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
+pub(crate) fn is_valid_sid_string(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    // Revision, authority, অন্তত একটা subauthority; Windows
+    // SID এ subauthority সর্বোচ্চ 15টা।
+    if parts.len() < 3 || parts.len() > 17 {
+        return false;
+    }
+    let number = |part: &str, max: u64| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u64>().is_ok_and(|value| value <= max)
+    };
+    parts[0] == "1"
+        && number(parts[1], (1 << 48) - 1)
+        && parts[2..].iter().all(|part| number(part, u32::MAX as u64))
 }
 
 /// চলমান user এর SID লেখা আকারে। OW (owner) ব্যবহার নয়:
@@ -382,7 +489,7 @@ pub(crate) fn current_user_sid_string() -> Option<String> {
         }
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
         LocalFree(sid_text as _);
-        if text.starts_with("S-") {
+        if is_valid_sid_string(&text) {
             Some(text)
         } else {
             None
@@ -408,7 +515,7 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
     let wide: Vec<u16> = path
         .as_os_str()
@@ -448,7 +555,9 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
         // এই tmp খুলতেই পারবে না।
         let handle = CreateFileW(
             wide.as_ptr(),
-            FILE_GENERIC_WRITE,
+            // Read ও: download spool এর handle দিয়েই পরে
+            // positional পড়া হয়, path আবার খোলা নয়।
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             0,
             &mut attrs,
             CREATE_NEW,
@@ -477,7 +586,7 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(not(windows))]
     {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -487,7 +596,66 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+/// গোপন folder: symlink হলে চলবে না, Unix এ 0700।
+/// Spool/cache folder default অধিকারে বানালে অন্য local
+/// user ভিতরের encrypted part এর নাম/মাপ, এমনকি cache
+/// plaintext এর নাম পর্যন্ত দেখতে পেত, আর symlink বসিয়ে
+/// লেখা অন্য জায়গায় টানতে পারত।
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(state_err("গোপন folder টা আসল folder নয়"));
+        }
+    }
+    std::fs::create_dir_all(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(state_err("গোপন folder টা আসল folder নয়"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Path ধরে chmod নয়: যাচাই আর chmod এর মাঝে
+        // symlink বসালে লক্ষ্যের অধিকার বদলে যেত। Nofollow
+        // handle খুলে সেই handle এই অধিকার।
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)?;
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Spool এর নতুন subfolder: root private, নাম বড় random,
+/// তৈরি create_new ধাঁচে (আগে থেকে বসানো folder/symlink
+/// বিশ্বাস নয়, সংঘর্ষ হলে নতুন নাম)।
+fn create_spool_dir(root: &Path) -> Result<PathBuf> {
+    ensure_private_dir(root)?;
+    for _ in 0..16 {
+        let mut suffix = [0u8; 12];
+        if getrandom::fill(&mut suffix).is_err() {
+            return Err(state_err("spool folder এর নাম বানানো যায়নি"));
+        }
+        let dir = root.join(hex(&suffix));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                sync_dir(root)?;
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(state_err("spool folder বানানো যায়নি"))
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -512,14 +680,10 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
             path.extension().and_then(|e| e.to_str()).unwrap_or(""),
             hex(&suffix)
         ));
-        let created = if private {
-            create_private_file(&tmp)
-        } else {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-        };
+        // সব atomic state write ই private (write_atomic এর
+        // মন্তব্য): আলাদা non-private পথ রাখলে ভুল করে
+        // সেটা দিয়ে গোপন state লেখা যেত।
+        let created = create_private_file(&tmp);
         let mut file = match created {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -536,7 +700,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
             drop(file);
             std::fs::rename(&tmp, path)?;
             if let Some(parent) = path.parent() {
-                sync_dir(parent);
+                sync_dir(parent)?;
             }
             Ok(())
         })();
@@ -1493,6 +1657,10 @@ struct CheckpointSeed {
     pending_purges: std::collections::BTreeMap<FileId, u64>,
 }
 
+/// Checkpoint byte deterministic: সব collection BTree
+/// (devices, removed, allowed_folders, index files,
+/// pending_purges), HashMap iteration order এখানে নেই,
+/// তাই একই অবস্থায় snapshot hash প্রতিবার একই।
 fn encode_checkpoint(
     devices: &DeviceRegistry,
     versions: &VersionStore,
@@ -1890,6 +2058,12 @@ pub struct Engine<T: ChannelTransport> {
     /// DMK দিয়ে মোড়ানো pending upload, unlock এর আগে খোলা যায় না।
     pending_sealed: Option<Vec<u8>>,
     device_id: [u8; 16],
+    /// Device id local state থেকে এসেছে বা সেখানে বসেছে
+    /// কিনা। Constructor এর random id শুধু জায়গা ধরা:
+    /// load না করে save করলে আগের আসল পরিচয় random
+    /// দিয়ে মুছে যেত, device তালিকা বাড়ত আর revoke এর
+    /// ধারাবাহিকতা হারাত।
+    device_id_persisted: bool,
     kdf: KdfParams,
     part_size: u64,
     snapshot_sequence: u64,
@@ -2152,7 +2326,7 @@ impl PreparedEnqueue {
     /// Encrypt করে spool বানানো, lock ছাড়া। ব্যর্থ হলে
     /// spool মুছে error।
     pub fn execute(self) -> Result<EnqueuedSpool> {
-        let spool_dir = self.spool_root.join(hex(&random_id()[..8]));
+        let spool_dir = create_spool_dir(&self.spool_root)?;
         let result = self.execute_into(&spool_dir);
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&spool_dir);
@@ -2161,24 +2335,23 @@ impl PreparedEnqueue {
     }
 
     fn execute_into(self, spool_dir: &Path) -> Result<EnqueuedSpool> {
-        std::fs::create_dir_all(spool_dir)?;
-        // Spool folder এর entry টেকসই: pending এ এই path
-        // লেখা হবে, power loss এ folder হারালে resume
-        // অর্ধেক part নিয়ে আটকাত। Root নতুন হলে parent ও।
-        sync_dir(&self.spool_root);
+        // Spool folder create_spool_dir এ private ভাবে তৈরি।
+        // Root নতুন হলে তার entry parent এ টেকসই করা।
+        sync_dir(&self.spool_root)?;
         if let Some(parent) = self.spool_root.parent() {
-            sync_dir(parent);
+            sync_dir(parent)?;
         }
         let file_key = FileKey::generate();
         let mut spooled: Vec<(PartMeta, PathBuf)> = Vec::new();
         let mut current_part: Option<(u32, std::fs::File, PathBuf)> = None;
+        // Positional: clone করা handle এর offset hash এর
+        // সাথে ভাগ হয় না, সমান্তরাল hash_source encrypt
+        // এর পড়ার জায়গা সরাতে পারে না।
         let reader: Box<dyn std::io::Read> = match &self.source_file {
-            Some(file) => {
-                use std::io::Seek as _;
-                let mut cloned = file.try_clone()?;
-                cloned.seek(std::io::SeekFrom::Start(0))?;
-                Box::new(cloned)
-            }
+            Some(file) => Box::new(PositionalReader {
+                file: file.try_clone()?,
+                offset: 0,
+            }),
             None => Box::new(std::fs::File::open(&self.source)?),
         };
         // Prepare এর মাপের এক byte বেশি পর্যন্ত পড়া: file
@@ -2200,7 +2373,7 @@ impl PreparedEnqueue {
                             .is_none_or(|(index, _, _)| *index != part_index)
                         {
                             let path = spool_dir.join(format!("part-{part_index}.bin"));
-                            let file = std::fs::File::create(&path)?;
+                            let file = create_private_file(&path)?;
                             current_part = Some((part_index, file, path));
                         }
                         let (_, file, _) = current_part.as_mut().unwrap();
@@ -2219,8 +2392,11 @@ impl PreparedEnqueue {
                 }
             },
         )?;
-        if manifest.total_plaintext_len > self.source_len {
-            return Err(state_err("file টা মাঝখানে বেড়ে গেছে, আবার চেষ্টা করুন"));
+        // বাড়া বা কমা দুটোই বাতিল: কমে গেলে আধা লেখা
+        // file এর কাটা রূপটাই নতুন version হয়ে উঠে যেত,
+        // hash যাচাইয়ে দেখা content আর ওঠা content এক নয়।
+        if manifest.total_plaintext_len != self.source_len {
+            return Err(state_err("file টা মাঝখানে বদলে গেছে, আবার চেষ্টা করুন"));
         }
         let entry = FileEntry {
             id: self.file_id,
@@ -2250,7 +2426,7 @@ impl PreparedEnqueue {
                 path,
             });
         }
-        sync_dir(spool_dir);
+        sync_dir(spool_dir)?;
         Ok(EnqueuedSpool {
             prepared: self,
             entry,
@@ -2294,7 +2470,13 @@ enum CacheWorkKind {
     /// বাইরে। আসল cache path এ rename শুধু finish এ,
     /// অনুমতি আবার যাচাইয়ের পর: মাঝখানে lock হলে
     /// plaintext cache বসবে না, অস্থায়ীটা মুছে যাবে।
-    Download { tmp: PathBuf },
+    /// Tmp file এর খোলা handle টাই থাকে: execute এ path
+    /// আবার খুললে মাঝখানে symlink বসিয়ে plaintext অন্য
+    /// file এ লেখানো যেত, আর পুরনো লেজের byte থেকে যেত।
+    Download {
+        tmp: PathBuf,
+        file: Option<std::fs::File>,
+    },
 }
 
 /// Cache download/যাচাইয়ের প্রস্তুত ধাপ, PreparedEnqueue র
@@ -2321,14 +2503,16 @@ impl<T: ChannelTransport> PreparedCacheDownload<T> {
     /// Lock ছাড়া আসল কাজ: hash যাচাই বা part download +
     /// decrypt অস্থায়ী file এ।
     pub fn execute(mut self) -> (Self, CacheDownloadOutcome) {
-        let outcome = match &self.kind {
+        let outcome = match &mut self.kind {
             CacheWorkKind::Verify { .. } => CacheDownloadOutcome::Verified(file_matches_hash(
                 &self.cache_path,
                 &self.entry.manifest,
             )),
-            CacheWorkKind::Download { tmp } => {
+            CacheWorkKind::Download { file, .. } => {
                 let result = (|| -> Result<u64> {
-                    let mut file = std::fs::OpenOptions::new().write(true).open(tmp)?;
+                    let mut file = file
+                        .take()
+                        .ok_or_else(|| state_err("cache এর অস্থায়ী file নেই"))?;
                     let written = download_entry_to_writer(
                         &self.transport,
                         self.channel_id,
@@ -2338,6 +2522,11 @@ impl<T: ChannelTransport> PreparedCacheDownload<T> {
                         &mut file,
                     )?;
                     file.sync_all()?;
+                    // Handle এর নিজের মাপই শেষ কথা: লেজে
+                    // বাড়তি byte থাকলে cache নষ্ট হতো।
+                    if file.metadata()?.len() != written {
+                        return Err(state_err("download copy অসম্পূর্ণ হয়েছে"));
+                    }
                     Ok(written)
                 })();
                 CacheDownloadOutcome::Downloaded(result)
@@ -2355,7 +2544,10 @@ impl<T: ChannelTransport> PreparedCacheDownload<T> {
 impl<T> Drop for PreparedCacheDownload<T> {
     fn drop(&mut self) {
         if self.armed {
-            if let CacheWorkKind::Download { tmp } = &self.kind {
+            if let CacheWorkKind::Download { tmp, file } = &mut self.kind {
+                // Windows এ share-0 handle খোলা থাকলে মোছা
+                // আটকায়: আগে handle, তারপর file।
+                drop(file.take());
                 let _ = std::fs::remove_file(tmp);
             }
         }
@@ -2386,7 +2578,7 @@ fn download_entry_to_writer<T: ChannelTransport, W: std::io::Write>(
         return Err(state_err("file এর সব part এর ঠিকানা নেই"));
     }
     let mut decryptor = td_core::parts::PartDecryptor::new(&entry.manifest, &file_key)?;
-    std::fs::create_dir_all(spool)?;
+    ensure_private_dir(spool)?;
     let plain_tmp = spool.join(format!("download-plain-{}", hex(&random_id()[..8])));
     let result = (|| -> Result<u64> {
         let mut plain = create_private_file(&plain_tmp)?;
@@ -2411,26 +2603,40 @@ fn download_entry_to_writer<T: ChannelTransport, W: std::io::Write>(
                     .download_part_to_writer(channel_id, *message_id, &mut capped)?;
                 let file = capped.inner;
                 file.sync_all()?;
-                drop(file);
-                if got != expected {
+                if got != expected || file.metadata()?.len() != expected {
                     return Err(state_err("part এর মাপ মিলছে না, channel এর file নষ্ট হতে পারে"));
                 }
-                let file = std::fs::File::open(&tmp)?;
-                let mut capped = std::io::Read::take(file, expected.saturating_add(1));
+                // একই handle থেকে positional পড়া: path আবার
+                // খুললে মাঝখানে বদলানো file decrypt এ যেত।
+                let reader = PositionalReader { file, offset: 0 };
+                let mut capped = std::io::Read::take(reader, expected.saturating_add(1));
                 decryptor.decrypt_part_reader(&mut capped, &mut plain)?;
                 Ok(())
             })();
-            let _ = std::fs::remove_file(&tmp);
-            part_result?;
+            // Ciphertext temp মোছা ব্যর্থ হলে চুপ নয়।
+            match (part_result, std::fs::remove_file(&tmp)) {
+                (Err(e), Err(cleanup)) if cleanup.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(state_err(&format!("{e}; অস্থায়ী file মোছাও যায়নি: {cleanup}")))
+                }
+                (Err(e), _) => return Err(e),
+                (Ok(()), Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e.into())
+                }
+                _ => {}
+            }
         }
         let written = decryptor.finish(&mut plain)?;
         plain.sync_all()?;
-        drop(plain);
-        if std::fs::metadata(&plain_tmp).map(|m| m.len()).ok() != Some(written) {
+        if plain.metadata()?.len() != written {
             return Err(state_err("download copy অসম্পূর্ণ হয়েছে"));
         }
-        let plain = std::fs::File::open(&plain_tmp)?;
-        let mut capped = std::io::Read::take(plain, written);
+        // Plaintext temp একই handle থেকে positional পড়া,
+        // path আবার খুলে বদলানো file copy করা নয়।
+        let reader = PositionalReader {
+            file: plain,
+            offset: 0,
+        };
+        let mut capped = std::io::Read::take(reader, written);
         let copied = std::io::copy(&mut capped, writer)?;
         if copied != written {
             return Err(state_err("download copy অসম্পূর্ণ হয়েছে"));
@@ -2438,8 +2644,19 @@ fn download_entry_to_writer<T: ChannelTransport, W: std::io::Write>(
         writer.flush()?;
         Ok(written)
     })();
-    let _ = std::fs::remove_file(&plain_tmp);
-    result
+    // Plaintext temp মোছা ব্যর্থ হলে সফল download বলে
+    // চালানো নয়: plaintext spool এ পড়ে থাকত।
+    match (result, std::fs::remove_file(&plain_tmp)) {
+        (Err(e), Err(cleanup)) if cleanup.kind() != std::io::ErrorKind::NotFound => Err(state_err(
+            &format!("{e}; plaintext অস্থায়ী file মোছাও যায়নি: {cleanup}"),
+        )),
+        (Err(e), _) => Err(e),
+        (Ok(written), Ok(())) => Ok(written),
+        (Ok(_), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(state_err("download এর অস্থায়ী file পাওয়া যায়নি"))
+        }
+        (Ok(_), Err(e)) => Err(e.into()),
+    }
 }
 
 impl<T: ChannelTransport> Engine<T> {
@@ -2483,6 +2700,7 @@ impl<T: ChannelTransport> Engine<T> {
             pending: HashMap::new(),
             pending_sealed: None,
             device_id: random_id(),
+            device_id_persisted: false,
             kdf: KdfParams::default(),
             part_size: DEFAULT_PART_SIZE,
             snapshot_sequence: 0,
@@ -2594,8 +2812,20 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     pub fn login_phone(&mut self, phone: &str) -> Result<LoginStep> {
-        // Session আগেই থাকলে আবার code চাওয়া নয়।
-        if self.transport().is_authorized().unwrap_or(false) {
+        // Login ধাপের বাইরে ডাকলে Ready/Locked অবস্থা
+        // NeedsChannel দিয়ে মুছে যেত, DMK থাকলেও drive
+        // locked দেখাত। Code আবার চাওয়া (NeedsCode) চলবে।
+        if !matches!(
+            self.state,
+            SetupState::NeedsLogin | SetupState::NeedsCode | SetupState::NeedsPassword
+        ) {
+            return Err(state_err("আগেই sign in করা আছে"));
+        }
+        // Session আগেই থাকলে আবার code চাওয়া নয়। যাচাই
+        // ব্যর্থ হলে সেটা "session নেই" নয়: error টাই ফেরে,
+        // নইলে অকারণে নতুন code গিয়ে পুরনো session এর
+        // ওপর আরেকটা login শুরু হতো।
+        if self.transport().is_authorized()? {
             self.state = SetupState::NeedsChannel;
             return Ok(LoginStep::Authorized {
                 name: self.account_name.clone().unwrap_or_default(),
@@ -2610,12 +2840,18 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     pub fn login_code(&mut self, code: &str) -> Result<LoginStep> {
+        if self.state != SetupState::NeedsCode {
+            return Err(state_err("code দেওয়ার ধাপে নেই"));
+        }
         let step = self.transport().submit_code(code.trim())?;
         self.apply_login_step(&step);
         Ok(step)
     }
 
     pub fn login_password(&mut self, password: &str) -> Result<LoginStep> {
+        if self.state != SetupState::NeedsPassword {
+            return Err(state_err("2FA password দেওয়ার ধাপে নেই"));
+        }
         let step = self.transport().submit_password(password)?;
         self.apply_login_step(&step);
         // আসল transport ভুল password এ Ok(NeedsPassword)
@@ -2631,6 +2867,14 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     fn apply_login_step(&mut self, step: &LoginStep) {
+        // শেষ রক্ষা: login ধাপের বাইরে কোনো step এলেও
+        // Ready/Locked অবস্থা বদলাবে না।
+        if !matches!(
+            self.state,
+            SetupState::NeedsLogin | SetupState::NeedsCode | SetupState::NeedsPassword
+        ) {
+            return;
+        }
         match step {
             LoginStep::Authorized { name } => {
                 self.account_name = Some(name.clone());
@@ -2685,9 +2929,14 @@ impl<T: ChannelTransport> Engine<T> {
         self.journal_repair_delete_ids.clear();
         self.channel_photo_error = None;
         self.session_error = None;
-        // আগের drive এর plaintext cache/memo নতুন drive এ নয়।
-        let _ = self.clear_cache();
-        self.last_error = None;
+        // আগের drive এর plaintext cache/memo নতুন drive এ
+        // নয়। মোছা ব্যর্থ হলে error টাই থাকে, last_error
+        // মুছে সফল বলে চালানো নয়: আগের drive এর plaintext
+        // disk এ পড়ে আছে সেটা জানা দরকার।
+        self.last_error = match self.clear_cache() {
+            Ok(_) => None,
+            Err(e) => Some(format!("আগের drive এর cache মোছা যায়নি: {e}")),
+        };
     }
 
     /// Unlock চেষ্টার descriptor তালিকা: candidates থাকলে
@@ -2700,9 +2949,30 @@ impl<T: ChannelTransport> Engine<T> {
         if let Some(local) = &self.descriptor {
             list.push(local.clone());
         }
+        let mut rest: Vec<VaultDescriptor> = Vec::new();
         for candidate in &self.descriptor_candidates {
-            if !list.iter().any(|d| d.encode() == candidate.encode()) {
-                list.push(candidate.clone());
+            if !list.iter().any(|d| d.encode() == candidate.encode())
+                && !rest.iter().any(|d| d.encode() == candidate.encode())
+            {
+                rest.push(candidate.clone());
+            }
+        }
+        // বাকিরা generation এর দুই প্রান্ত থেকে পালা করে:
+        // শুধু বেশি generation আগে চেষ্টা করলে ভুয়া বেশি
+        // generation এর flood Argon2 budget খেয়ে আসলটা
+        // (সাধারণত কম generation এ) budget এর বাইরে
+        // ঠেলে দিত। দুই প্রান্ত পালা করে এলে আসল পুরনো
+        // আর আসল নতুন দুটোই শুরুতেই চেষ্টা হয়; কোনটা
+        // আসল শেষ কথা MAC যাচাইয়েই ঠিক হয়, ক্রমে নয়।
+        rest.sort_by_key(|d| d.generation);
+        let mut low = 0usize;
+        let mut high = rest.len();
+        while low < high {
+            list.push(rest[low].clone());
+            low += 1;
+            if low < high {
+                high -= 1;
+                list.push(rest[high].clone());
             }
         }
         list
@@ -2717,57 +2987,125 @@ impl<T: ChannelTransport> Engine<T> {
     /// এই PC তে আগে আসল বলে জানা drive_id থাকলে শুধু সেই
     /// drive এর candidate, ভুয়া অন্য drive বাদ। বাকি যাচাই
     /// unlock এ MAC দিয়ে, generation শুধু আসলদের মধ্যে।
+    ///
+    /// Cap পেরোলে বাছাইও generation দিয়ে নয়: snapshot
+    /// anchor, সবচেয়ে পুরনো descriptor message আর
+    /// সবচেয়ে নতুন, তিন দিক থেকে জায়গা রাখা হয়। ভুয়া
+    /// বেশি generation এর flood আসল পুরনো copy আর anchor
+    /// copy কে cap এর বাইরে ঠেলতে পারে না। তবু scan
+    /// কাটা পড়লে truncated চিহ্ন থাকে আর unlock
+    /// fail-closed থাকে: cap এর বাইরে আরও নতুন আসল
+    /// descriptor থাকতে পারে, সেটা অনুমান করা যায় না।
+    /// পরের পরিষ্কার scan এ চিহ্নটা আবার হিসাব হয়
+    /// (`scan_truncated` marker সহ), আগের scan এর চিহ্ন
+    /// চিরদিন আটকে থাকে না।
     fn collect_descriptor_candidates(
         &mut self,
         messages: &[ScannedMessage],
+        scan_truncated: bool,
     ) -> Vec<(u64, i64, VaultDescriptor)> {
-        let mut candidates: Vec<(u64, i64, VaultDescriptor)> = Vec::new();
+        // (generation, message_id, descriptor, snapshot anchor কিনা)
+        let mut candidates: Vec<(u64, i64, VaultDescriptor, bool)> = Vec::new();
         for m in messages {
-            let descriptor = if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
-                m.document
-                    .as_deref()
-                    .and_then(|b| VaultDescriptor::decode(b).ok())
-            } else if m.caption == format!("{RECORD_CAPTION_PREFIX}snapshot") {
-                m.document
-                    .as_deref()
-                    .and_then(extract_snapshot_descriptor)
-                    .and_then(|(drive_id, d)| {
-                        VaultDescriptor::decode(&d)
-                            .ok()
-                            .filter(|decoded| decoded.drive_id == drive_id)
-                    })
-            } else {
-                None
+            // Caption তুলনায় প্রতি message এ format! নয়।
+            let (descriptor, anchor) = match m.caption.strip_prefix(RECORD_CAPTION_PREFIX) {
+                Some("descriptor") => (
+                    m.document
+                        .as_deref()
+                        .and_then(|b| VaultDescriptor::decode(b).ok()),
+                    false,
+                ),
+                Some("snapshot") => (
+                    m.document
+                        .as_deref()
+                        .and_then(extract_snapshot_descriptor)
+                        .and_then(|(drive_id, d)| {
+                            VaultDescriptor::decode(&d)
+                                .ok()
+                                .filter(|decoded| decoded.drive_id == drive_id)
+                        }),
+                    true,
+                ),
+                _ => (None, false),
             };
             if let Some(d) = descriptor {
-                candidates.push((d.generation, m.message_id, d));
+                candidates.push((d.generation, m.message_id, d, anchor));
             }
         }
         if candidates
             .iter()
-            .any(|(_, _, d)| self.known_heads.contains_key(&d.drive_id))
+            .any(|(_, _, d, _)| self.known_heads.contains_key(&d.drive_id))
         {
-            candidates.retain(|(_, _, d)| self.known_heads.contains_key(&d.drive_id));
+            candidates.retain(|(_, _, d, _)| self.known_heads.contains_key(&d.drive_id));
         }
-        candidates.sort_by_key(|(generation, message_id, _)| {
+        // Dedup পুরো encode ধরে, MAC সহ: একই body তে ভুয়া
+        // MAC বসানো নতুন copy আসল copy কে সরিয়ে দিতে পারবে
+        // না। হুবহু একই copy অনেকবার থাকলে একটা থাকে,
+        // সবচেয়ে পুরনো message id আর anchor চিহ্ন সহ।
+        let mut deduped: Vec<(u64, i64, VaultDescriptor, bool)> = Vec::new();
+        let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (generation, message_id, descriptor, anchor) in candidates {
+            match seen.get(&descriptor.encode()) {
+                Some(&index) => {
+                    let existing = &mut deduped[index];
+                    existing.1 = existing.1.min(message_id);
+                    existing.3 = existing.3 || anchor;
+                }
+                None => {
+                    seen.insert(descriptor.encode(), deduped.len());
+                    deduped.push((generation, message_id, descriptor, anchor));
+                }
+            }
+        }
+        let mut candidates = deduped;
+        // Engine স্তরেই সীমা: transport যাই হোক, candidate
+        // তালিকা সীমাহীন বাড়বে না (Argon2 খরচও বাঁধা থাকে)।
+        const MAX_DESCRIPTOR_CANDIDATES: usize = 288;
+        let over_cap = candidates.len() > MAX_DESCRIPTOR_CANDIDATES;
+        if over_cap {
+            let mut selected: std::collections::HashSet<Vec<u8>> = Default::default();
+            let mut take = |pool: &mut Vec<&(u64, i64, VaultDescriptor, bool)>, quota: usize| {
+                for candidate in pool.drain(..).take(quota) {
+                    selected.insert(candidate.2.encode());
+                }
+            };
+            // Snapshot anchor আগে: descriptor flood snapshot
+            // এর ভিতরের আসল copy কে ঠেলতে পারবে না।
+            let mut anchors: Vec<_> = candidates.iter().filter(|c| c.3).collect();
+            anchors.sort_by_key(|c| std::cmp::Reverse(c.1));
+            take(&mut anchors, 64);
+            // সবচেয়ে পুরনো descriptor message: flood পরে
+            // এলেও আসল প্রথম copy গুলো থাকে।
+            let mut oldest: Vec<_> = candidates.iter().filter(|c| !c.3).collect();
+            oldest.sort_by_key(|c| c.1);
+            take(&mut oldest, 112);
+            // সবচেয়ে নতুনও: আসল সাম্প্রতিক বদল flood এর
+            // ঠিক আগে থাকলে সেটাও থাকে।
+            let mut newest: Vec<_> = candidates.iter().filter(|c| !c.3).collect();
+            newest.sort_by_key(|c| std::cmp::Reverse(c.1));
+            take(&mut newest, 112);
+            // বাকি জায়গা generation ধরে ভরা।
+            let mut by_generation: Vec<_> = candidates.iter().collect();
+            by_generation.sort_by_key(|c| (std::cmp::Reverse(c.0), std::cmp::Reverse(c.1)));
+            for candidate in by_generation {
+                if selected.len() >= MAX_DESCRIPTOR_CANDIDATES {
+                    break;
+                }
+                selected.insert(candidate.2.encode());
+            }
+            candidates.retain(|c| selected.contains(&c.2.encode()));
+        }
+        self.descriptor_scan_truncated = scan_truncated || over_cap;
+        candidates.sort_by_key(|(generation, message_id, _, _)| {
             (
                 std::cmp::Reverse(*generation),
                 std::cmp::Reverse(*message_id),
             )
         });
-        // Dedup পুরো encode ধরে, MAC সহ: একই body তে ভুয়া
-        // MAC বসানো নতুন copy আসল copy কে সরিয়ে দিতে পারবে
-        // না। হুবহু একই copy অনেকবার থাকলেই একটা থাকে।
-        let mut seen: std::collections::HashSet<Vec<u8>> = Default::default();
-        candidates.retain(|(_, _, d)| seen.insert(d.encode()));
-        // Engine স্তরেই সীমা: transport যাই হোক, candidate
-        // তালিকা সীমাহীন বাড়বে না (Argon2 খরচও বাঁধা থাকে)।
-        const MAX_DESCRIPTOR_CANDIDATES: usize = 288;
-        if candidates.len() > MAX_DESCRIPTOR_CANDIDATES {
-            candidates.truncate(MAX_DESCRIPTOR_CANDIDATES);
-            self.descriptor_scan_truncated = true;
-        }
         candidates
+            .into_iter()
+            .map(|(generation, message_id, descriptor, _)| (generation, message_id, descriptor))
+            .collect()
     }
 
     /// বর্তমান drive এর মনে রাখা মাথা map এ তোলা। শুধু
@@ -4088,6 +4426,20 @@ impl<T: ChannelTransport> Engine<T> {
                 "নতুন পরিচয় বসেছে, কিন্তু session বাঁধা যায়নি, পরেরবার passphrase লাগবে: {e}"
             ));
         }
+        // নতুন পরিচয় সঙ্গে সঙ্গে local state এও: crash
+        // হলে পুরনো id ফিরে journal এর remove এর সাথে
+        // গুলিয়ে যেত। Journal ইতিমধ্যে গেছে, save ব্যর্থ
+        // হলে reset ফেরানো নয়, জানানো হয়।
+        // ইচ্ছাকৃত নতুন পরিচয়: save guard disk এর পুরনো
+        // id ফিরিয়ে আনবে না।
+        self.device_id_persisted = true;
+        if let Some(dir) = self.state_dir.clone() {
+            if let Err(e) = self.save_local_state(&dir) {
+                self.last_error = Some(format!(
+                    "নতুন পরিচয় বসেছে, কিন্তু local state এ save হয়নি: {e}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -4302,9 +4654,9 @@ impl<T: ChannelTransport> Engine<T> {
     /// নতুন vault বসবে।
     pub fn choose_existing_channel(&mut self, channel: ChannelRef) -> Result<bool> {
         let messages = self.transport().scan_channel(channel.id)?;
-        self.descriptor_scan_truncated = messages
+        let scan_truncated = messages
             .iter()
-            .any(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}truncated-descriptor"));
+            .any(|m| m.caption.strip_prefix(RECORD_CAPTION_PREFIX) == Some("truncated-descriptor"));
         // সবচেয়ে নতুন descriptor টাই শেষ কথা। সেটা পড়া না গেলে
         // পুরনো descriptor এ ফিরে যাওয়া যাবে না: পুরনো
         // passphrase আর খরচ হওয়া recovery code আবার জীবন্ত
@@ -4319,7 +4671,13 @@ impl<T: ChannelTransport> Engine<T> {
         // মেলে না) unlock পরের আসলটা নেবে; কিন্তু আসল
         // নতুনটা passphrase এ না খুললে পুরনোটায় ফেরা হবে না,
         // পুরনো passphrase/code জীবন্ত হবে না।
-        let candidates = self.collect_descriptor_candidates(&messages);
+        let candidates = self.collect_descriptor_candidates(&messages, scan_truncated);
+        // Reset (channel বদল) এই scan এর truncated চিহ্ন আর
+        // সতর্কতা মুছে দিত, তারপর unlock এর refresh scan
+        // ব্যর্থ হলে কাটা candidate তালিকা দিয়েই fail-closed
+        // যাচাই ছাড়া unlock হতো। চিহ্নটা reset পেরিয়ে রাখা।
+        let scan_was_truncated = self.descriptor_scan_truncated;
+        let mut unreadable_newer = false;
         if candidates.is_empty() {
             if newest_descriptor.is_some() {
                 return Err(state_err(
@@ -4353,6 +4711,7 @@ impl<T: ChannelTransport> Engine<T> {
                     && m.document.is_none()
                     && m.message_id > newest_readable
             }) {
+                unreadable_newer = true;
                 self.last_error =
                     Some("একটা vault descriptor পড়া যায়নি, বাকিগুলো দিয়ে যাচাই হবে".to_string());
             }
@@ -4366,6 +4725,14 @@ impl<T: ChannelTransport> Engine<T> {
             .is_some_and(|old| old.id != channel.id)
         {
             self.reset_drive_state();
+            self.descriptor_scan_truncated = scan_was_truncated;
+            if unreadable_newer {
+                let warning = "একটা vault descriptor পড়া যায়নি, বাকিগুলো দিয়ে যাচাই হবে";
+                self.last_error = Some(match self.last_error.take() {
+                    Some(existing) => format!("{existing}; {warning}"),
+                    None => warning.to_string(),
+                });
+            }
         } else if self.dmk.is_some() {
             // একই channel আবার বাছা মানে নতুন করে unlock এর
             // ধাপ, আগের DMK ধরে রাখা যাবে না। Keyring session
@@ -4513,16 +4880,16 @@ impl<T: ChannelTransport> Engine<T> {
         let Ok(messages) = self.transport().scan_channel(channel.id) else {
             return;
         };
-        self.descriptor_scan_truncated = messages
+        let scan_truncated = messages
             .iter()
-            .any(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}truncated-descriptor"));
+            .any(|m| m.caption.strip_prefix(RECORD_CAPTION_PREFIX) == Some("truncated-descriptor"));
         // Current descriptor টা ভুয়া বেশি generation এর হলে
         // তার drive_id দিয়ে ছাঁকলে আসল candidate বাদ পড়ে
         // fresh PC তে unlock আটকে যেত। জানা drive হলেই
         // ছাঁকা, নইলে সব candidate MAC যাচাইয়ে যাবে।
         let current_known = self.known_heads.contains_key(&current.drive_id);
         let mut candidates: Vec<(u64, i64, VaultDescriptor)> = self
-            .collect_descriptor_candidates(&messages)
+            .collect_descriptor_candidates(&messages, scan_truncated)
             .into_iter()
             .filter(|(_, _, d)| !current_known || d.drive_id == current.drive_id)
             .collect();
@@ -5424,7 +5791,7 @@ impl<T: ChannelTransport> Engine<T> {
         if let Some(dir) = self.state_dir.clone() {
             let wrap_path = dir.join(SESSION_WRAP_KEY_FILE);
             let key = **self.session_wrap_key.as_ref().unwrap();
-            match write_atomic_private(&wrap_path, &key) {
+            match write_atomic(&wrap_path, &key) {
                 Ok(()) => self.session_wrap_key_persisted = true,
                 Err(e) => {
                     if std::fs::remove_file(&wrap_path).is_err() && wrap_path.exists() {
@@ -7928,16 +8295,15 @@ impl<T: ChannelTransport> Engine<T> {
         // Encrypted part গুলো disk এ spool হয়, RAM এ শুধু একটা
         // chunk আর একটা part এর ciphertext থাকে split এর সময়,
         // তারপর সেটাও disk এ। বড় file এ RAM ভরবে না।
-        let spool_dir = self.spool_root().join(hex(&random_id()[..8]));
-        std::fs::create_dir_all(&spool_dir)?;
+        let spool_dir = create_spool_dir(&self.spool_root())?;
         // Spool folder এর entry ও টেকসই: pending.bin এ এই
         // path লেখা হবে, power loss এ folder হারালে resume
         // অর্ধেক part নিয়ে আটকাত।
-        sync_dir(&self.spool_root());
+        sync_dir(&self.spool_root())?;
         // Spool root নিজে নতুন বানানো হলে তার entry parent এ:
         // parent sync না হলে power loss এ root টাই হারাত।
         if let Some(parent) = self.spool_root().parent() {
-            sync_dir(parent);
+            sync_dir(parent)?;
         }
         let result = self.enqueue_spooled(
             folder,
@@ -7990,7 +8356,7 @@ impl<T: ChannelTransport> Engine<T> {
                             .is_none_or(|(index, _, _)| *index != part_index)
                         {
                             let path = spool_dir.join(format!("part-{part_index}.bin"));
-                            let file = std::fs::File::create(&path)?;
+                            let file = create_private_file(&path)?;
                             current_part = Some((part_index, file, path));
                         }
                         let (_, file, _) = current_part.as_mut().unwrap();
@@ -8049,7 +8415,7 @@ impl<T: ChannelTransport> Engine<T> {
         // Part file গুলো নিজে fsync হয়েছে, এবার spool
         // folder এর entry গুলোও: pending save এর আগে, নইলে
         // power loss এ pending থাকত, part file থাকত না।
-        sync_dir(spool_dir);
+        sync_dir(spool_dir)?;
         let parts_total = parts.len() as u32;
         let job_id = self
             .queue
@@ -9081,6 +9447,24 @@ impl<T: ChannelTransport> Engine<T> {
                         let scan_result = self.transport().scan_channel(channel.id);
                         match scan_result {
                             Ok(messages) => {
+                                // কাটা scan এ বাকি part না দেখা
+                                // মানে মোছা প্রমাণ নয়: completion
+                                // দিলে orphan থেকে যেত।
+                                if messages.iter().any(|m| {
+                                    m.caption == format!("{RECORD_CAPTION_PREFIX}truncated-scan")
+                                        || m.caption
+                                            == format!(
+                                                "{RECORD_CAPTION_PREFIX}truncated-descriptor"
+                                            )
+                                        || m.caption
+                                            == format!("{RECORD_CAPTION_PREFIX}truncated-snapshot")
+                                }) {
+                                    errors.push(
+                                        "channel scan অসম্পূর্ণ, মোছা যাচাই হয়নি, আবার চেষ্টা হবে"
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
                                 let remaining =
                                     messages.iter().any(|m| message_ids.contains(&m.message_id));
                                 if remaining {
@@ -9519,20 +9903,59 @@ impl<T: ChannelTransport> Engine<T> {
         let Some(dir) = &self.cache_dir else {
             return Ok(0);
         };
+        // মোছা ব্যর্থ হলে Err: plaintext cache পড়ে থাকা
+        // অবস্থায় lock/reset সফল বলে চালানো যাবে না।
+        // Folder টাই না থাকলে মোছার কিছু নেই।
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
         let mut removed = 0u64;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if !Self::is_cache_file_name(&entry.file_name().to_string_lossy()) {
+        let mut first_error: Option<std::io::Error> = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    first_error.get_or_insert(e);
                     continue;
                 }
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
-                        removed += meta.len();
-                    }
+            };
+            if !Self::is_cache_file_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            // Symlink/dir cache নামে থাকলে অনুসরণ করে মোছা
+            // নয়, কিন্তু সফল বলাও নয়: cache নামের entry
+            // রয়ে গেছে, ভিতরে plaintext থাকতে পারে।
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "cache folder এ অচেনা entry রয়ে গেছে",
+                        )
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed = removed.saturating_add(len),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    first_error.get_or_insert(e);
                 }
             }
         }
-        Ok(removed)
+        match first_error {
+            Some(e) => Err(e.into()),
+            None => Ok(removed),
+        }
     }
 
     /// File cache এ নামানো, আগের cache থাকলে hash মিলিয়ে
@@ -9652,7 +10075,7 @@ impl<T: ChannelTransport> Engine<T> {
             entry.manifest.total_plaintext_len,
         )?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
         // অস্থায়ী file এ নামিয়ে finish এ rename: মাঝপথে
         // বন্ধ হলে আধা cache আসল বলে চলবে না। Tmp নাম বড়
@@ -9669,15 +10092,16 @@ impl<T: ChannelTransport> Engine<T> {
             let candidate = path.with_extension(format!("part-{}", hex(&suffix)));
             match create_private_file(&candidate) {
                 Ok(file) => {
-                    drop(file);
-                    tmp = Some(candidate);
+                    // Handle ধরে রাখা: execute path আবার
+                    // খুলবে না (symlink বদলের ফাঁক নেই)।
+                    tmp = Some((candidate, file));
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        let Some(tmp) = tmp else {
+        let Some((tmp, tmp_file)) = tmp else {
             return Err(state_err("cache এর অস্থায়ী file বানানো যায়নি"));
         };
         Ok(CacheDownloadStep::Work(Box::new(PreparedCacheDownload {
@@ -9687,7 +10111,10 @@ impl<T: ChannelTransport> Engine<T> {
             transport: self.transport.clone(),
             spool_root: self.spool_root(),
             cache_path: path,
-            kind: CacheWorkKind::Download { tmp },
+            kind: CacheWorkKind::Download {
+                tmp,
+                file: Some(tmp_file),
+            },
             armed: true,
         })))
     }
@@ -9768,7 +10195,7 @@ impl<T: ChannelTransport> Engine<T> {
                     now,
                     entry.manifest.total_plaintext_len,
                 )?;
-                let CacheWorkKind::Download { tmp } = &work.kind else {
+                let CacheWorkKind::Download { tmp, .. } = &work.kind else {
                     return Err(state_err("cache download ধাপ মিলছে না"));
                 };
                 let path = work.cache_path.clone();
@@ -9858,51 +10285,16 @@ impl<T: ChannelTransport> Engine<T> {
         // গাছে stack overflow নয়, সীমা পেরোলে error জানানো।
         let mut stack: Vec<(FolderId, PathBuf, usize)> = vec![(folder, dir.to_path_buf(), 0)];
         while let Some((folder, dir, depth)) = stack.pop() {
-            // Subfolder enumeration এর পর symlink/junction
-            // বসলে বাইরে নামা নয়: read_dir এর ঠিক আগে
-            // আবার যাচাই। Root ব্যবহারকারীর বাছা, সেটা
-            // symlink হলেও চলবে। (Handle-relative traversal
-            // ছাড়া এই যাচাই আর read_dir এর মাঝের ক্ষুদ্র
-            // ফাঁক পুরো বন্ধ হয় না; file content এর পথ
-            // no-follow handle এ বন্ধ।)
-            if depth > 0
-                && std::fs::symlink_metadata(&dir)
-                    .map(|m| m.file_type().is_symlink() || !m.is_dir())
-                    .unwrap_or(true)
-            {
-                errors.push("subfolder বদলে গেছে, sync হয়নি".to_string());
-                continue;
-            }
-            let read = match std::fs::read_dir(&dir) {
-                Ok(read) => read,
+            // Identity যাচাইসহ পড়া: মাঝে folder বদলে
+            // symlink/junction বসলে entries বাতিল।
+            let entries = match sync_read_dir(&dir, depth == 0) {
+                Ok(entries) => entries,
                 Err(e) if depth == 0 => return Err(e.into()),
                 Err(e) => {
                     errors.push(format!("folder পড়া যায়নি: {e}"));
                     continue;
                 }
             };
-            let mut entries: Vec<(PathBuf, bool)> = Vec::new();
-            for entry in read {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        errors.push(format!("folder এর entry পড়া যায়নি: {e}"));
-                        continue;
-                    }
-                };
-                // DirEntry র file_type symlink অনুসরণ করে না,
-                // তবে Windows এ folder symlink/junction এর
-                // is_dir() ও true (DIRECTORY+REPARSE_POINT
-                // দুটোই থাকে), শুধু is_dir দেখলে sync বাইরের
-                // folder এ ঢুকে যেত বা ঘুরপাক খেত। Symlink
-                // স্পষ্ট করে বাদ, তারপর file/folder।
-                if let Ok(kind) = entry.file_type() {
-                    if !kind.is_symlink() && (kind.is_file() || kind.is_dir()) {
-                        entries.push((entry.path(), kind.is_dir()));
-                    }
-                }
-            }
-            entries.sort();
             let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
             for (path, is_dir) in entries {
                 let name = path
@@ -10072,45 +10464,16 @@ impl<T: ChannelTransport> Engine<T> {
         let mut errors: Vec<String> = Vec::new();
         let mut stack: Vec<(FolderId, PathBuf, usize)> = vec![(folder, dir.to_path_buf(), 0)];
         while let Some((folder, dir, depth)) = stack.pop() {
-            // Subfolder enumeration এর পর symlink/junction
-            // বসলে বাইরে নামা নয়: read_dir এর ঠিক আগে
-            // আবার যাচাই। Root ব্যবহারকারীর বাছা, সেটা
-            // symlink হলেও চলবে। (Handle-relative traversal
-            // ছাড়া এই যাচাই আর read_dir এর মাঝের ক্ষুদ্র
-            // ফাঁক পুরো বন্ধ হয় না; file content এর পথ
-            // no-follow handle এ বন্ধ।)
-            if depth > 0
-                && std::fs::symlink_metadata(&dir)
-                    .map(|m| m.file_type().is_symlink() || !m.is_dir())
-                    .unwrap_or(true)
-            {
-                errors.push("subfolder বদলে গেছে, sync হয়নি".to_string());
-                continue;
-            }
-            let read = match std::fs::read_dir(&dir) {
-                Ok(read) => read,
+            // Identity যাচাইসহ পড়া: মাঝে folder বদলে
+            // symlink/junction বসলে entries বাতিল।
+            let entries = match sync_read_dir(&dir, depth == 0) {
+                Ok(entries) => entries,
                 Err(e) if depth == 0 => return Err(e.into()),
                 Err(e) => {
                     errors.push(format!("folder পড়া যায়নি: {e}"));
                     continue;
                 }
             };
-            let mut entries: Vec<(PathBuf, bool)> = Vec::new();
-            for entry in read {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        errors.push(format!("folder এর entry পড়া যায়নি: {e}"));
-                        continue;
-                    }
-                };
-                if let Ok(kind) = entry.file_type() {
-                    if !kind.is_symlink() && (kind.is_file() || kind.is_dir()) {
-                        entries.push((entry.path(), kind.is_dir()));
-                    }
-                }
-            }
-            entries.sort();
             let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
             for (path, is_dir) in entries {
                 let name = path
@@ -10556,11 +10919,20 @@ impl<T: ChannelTransport> Engine<T> {
                 } else {
                     // পুরনো format এ part byte ভিতরেই ছিল, spool
                     // file এ নামিয়ে দেওয়া হয়।
-                    if std::fs::create_dir_all(&spool_dir).is_err() {
+                    if ensure_private_dir(&spool_dir).is_err() {
+                        self.last_error = Some("আগের upload এর অস্থায়ী folder বানানো যায়নি".into());
                         return;
                     }
                     let path = spool_dir.join(format!("part-{index}.bin"));
-                    if std::fs::write(&path, &stored).is_err() {
+                    // Private create_new: আগে থেকে বসানো
+                    // symlink/file অনুসরণ করে লেখা নয়।
+                    let written = create_private_file(&path).and_then(|mut file| {
+                        use std::io::Write as _;
+                        file.write_all(&stored)?;
+                        file.sync_all()
+                    });
+                    if written.is_err() {
+                        self.last_error = Some("আগের upload এর অংশ ফিরিয়ে আনা যায়নি".into());
                         return;
                     }
                     path
@@ -10783,7 +11155,29 @@ impl<T: ChannelTransport> Engine<T> {
                 .as_bytes(),
             )?;
         }
+        // Load না করে save হলে disk এর আসল পরিচয়টাই
+        // নেওয়া হবে, constructor এর random দিয়ে মোছা নয়।
+        if !self.device_id_persisted {
+            // পড়া না গেলে বা নষ্ট হলে random দিয়ে overwrite
+            // নয়: আসল পরিচয় হারিয়ে device তালিকায় ভুয়া
+            // নতুন entry আসত চুপচাপ। Load পথে সতর্কতা দেখিয়ে
+            // তবেই নতুন পরিচয় বসে।
+            match read_capped(&dir.join("device-id.txt"), 128) {
+                Ok(Some(bytes)) => {
+                    match std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|text| unhex16(text.trim()))
+                    {
+                        Some(id) => self.device_id = id,
+                        None => return Err(state_err("device পরিচয়ের file নষ্ট, save করা হয়নি")),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         write_atomic(&dir.join("device-id.txt"), hex(&self.device_id).as_bytes())?;
+        self.device_id_persisted = true;
         // Session wrap key গোপন file এ। State commit এর hash
         // তালিকায় নয়: গোপন চাবির hash রাখার দরকার নেই, নষ্ট
         // হলে session খুলবে না, passphrase পথ আছে।
@@ -10795,7 +11189,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         if let Some(key) = &self.session_wrap_key {
             let key = **key;
-            match write_atomic_private(&dir.join(SESSION_WRAP_KEY_FILE), &key) {
+            match write_atomic(&dir.join(SESSION_WRAP_KEY_FILE), &key) {
                 Ok(()) => {
                     let was_unpersisted = !self.session_wrap_key_persisted;
                     self.session_wrap_key_persisted = true;
@@ -10979,18 +11373,31 @@ impl<T: ChannelTransport> Engine<T> {
         // সীমার বেশি queue.bin পড়াই হবে না: নষ্ট/বসানো বিশাল
         // file memory তে তুলে startup আটকানো যাবে না, queue
         // খালি থেকে pending/channel দিয়ে হিসাব ফিরবে।
-        if let Some(bytes) =
-            read_capped(&dir.join("queue.bin"), td_core::queue::MAX_QUEUE_FILE_BYTES)
-        {
-            if let Some(queue) = UploadQueue::decode(&bytes) {
-                self.queue = queue;
+        match read_capped(&dir.join("queue.bin"), td_core::queue::MAX_QUEUE_FILE_BYTES) {
+            Ok(Some(bytes)) => {
+                if let Some(queue) = UploadQueue::decode(&bytes) {
+                    self.queue = queue;
+                } else {
+                    self.last_error =
+                        Some("queue এর হিসাব পড়া যায়নি, channel থেকে মিলিয়ে নেওয়া হবে".into());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.last_error = Some(format!("queue এর হিসাব পড়া যায়নি: {e}"));
             }
         }
         // log.bin ও cap দিয়ে পড়া: বসানো বিশাল file পুরোটা
         // memory তে তুলে startup আটকানো যাবে না।
-        if let Some(bytes) =
-            read_capped(&dir.join("log.bin"), td_core::activity::MAX_LOG_FILE_BYTES)
-        {
+        let log_bytes =
+            match read_capped(&dir.join("log.bin"), td_core::activity::MAX_LOG_FILE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.last_error = Some(format!("activity log পড়া যায়নি: {e}"));
+                    None
+                }
+            };
+        if let Some(bytes) = log_bytes {
             if let Some(mut log) = td_core::activity::decode_log(&bytes) {
                 // পুরনো log.bin এ নাম plaintext থাকতে পারে:
                 // memory তেও রাখা নয়, পরের save এ file থেকেও
@@ -11004,9 +11411,32 @@ impl<T: ChannelTransport> Engine<T> {
         // পুরনো version এর জমানো queue/log load এই ছাঁটা,
         // নইলে পরের save পর্যন্ত বড় file টাই থেকে যেত।
         self.prune_queue_and_log();
-        if let Ok(text) = std::fs::read_to_string(dir.join("device-id.txt")) {
-            if let Some(id) = unhex16(text.trim()) {
-                self.device_id = id;
+        match read_capped(&dir.join("device-id.txt"), 128) {
+            Ok(Some(bytes)) => {
+                match std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| unhex16(text.trim()))
+                {
+                    Some(id) => {
+                        self.device_id = id;
+                        self.device_id_persisted = true;
+                    }
+                    None => {
+                        // নষ্ট পরিচয় ফেরানো যায় না, নতুনটাই
+                        // বসবে পরের save এ, কিন্তু চুপচাপ নয়:
+                        // device তালিকায় নতুন entry আসবে।
+                        self.last_error =
+                            Some("device পরিচয়ের file নষ্ট, এই PC নতুন device হিসেবে আসবে".into());
+                        // সতর্কতা দেওয়া হয়েছে, পরের save এ
+                        // নতুন পরিচয়টাই বসবে।
+                        self.device_id_persisted = true;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.last_error = Some(format!("device পরিচয় পড়া যায়নি: {e}"));
+                self.device_id_persisted = true;
             }
         }
         // Session wrap key: symlink হলে পড়া নয় (অন্য জায়গার
@@ -11035,7 +11465,7 @@ impl<T: ChannelTransport> Engine<T> {
                     self.session_wrap_key_persisted = false;
                 }
                 let key = **self.session_wrap_key.as_ref().unwrap();
-                match write_atomic_private(&wrap_path, &key) {
+                match write_atomic(&wrap_path, &key) {
                     Ok(()) => self.session_wrap_key_persisted = true,
                     Err(e) => {
                         // চাবি memory তেই থাকল: session মোড়ানো
@@ -11205,8 +11635,12 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TD_HOME") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+        // Relative TD_HOME নয়: কোন folder থেকে app চালু
+        // হলো তার ওপর state এর জায়গা বদলে যেত, অন্যের
+        // বসানো relative পথে state চলেও যেতে পারত।
+        let path = PathBuf::from(dir.trim());
+        if path.is_absolute() {
+            return path;
         }
     }
     // Windows এ profile এর .telegram-drive ই আসল জায়গা
@@ -11254,6 +11688,29 @@ pub fn state_dir() -> PathBuf {
 /// কেউ বসিয়ে থাকলে state তার folder এ যেত), Unix এ শুধু
 /// owner এর অধিকার।
 pub fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state folder এর পথ absolute হতে হবে",
+        ));
+    }
+    // Custom পথের parent symlink হলে state অন্যের folder এ
+    // যেত। নিজের পরিচিত নামের ক্ষেত্রে parent হলো home,
+    // সেটা symlink হওয়া স্বাভাবিক setup, বাতিল নয়।
+    let own_name = matches!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some(".telegram-drive") | Some("TeleStash")
+    );
+    if !own_name {
+        if let Some(parent) = dir.parent() {
+            if std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "state folder এর parent symlink, ব্যবহার করা যাবে না",
+                ));
+            }
+        }
+    }
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
@@ -11273,6 +11730,73 @@ pub fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    restrict_state_dir_acl_windows(dir)?;
+    Ok(())
+}
+
+/// Windows এ state folder এ protected DACL: শুধু SYSTEM আর
+/// চলমান user, উত্তরাধিকারযোগ্য যাতে ভিতরের file ও একই
+/// আটকানো ACL পায়। আগে profile এর উত্তরাধিকার ACL ই
+/// থাকত, shared PC তে অন্য user state পড়তে পারত।
+#[cfg(windows)]
+fn restrict_state_dir_acl_windows(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sid = current_user_sid_string().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "current user SID পাওয়া যায়নি",
+        )
+    })?;
+    let sddl: Vec<u16> = format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})\0")
+        .encode_utf16()
+        .collect();
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut present: i32 = 0;
+        let mut defaulted: i32 = 0;
+        let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        let status = if ok != 0 && present != 0 && !dacl.is_null() {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        } else {
+            u32::MAX
+        };
+        LocalFree(descriptor as _);
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
     }
     Ok(())
 }
@@ -11522,15 +12046,28 @@ mod tests {
         (engine, codes)
     }
 
+    /// State ধরে login: ভাগ করা transport আগে থেকেই
+    /// authorized থাকলে login_phone সরাসরি NeedsChannel এ
+    /// যায়, তখন code/password ধাপ ডাকা যাবে না (guard
+    /// বাতিল করে, আসল app ও state ধরেই ডাকে)।
+    fn login_test_engine(engine: &mut Engine<FakeTransport>) {
+        engine.login_phone("+8801000000000").unwrap();
+        if engine.state == SetupState::NeedsCode {
+            engine.login_code("12345").unwrap();
+        }
+        if engine.state == SetupState::NeedsPassword {
+            engine.login_password("hunter2").unwrap();
+        }
+        assert_eq!(engine.state, SetupState::NeedsChannel);
+    }
+
     fn fresh_engine(
         transport: Arc<Mutex<FakeTransport>>,
         channel: ChannelRef,
     ) -> Engine<FakeTransport> {
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         fresh.choose_existing_channel(channel).unwrap();
         fresh
     }
@@ -11574,6 +12111,176 @@ mod tests {
         assert!(engine
             .enqueue_upload_file_nofollow(ROOT_FOLDER_ID, &link, 1_700_000_000)
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn descriptor_flood_cannot_evict_oldest_or_anchor_and_flag_resets() {
+        let (mut engine, _codes) = setup_engine();
+        let genuine = engine.descriptor.clone().unwrap();
+        let mut messages = vec![ScannedMessage {
+            message_id: 1,
+            date_unix: 0,
+            caption: format!("{RECORD_CAPTION_PREFIX}descriptor"),
+            document: Some(genuine.encode()),
+        }];
+        // ভুয়া বেশি generation এর flood: generation ধরে
+        // truncate করলে আসল gen-1 copy cap এর বাইরে যেত।
+        for i in 0..400i64 {
+            let mut fake = genuine.clone();
+            fake.generation = 1_000 + i as u64;
+            messages.push(ScannedMessage {
+                message_id: 2 + i,
+                date_unix: 0,
+                caption: format!("{RECORD_CAPTION_PREFIX}descriptor"),
+                document: Some(fake.encode()),
+            });
+        }
+        let candidates = engine.collect_descriptor_candidates(&messages, false);
+        assert_eq!(candidates.len(), 288);
+        assert!(
+            candidates
+                .iter()
+                .any(|(_, _, d)| d.encode() == genuine.encode()),
+            "flood আসল পুরনো descriptor ঠেলে দিয়েছে"
+        );
+        assert!(engine.descriptor_scan_truncated);
+        // পরের পরিষ্কার scan এ truncated চিহ্ন আটকে থাকে না।
+        let clean = engine.collect_descriptor_candidates(&messages[..1], false);
+        assert_eq!(clean.len(), 1);
+        assert!(!engine.descriptor_scan_truncated);
+        // Trying order দুই প্রান্ত থেকে: কম generation এর
+        // আসলটা Argon2 budget এর শুরুতেই আসে, শুধু বেশি
+        // generation এর flood আগে নয়।
+        engine.descriptor = None;
+        engine.descriptor_candidates = candidates.into_iter().map(|(_, _, d)| d).collect();
+        let order = engine.descriptor_candidate_list();
+        assert_eq!(order[0].encode(), genuine.encode());
+        assert!(order[1].generation > 1_000);
+        // Channel বদলের reset scan এর truncated চিহ্ন
+        // মুছবে না: unlock এর refresh scan ব্যর্থ হলেও
+        // কাটা তালিকায় fail-closed যাচাই থাকবে।
+        engine.descriptor = Some(genuine.clone());
+        engine
+            .transport()
+            .post_record(999, "descriptor", &genuine.encode())
+            .unwrap();
+        for i in 0..400u64 {
+            let mut fake = genuine.clone();
+            fake.generation = 2_000 + i;
+            engine
+                .transport()
+                .post_record(999, "descriptor", &fake.encode())
+                .unwrap();
+        }
+        engine
+            .choose_existing_channel(ChannelRef {
+                id: 999,
+                title: "Other".into(),
+            })
+            .unwrap();
+        assert!(engine.descriptor_scan_truncated);
+    }
+
+    #[test]
+    fn login_calls_do_not_clobber_ready_state() {
+        let (mut engine, _codes) = setup_engine();
+        assert_eq!(engine.state, SetupState::Ready);
+        assert!(engine.login_phone("+8801000000000").is_err());
+        assert!(engine.login_code("12345").is_err());
+        assert!(engine.login_password("hunter2").is_err());
+        assert_eq!(engine.state, SetupState::Ready);
+        assert!(engine.is_unlocked());
+    }
+
+    #[test]
+    fn positional_hash_and_shrink_detection() {
+        let dir = std::env::temp_dir().join(format!("td-positional-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // Clone করা handle থেকে সমান্তরাল hash: offset
+        // ভাগ হলে ফল গুলিয়ে যেত।
+        let file = open_regular_nofollow(&path).unwrap();
+        let expected = hash_reader(file.try_clone().unwrap()).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let clone = file.try_clone().unwrap();
+                std::thread::spawn(move || hash_reader(clone).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), expected);
+        }
+        // Prepare এর পর file কমে গেলে কাটা রূপ upload নয়।
+        let (mut engine, _codes) = setup_engine();
+        engine.spool_dir = Some(dir.join("spool"));
+        let prepared = engine
+            .prepare_enqueue_upload_file_as_nofollow(ROOT_FOLDER_ID, &path, "source.bin", 100)
+            .unwrap();
+        std::fs::write(&path, &data[..1_000]).unwrap();
+        assert!(prepared.execute().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_clear_failure_and_read_capped_reasons_surface() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-cache-err-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Cache folder এর জায়গায় file: পড়াই যাবে না,
+        // clear সফল বলে চালানো যাবে না।
+        let not_a_dir = dir.join("cache");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        engine.cache_dir = Some(not_a_dir);
+        assert!(engine.clear_cache().is_err());
+        engine.reset_drive_state();
+        assert!(
+            engine
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("cache মোছা যায়নি")),
+            "{:?}",
+            engine.last_error
+        );
+        // read_capped: না থাকা, সীমার বেশি, ঠিকঠাক আলাদা।
+        assert_eq!(read_capped(&dir.join("missing.bin"), 10).unwrap(), None);
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 100]).unwrap();
+        assert!(read_capped(&big, 10).is_err());
+        assert_eq!(read_capped(&big, 100).unwrap().unwrap().len(), 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_before_load_keeps_existing_device_id() {
+        let dir = std::env::temp_dir().join(format!("td-device-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = [9u8; 16];
+        std::fs::write(dir.join("device-id.txt"), hex(&known)).unwrap();
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        assert_ne!(engine.device_id, known);
+        engine.save_local_state(&dir).unwrap();
+        assert_eq!(engine.device_id, known);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("device-id.txt")).unwrap(),
+            hex(&known)
+        );
+        // নষ্ট file থাকলে save-before-load random দিয়ে
+        // overwrite নয়, error আর file অক্ষত।
+        std::fs::write(dir.join("device-id.txt"), "garbage").unwrap();
+        let mut engine2 =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        assert!(engine2.save_local_state(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("device-id.txt")).unwrap(),
+            "garbage"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12597,9 +13304,7 @@ mod tests {
         let transport = engine.transport_handle();
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         let existing = fresh.choose_existing_channel(channel).unwrap();
         assert!(existing);
         assert_eq!(fresh.state, SetupState::NeedsPassphrase { existing: true });
@@ -12952,9 +13657,7 @@ mod tests {
         let transport = engine.transport_handle();
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         fresh.choose_existing_channel(channel).unwrap();
         fresh.unlock("river lantern mango bridge cloud").unwrap();
         assert_eq!(fresh.state, SetupState::Ready);
@@ -12994,9 +13697,7 @@ mod tests {
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
         fresh.load_local_state(&dir);
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         fresh.choose_existing_channel(channel).unwrap();
         assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -13174,9 +13875,7 @@ mod tests {
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
         fresh.known_heads.insert([0u8; 16], legacy);
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         fresh.choose_existing_channel(channel).unwrap();
         assert!(fresh.known_heads.contains_key(&[0u8; 16]));
         assert_eq!(fresh.known_snapshot_sequence, 0);
@@ -13194,9 +13893,7 @@ mod tests {
         let mut other =
             Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
         other.known_heads.insert([0u8; 16], legacy);
-        other.login_phone("+8801000000000").unwrap();
-        other.login_code("12345").unwrap();
-        other.login_password("hunter2").unwrap();
+        login_test_engine(&mut other);
         other.create_channel("Other").unwrap();
         let codes = other
             .set_passphrase("river lantern mango bridge cloud")
@@ -13493,9 +14190,7 @@ mod tests {
         let transport = engine.transport_handle();
         let mut fresh =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
-        fresh.login_phone("+8801000000000").unwrap();
-        fresh.login_code("12345").unwrap();
-        fresh.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh);
         fresh.choose_existing_channel(channel.clone()).unwrap();
         fresh.unlock("river lantern mango bridge cloud").unwrap();
         let stamped = fresh.index.files[&file_id]
@@ -13509,9 +14204,7 @@ mod tests {
         let transport = fresh.transport_handle();
         let mut fresh2 =
             Engine::with_transport_handle(transport, Settings::default()).with_test_params();
-        fresh2.login_phone("+8801000000000").unwrap();
-        fresh2.login_code("12345").unwrap();
-        fresh2.login_password("hunter2").unwrap();
+        login_test_engine(&mut fresh2);
         fresh2.choose_existing_channel(channel).unwrap();
         fresh2.unlock("river lantern mango bridge cloud").unwrap();
         // দ্বিতীয় load এ stamp আবার বসলে সেটা তখনকার সময়,
@@ -13605,6 +14298,35 @@ mod tests {
         engine.clear_cache().unwrap();
         assert!(engine.verified_cache.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sid_string_strict_shape() {
+        assert!(is_valid_sid_string("S-1-5-21-100-200-300-1001"));
+        assert!(is_valid_sid_string("S-1-5-18"));
+        assert!(!is_valid_sid_string("S-"));
+        assert!(!is_valid_sid_string("S-1-5"));
+        assert!(!is_valid_sid_string("S-2-5-18"));
+        assert!(!is_valid_sid_string("S-1--18"));
+        assert!(!is_valid_sid_string("S-1-5-18)(A;;GA;;;WD"));
+        assert!(!is_valid_sid_string("S-1-5-4294967296"));
+        assert!(!is_valid_sid_string("relative/path"));
+        assert!(ensure_state_dir(Path::new("relative-state")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_read_dir_refuses_symlink_subfolder() {
+        let base = std::env::temp_dir().join(format!("td-sync-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real").join("a.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert!(sync_read_dir(&base.join("link"), false).is_err());
+        assert_eq!(sync_read_dir(&base.join("real"), false).unwrap().len(), 1);
+        // Custom state পথের parent symlink ও বাতিল।
+        assert!(ensure_state_dir(&base.join("link").join("state")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -14109,7 +14831,7 @@ mod tests {
         }
         let target = dir.join("state.txt");
         write_atomic(&target, b"new state").unwrap();
-        write_atomic_private(&target, b"secret state").unwrap();
+        write_atomic(&target, b"secret state").unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"original");
         assert_eq!(std::fs::read(&target).unwrap(), b"secret state");
         assert!(!std::fs::symlink_metadata(&target)
