@@ -574,10 +574,15 @@ begin
     end;
     if ServiceExists and not ExecSc('delete {#ServiceName}') then
     begin
+      { Abort before deleting files/registry: continuing would
+        leave a service pointing at a deleted exe, and the
+        drive would come back broken after reboot. }
       Log('Service delete failed during uninstall.');
       if not UninstallSilent then
         MsgBox('The Tele Stash drive service could not be removed.' + #13#10 +
           'Please restart Windows and uninstall again.', mbError, MB_OK);
+      RaiseException('The Tele Stash drive service could not be removed. ' +
+        'Restart Windows and uninstall again.');
     end;
     { Per-user icon/autostart already cleared by the app as
       the original user ([UninstallRun] --uninstall-cleanup);
