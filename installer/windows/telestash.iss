@@ -140,16 +140,11 @@ Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowai
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-; Per-user HKCU icon/autostart cleanup must run as the
-; original user: the elevated uninstaller's HKCU may be a
-; different admin's hive. The app clears its own icon/label
-; (restoring backups) and Run entry, then exits.
-Filename: "{app}\TeleStash.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "UserCleanup"
-; Backstop only; CurUninstallStepChanged already stopped and
-; deleted the service before files go. Full {sys} path so a
-; planted sc.exe earlier in PATH never runs as admin.
-Filename: "{sys}\sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
-Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteService"
+; Only the icon-cache refresh here. Service stop/delete and
+; per-user cleanup run in CurUninstallStepChanged, in order,
+; after the service is really stopped: [UninstallRun] runs
+; first, before that code, so cleanup there would leave a
+; half-uninstalled state if the service stop then aborted.
 Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait; Check: Ie4uinitExists; RunOnceId: "RefreshIcons"
 
 [Code]
@@ -556,6 +551,7 @@ var
   CacheDir: String;
   StateDir: String;
   Letter: String;
+  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -584,9 +580,16 @@ begin
       RaiseException('The Tele Stash drive service could not be removed. ' +
         'Restart Windows and uninstall again.');
     end;
-    { Per-user icon/autostart already cleared by the app as
-      the original user ([UninstallRun] --uninstall-cleanup);
-      the elevated uninstaller does not touch HKCU. }
+    { Per-user HKCU icon/autostart cleanup as the original
+      user: the elevated uninstaller's HKCU may be a
+      different admin's hive, and runasoriginaluser is not
+      valid in [UninstallRun]. ShellExecAsOriginalUser is.
+      Runs after service stop/delete succeeded and before
+      the HKLM key and files go, so an abort above leaves
+      icon/autostart/service untouched. }
+    ShellExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
+      '--uninstall-cleanup=' + Letter, '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode);
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
     { Ask before deleting the cache, never silently. In a silent
       uninstall MsgBox would return the default Yes, so skip the
