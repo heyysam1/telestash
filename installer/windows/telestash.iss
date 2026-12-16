@@ -203,7 +203,7 @@ begin
     if (Length(S) = 1) or ((Length(S) = 2) and (Copy(S, 2, 1) = ':')) then
     begin
       S := UpperCase(Copy(S, 1, 1));
-      if (S >= 'A') and (S <= 'Z') then
+      if (S >= 'D') and (S <= 'Z') then
         Result := S;
     end;
   end;
@@ -234,7 +234,7 @@ begin
   begin
     S := Trim(S);
     if (Length(S) = 1) or ((Length(S) = 2) and (Copy(S, 2, 1) = ':')) then
-      Valid := (UpperCase(Copy(S, 1, 1)) >= 'A') and
+      Valid := (UpperCase(Copy(S, 1, 1)) >= 'D') and
         (UpperCase(Copy(S, 1, 1)) <= 'Z');
   end;
   if not Valid then
@@ -393,7 +393,12 @@ end;
 
 function WinFspMissing: Boolean;
 begin
-  Result := not FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll'));
+  { WinFsp installs under Program Files (x86) even for the
+    x64 build; {commonpf} in 64-bit mode is Program Files,
+    so checking only there always reported missing and
+    re-ran the MSI on every install. Check both. }
+  Result := not (FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')));
 end;
 
 procedure InstallWinFsp;
@@ -546,6 +551,47 @@ begin
   Result := (Attrs <> $FFFFFFFF) and ((Attrs and $400) <> 0);
 end;
 
+{ DelTree follows junctions nested inside the tree: only the
+  top folder was checked, so a junction planted inside
+  cache/state could point the elevated uninstaller at
+  another folder. Delete recursively by hand and never
+  descend into a reparse point; the link itself is removed
+  with RemoveDir/DeleteFile, its target is untouched. }
+procedure SafeDelTree(const Dir: String);
+var
+  FindRec: TFindRec;
+  Path: String;
+begin
+  if IsReparsePoint(Dir) then
+  begin
+    RemoveDir(Dir);
+    Exit;
+  end;
+  if FindFirst(Dir + '\*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          Path := Dir + '\' + FindRec.Name;
+          if IsReparsePoint(Path) then
+          begin
+            if not RemoveDir(Path) then
+              DeleteFile(Path);
+          end
+          else if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            SafeDelTree(Path)
+          else
+            DeleteFile(Path);
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  RemoveDir(Dir);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CacheDir: String;
@@ -622,14 +668,14 @@ begin
         if MsgBox('Delete the local cache in ' + CacheDir + '?' + #13#10 +
                   'Your files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
-          DelTree(CacheDir, True, True, True);
+          SafeDelTree(CacheDir);
       end;
       if (StateDir <> '') and DirExists(StateDir) then
       begin
         if MsgBox('Also delete local sign-in, settings and unfinished uploads in ' + StateDir + '?' + #13#10 + 'You will need your passphrase or a recovery code ' +
                   'to open the drive again. Files in Telegram are not touched.',
                   mbConfirmation, MB_YESNO) = IDYES then
-          DelTree(StateDir, True, True, True);
+          SafeDelTree(StateDir);
       end;
     end;
   end;
