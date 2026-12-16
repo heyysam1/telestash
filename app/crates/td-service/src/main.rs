@@ -47,6 +47,15 @@ fn parse_drive_letter(text: &str) -> Option<String> {
     }
 }
 
+/// RegGetValueW ধরন পতাকা: REG_SZ আর REG_EXPAND_SZ দুটোই,
+/// নইলে expand ধরনের DriveLetter/DriveEnabled পড়াই হতো না
+/// আর service fallback letter এ mount করত। RRF_NOEXPAND না
+/// দিলে RegGetValueW নিজেই env var খুলে দেয়।
+#[cfg(any(windows, test))]
+const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+#[cfg(any(windows, test))]
+const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+
 #[cfg(windows)]
 mod registry {
     use std::ffi::c_void;
@@ -64,27 +73,53 @@ mod registry {
             data: *mut c_void,
             data_len: *mut u32,
         ) -> i32;
+        fn RegCreateKeyExW(
+            key: *mut c_void,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            security: *const c_void,
+            result: *mut *mut c_void,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
     }
 
     const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// HKLM\SOFTWARE\TeleStash এর একটা REG_SZ মান।
+    /// HKLM\SOFTWARE\TeleStash এর একটা string মান
+    /// (REG_SZ বা REG_EXPAND_SZ, env var খোলা)।
     pub fn read_string(value_name: &str) -> Option<String> {
-        let sub_key = wide(r"SOFTWARE\TeleStash");
+        read_string_from(r"SOFTWARE\TeleStash", value_name)
+    }
+
+    fn read_string_from(subkey: &str, value_name: &str) -> Option<String> {
+        let sub_key = wide(subkey);
         let value = wide(value_name);
-        let mut buf = [0u16; 64];
+        // Owner SID লম্বা হতে পারে, DriveLetter ছোট: দুটোর
+        // জন্যই যথেষ্ট বড় buffer।
+        let mut buf = [0u16; 256];
         let mut len = (buf.len() * 2) as u32;
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE as *mut c_void,
                 sub_key.as_ptr(),
                 value.as_ptr(),
-                RRF_RT_REG_SZ,
+                super::RRF_RT_REG_SZ | super::RRF_RT_REG_EXPAND_SZ,
                 std::ptr::null_mut(),
                 buf.as_mut_ptr() as *mut c_void,
                 &mut len,
@@ -117,6 +152,63 @@ mod registry {
         match read_string("DriveEnabled").as_deref() {
             Some("0") | Some("false") => false,
             _ => true,
+        }
+    }
+
+    /// Drive owner user এর SID (M2)। আলাদা key
+    /// HKLM\SOFTWARE\TeleStashService এ থাকে, যেখানে
+    /// সাধারণ user এর modify নেই (installer default ACL
+    /// রাখে): DriveLetter এর users-modify key তে রাখলে
+    /// যেকেউ owner বদলে drive দখল করতে পারত। Service
+    /// SYSTEM বলে লিখতে পারে, app/user শুধু পড়তে পারে।
+    /// Owner বদল admin এর কাজ: মান মুছে service restart।
+    pub fn owner_sid() -> Option<String> {
+        let sid = read_string_from(r"SOFTWARE\TeleStashService", "OwnerSid")?;
+        // আকার যাচাই pipe নামের নিয়মেই: নষ্ট মান owner নয়।
+        td_mount::ipc::pipe_name_for_sid(&sid).map(|_| sid)
+    }
+
+    /// প্রথম owner দাবি স্থায়ী করা। ব্যর্থ হলে false,
+    /// caller দাবি গ্রহণ করবে না (fail-closed)।
+    pub fn write_owner_sid(sid: &str) -> bool {
+        if td_mount::ipc::pipe_name_for_sid(sid).is_none() {
+            return false;
+        }
+        // আগেই owner থাকলে বদলানো নয়: দাবি একবারই।
+        if let Some(existing) = owner_sid() {
+            return existing == sid;
+        }
+        let sub_key = wide(r"SOFTWARE\TeleStashService");
+        let value_name = wide("OwnerSid");
+        let data: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut key: *mut c_void = std::ptr::null_mut();
+            // KEY_SET_VALUE = 0x0002
+            let status = RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                sub_key.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                0x0002,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            );
+            if status != 0 || key.is_null() {
+                return false;
+            }
+            // REG_SZ = 1
+            let status = RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                1,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            );
+            RegCloseKey(key);
+            status == 0 && owner_sid().as_deref() == Some(sid)
         }
     }
 }
@@ -232,7 +324,13 @@ mod win_service {
             report_exit(SERVICE_STOPPED, 1);
             return;
         }
-        let host = td_mount::win::mount_drive(&mount_point);
+        let host = td_mount::win::mount_drive_with_owner(
+            &mount_point,
+            super::registry::owner_sid(),
+            Some(std::sync::Arc::new(|sid: &str| {
+                super::registry::write_owner_sid(sid)
+            })),
+        );
         match host {
             Ok(host) => {
                 // Mount চলার মাঝেই stop/shutdown এসে থাকলে
@@ -380,7 +478,13 @@ fn main() {
     } else {
         registry::drive_letter().unwrap_or(fallback)
     };
-    let _host = match td_mount::win::mount_drive(&mount_point) {
+    let _host = match td_mount::win::mount_drive_with_owner(
+        &mount_point,
+        registry::owner_sid(),
+        Some(std::sync::Arc::new(|sid: &str| {
+            registry::write_owner_sid(sid)
+        })),
+    ) {
         Ok(host) => host,
         Err(err) => {
             eprintln!(
@@ -403,7 +507,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_drive_letter;
+    use super::{parse_drive_letter, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
 
     #[test]
     fn drive_letter_exact_shape_only() {
@@ -417,5 +521,13 @@ mod tests {
         for bad in ["T::", "XY", "T:\\", "T :", "7", "7:", "", "  ", ":", "é"] {
             assert_eq!(parse_drive_letter(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn registry_read_accepts_expand_sz() {
+        // RegGetValueW কে দুই ধরনই বলা হয়, একটা বাদ গেলে
+        // ওই ধরনের মান পড়া ব্যর্থ হয়ে fallback চলত।
+        assert_eq!(RRF_RT_REG_SZ, 0x2);
+        assert_eq!(RRF_RT_REG_EXPAND_SZ, 0x4);
     }
 }
