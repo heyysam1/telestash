@@ -32,8 +32,8 @@ const DEVICE_ID: [u8; 16] = [1u8; 16];
 fn weak_kdf() -> KdfParams {
     // শুধু test এর জন্য, আসল app এ default শক্ত parameter।
     KdfParams {
-        memory_kib: 8 * 1024,
-        iterations: 1,
+        memory_kib: 19 * 1024,
+        iterations: 2,
         parallelism: 1,
     }
 }
