@@ -25,8 +25,17 @@
 ; letter from Settings without admin, and grants interactive
 ; users start/stop rights on the service itself (sc sdset).
 ; The key holds only DriveLetter/DriveEnabled and the service
-; validates both strictly, so the worst a signed-in user can
-; do is what Settings already allows. Upgrades
+; validates the letter strictly (D:-Z: only; enabled
+; treats only 0/false as off), so
+; the worst another signed-in user can do is disable the
+; drive or move its letter within D:-Z: - a local denial of
+; service, no code execution and no access to the owner's
+; files. Interactive users can already start/stop the
+; service (sdset below), so this grant only adds persistence
+; across reboot. Removing it needs drive state to move
+; behind authenticated service IPC, which also means the
+; service must stay running while the drive is removed;
+; that redesign is deliberately not rushed. Upgrades
 ; keep the existing letter/enabled values.
 
 #define AppName "Tele Stash"
@@ -534,68 +543,27 @@ begin
   end;
 end;
 
-{ The elevated uninstaller never trusts a registry path for
-  deletion: HKLM\SOFTWARE\TeleStash is writable by local
-  users, so a planted StateDir value could point the admin
-  uninstaller at another user's folder. Only this user's own
-  profile folder is offered, with the exact path in the prompt,
-  and reparse points (junctions) are never followed. }
-function GetFileAttributesW(FileName: String): Cardinal;
-  external 'GetFileAttributesW@kernel32.dll stdcall';
-
-function IsReparsePoint(const Path: String): Boolean;
+{ Deleting the user's cache/state is NOT done here: this
+  uninstaller is elevated, and even a junction-aware
+  recursive delete has a check-then-descend race a local
+  process could win by swapping a folder for a junction
+  mid-walk, turning it into privileged deletion elsewhere.
+  Instead the app is run as the original user with a delete
+  flag; it re-validates its own state folder and deletes
+  without following links, with only that user's rights. }
+function DeleteAsOriginalUser(const Flag: String): Boolean;
 var
-  Attrs: Cardinal;
+  ResultCode: Integer;
 begin
-  Attrs := GetFileAttributesW(Path);
-  Result := (Attrs <> $FFFFFFFF) and ((Attrs and $400) <> 0);
-end;
-
-{ DelTree follows junctions nested inside the tree: only the
-  top folder was checked, so a junction planted inside
-  cache/state could point the elevated uninstaller at
-  another folder. Delete recursively by hand and never
-  descend into a reparse point; the link itself is removed
-  with RemoveDir/DeleteFile, its target is untouched. }
-procedure SafeDelTree(const Dir: String);
-var
-  FindRec: TFindRec;
-  Path: String;
-begin
-  if IsReparsePoint(Dir) then
-  begin
-    RemoveDir(Dir);
-    Exit;
-  end;
-  if FindFirst(Dir + '\*', FindRec) then
-  begin
-    try
-      repeat
-        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
-        begin
-          Path := Dir + '\' + FindRec.Name;
-          if IsReparsePoint(Path) then
-          begin
-            if not RemoveDir(Path) then
-              DeleteFile(Path);
-          end
-          else if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-            SafeDelTree(Path)
-          else
-            DeleteFile(Path);
-        end;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-  RemoveDir(Dir);
+  Result := ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
+      Flag, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    and (ResultCode = 0);
+  if not Result then
+    Log('Uninstall delete as original user failed: ' + Flag);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  CacheDir: String;
-  StateDir: String;
   Letter: String;
   ResultCode: Integer;
 begin
@@ -642,41 +610,30 @@ begin
       questions and keep the data. Channel data is never touched. }
     if not UninstallSilent then
     begin
-      { Local state lives in %USERPROFILE%\.telegram-drive and
-        the cache inside it. Ask about each, delete neither
-        silently. Channel data in Telegram is never touched. }
-      { Only this user's own profile folder, never a path from
-        the registry. If uninstall was elevated with another
-        admin's credentials this is that admin's folder and the
-        original user's state simply stays, which is the safe
-        outcome. }
-      StateDir := ExpandConstant('{userprofile}\.telegram-drive');
-      if IsReparsePoint(StateDir) then
-        StateDir := '';
-      if not (FileExists(StateDir + '\settings.txt') or
-              FileExists(StateDir + '\channel.txt') or
-              FileExists(StateDir + '\device-id.txt')) then
-        StateDir := '';
-      if StateDir = '' then
-        CacheDir := ''
-      else
-        CacheDir := StateDir + '\cache';
-      if (CacheDir <> '') and IsReparsePoint(CacheDir) then
-        CacheDir := '';
-      if (CacheDir <> '') and DirExists(CacheDir) then
-      begin
-        if MsgBox('Delete the local cache in ' + CacheDir + '?' + #13#10 +
-                  'Your files in Telegram are not touched.',
-                  mbConfirmation, MB_YESNO) = IDYES then
-          SafeDelTree(CacheDir);
-      end;
-      if (StateDir <> '') and DirExists(StateDir) then
-      begin
-        if MsgBox('Also delete local sign-in, settings and unfinished uploads in ' + StateDir + '?' + #13#10 + 'You will need your passphrase or a recovery code ' +
-                  'to open the drive again. Files in Telegram are not touched.',
-                  mbConfirmation, MB_YESNO) = IDYES then
-          SafeDelTree(StateDir);
-      end;
+      { Local state lives in the original user's
+        .telegram-drive folder and the cache inside it. The
+        prompts name no path: this uninstaller may be elevated
+        with another admin's credentials, so its own profile
+        path is not necessarily the folder that will be
+        deleted. The app, running as the original user,
+        re-validates its own marked state folder before
+        deleting anything; if there is none, nothing happens.
+        Channel data in Telegram is never touched. }
+      if MsgBox('Delete your local Tele Stash cache?' + #13#10 +
+                'Your files in Telegram are not touched.',
+                mbConfirmation, MB_YESNO) = IDYES then
+        if not DeleteAsOriginalUser('--uninstall-delete-cache') then
+          MsgBox('The local cache could not be fully deleted. ' +
+            'It stays in your .telegram-drive folder.',
+            mbInformation, MB_OK);
+      if MsgBox('Also delete your local sign-in, settings and unfinished uploads?' + #13#10 +
+                'You will need your passphrase or a recovery code ' +
+                'to open the drive again. Files in Telegram are not touched.',
+                mbConfirmation, MB_YESNO) = IDYES then
+        if not DeleteAsOriginalUser('--uninstall-delete-state') then
+          MsgBox('Local sign-in and settings could not be fully deleted. ' +
+            'They stay in your .telegram-drive folder.',
+            mbInformation, MB_OK);
     end;
   end;
 end;
