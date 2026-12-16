@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "Tele Stash desktop app (Slint UI, tray, upload/download engine)"
 
+[features]
+test-utils = []
+
+[dev-dependencies]
+td-app = { path = ".", features = ["test-utils"] }
+
 [dependencies]
 td-core = { path = "../td-core" }
 td-mount = { path = "../td-mount" }
@@ -51,6 +57,10 @@ slint-build = "1"
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
+
+# O_NOFOLLOW/O_NONBLOCK constants, platform values differ.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Named pipe server for the T: drive service, Windows only.
 [target.'cfg(windows)'.dependencies]
