@@ -11,8 +11,10 @@
 //!   শতাংশ বা ভুয়া সীমা এখানে নেই, শুধু আসল সংখ্যা।
 //!
 //! দিনের সীমানা ব্যবহারকারীর timezone অনুযায়ী, তাই সব হিসাবে
-//! `tz_offset_secs` লাগে (Dhaka হলে 6*3600)। তারিখ বের করা নিজের
-//! হিসাবেই, বাইরের date library নয়, যাতে core হালকা থাকে।
+//! timestamp অনুযায়ী offset দেওয়ার closure লাগে: DST বদল বা
+//! ভ্রমণে একটাই স্থির offset ধরলে পুরনো entry ভুল দিনে পড়ত।
+//! তারিখ বের করা নিজের হিসাবেই, বাইরের date library নয়, যাতে
+//! core হালকা থাকে; আসল local offset app বসিয়ে দেয়।
 
 use std::collections::BTreeMap;
 
@@ -65,6 +67,10 @@ fn days_from_civil(date: Date) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146_097 + doe - 719_468
 }
+
+/// কোনো unix timestamp এ স্থানীয় timezone এর UTC থেকে সরে
+/// থাকা সেকেন্ডে। Timestamp অনুযায়ী, স্থির সংখ্যা নয়।
+pub type TzOffset<'a> = &'a dyn Fn(i64) -> i64;
 
 /// Unix second কে স্থানীয় তারিখে ভাঙা।
 pub fn date_of(unix: i64, tz_offset_secs: i64) -> Date {
@@ -355,7 +361,7 @@ pub fn month_activity(
     entries: &[LogEntry],
     year: i32,
     month: u32,
-    tz_offset_secs: i64,
+    tz_offset: TzOffset,
     device: Option<&DeviceId>,
     filter: ActivityFilter,
 ) -> MonthActivity {
@@ -375,7 +381,7 @@ pub fn month_activity(
                 continue;
             }
         }
-        let date = date_of(entry.at_unix, tz_offset_secs);
+        let date = date_of(entry.at_unix, tz_offset(entry.at_unix));
         if date.year != year || date.month != month {
             continue;
         }
@@ -424,7 +430,7 @@ pub fn heat_level(day_bytes: u64, month_max_bytes: u64) -> u8 {
 pub fn day_activity(
     entries: &[LogEntry],
     date: Date,
-    tz_offset_secs: i64,
+    tz_offset: TzOffset,
     device: Option<&DeviceId>,
 ) -> DayTotal {
     let mut total = DayTotal {
@@ -441,7 +447,7 @@ pub fn day_activity(
                 continue;
             }
         }
-        if date_of(entry.at_unix, tz_offset_secs) != date {
+        if date_of(entry.at_unix, tz_offset(entry.at_unix)) != date {
             continue;
         }
         match entry.kind {
@@ -476,13 +482,13 @@ pub fn device_month_bytes(
     device: &DeviceId,
     year: i32,
     month: u32,
-    tz_offset_secs: i64,
+    tz_offset: TzOffset,
 ) -> (u64, u64) {
     let activity = month_activity(
         entries,
         year,
         month,
-        tz_offset_secs,
+        tz_offset,
         Some(device),
         ActivityFilter::All,
     );
@@ -515,7 +521,7 @@ pub fn storage_stats(
     index: &DriveIndex,
     entries: &[LogEntry],
     now_unix: i64,
-    tz_offset_secs: i64,
+    tz_offset: TzOffset,
 ) -> StorageStats {
     let mut stats = StorageStats {
         total_stored_bytes: index.total_stored_bytes(),
@@ -543,12 +549,12 @@ pub fn storage_stats(
         .values()
         .filter(|f| f.parent.is_some() && !f.trashed)
         .count();
-    let today = date_of(now_unix, tz_offset_secs);
+    let today = date_of(now_unix, tz_offset(now_unix));
     let month = month_activity(
         entries,
         today.year,
         today.month,
-        tz_offset_secs,
+        tz_offset,
         None,
         ActivityFilter::All,
     );
@@ -619,6 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn month_activity_uses_offset_at_each_timestamp() {
+        // DST শেষ: 2026-11-01 06:00 UTC থেকে offset -4h বদলে
+        // -5h। তার আগের 04:30 UTC স্থানীয় 00:30, অর্থাৎ
+        // নভেম্বরেই; স্থির -5h ধরলে অক্টোবরে পড়ে যেত।
+        let transition = ts(2026, 11, 1, 6);
+        let offset = move |at: i64| {
+            if at < transition {
+                -4 * 3600
+            } else {
+                -5 * 3600
+            }
+        };
+        let entries = vec![entry(ts(2026, 11, 1, 4) + 1800, 1, LogKind::Upload, 70)];
+        let november = month_activity(&entries, 2026, 11, &offset, None, ActivityFilter::All);
+        assert_eq!(november.uploaded, 70);
+        assert_eq!(november.days[0].uploaded, 70);
+        let october = month_activity(&entries, 2026, 10, &offset, None, ActivityFilter::All);
+        assert_eq!(october.uploaded, 0);
+    }
+
+    #[test]
     fn month_activity_counts_days_busiest_and_device_split() {
         let entries = vec![
             entry(ts(2026, 12, 9, 6), 1, LogKind::Upload, 600),
@@ -631,14 +658,21 @@ mod tests {
                 ..entry(ts(2026, 12, 9, 8), 1, LogKind::Upload, 5000)
             },
         ];
-        let month = month_activity(&entries, 2026, 12, DHAKA, None, ActivityFilter::All);
+        let month = month_activity(&entries, 2026, 12, &|_| DHAKA, None, ActivityFilter::All);
         assert_eq!(month.days.len(), 31);
         assert_eq!(month.uploaded, 750);
         assert_eq!(month.downloaded, 40);
         assert_eq!(month.busiest_day.unwrap().day, 9);
         assert_eq!(month.days[13].uploaded, 150);
 
-        let only_uploads = month_activity(&entries, 2026, 12, DHAKA, None, ActivityFilter::Uploads);
+        let only_uploads = month_activity(
+            &entries,
+            2026,
+            12,
+            &|_| DHAKA,
+            None,
+            ActivityFilter::Uploads,
+        );
         assert_eq!(
             only_uploads
                 .busiest_day
@@ -652,7 +686,7 @@ mod tests {
             &entries,
             2026,
             12,
-            DHAKA,
+            &|_| DHAKA,
             Some(&device1),
             ActivityFilter::All,
         );
@@ -662,7 +696,7 @@ mod tests {
         assert_eq!(by_device[&[1u8; 16]], (1699, 40));
         assert_eq!(by_device[&[2u8; 16]], (50, 0));
         assert_eq!(
-            device_month_bytes(&entries, &[2u8; 16], 2026, 12, DHAKA),
+            device_month_bytes(&entries, &[2u8; 16], 2026, 12, &|_| DHAKA),
             (50, 0)
         );
 
@@ -673,7 +707,7 @@ mod tests {
                 month: 12,
                 day: 9,
             },
-            DHAKA,
+            &|_| DHAKA,
             None,
         );
         assert_eq!((day.uploaded, day.downloaded), (600, 40));
@@ -779,7 +813,7 @@ mod tests {
             entry(ts(2026, 12, 1, 6), 1, LogKind::Upload, 300),
             entry(ts(2026, 12, 14, 6), 1, LogKind::Download, 70),
         ];
-        let stats = storage_stats(&index, &entries, ts(2026, 12, 14, 12), DHAKA);
+        let stats = storage_stats(&index, &entries, ts(2026, 12, 14, 12), &|_| DHAKA);
         assert_eq!(stats.total_stored_bytes, 3750);
         assert_eq!(stats.total_file_bytes, 3000);
         assert_eq!(stats.file_count, 2);

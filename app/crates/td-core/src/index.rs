@@ -188,6 +188,9 @@ pub struct DriveIndex {
     /// তালিকায় থাকে (part ঠিকানা সহ), যাতে crash/snapshot
     /// এর পরও বাকি part মোছা যায় আর restore না হয়।
     pub purging: BTreeSet<FileId>,
+    /// Purge শেষ হওয়া file এর tombstone। Entry আর নেই, কিন্তু
+    /// পুরনো FileAdded/caption আবার এলে file ফিরবে না।
+    pub purged: BTreeSet<FileId>,
 }
 
 impl Default for DriveIndex {
@@ -219,6 +222,7 @@ impl DriveIndex {
             journal_seen: BTreeMap::new(),
             journal_lamport: 0,
             purging: BTreeSet::new(),
+            purged: BTreeSet::new(),
         }
     }
 
@@ -272,7 +276,9 @@ impl DriveIndex {
     /// Tombstone: file trash এ যাবে, part মোছা হবে না।
     pub fn trash_file(&mut self, id: &FileId, now_unix: i64) -> bool {
         match self.files.get_mut(id) {
-            Some(file) if !file.trashed => {
+            Some(file)
+                if !file.trashed && !self.purging.contains(id) && !self.purged.contains(id) =>
+            {
                 file.trashed = true;
                 file.trashed_unix = Some(now_unix);
                 file.revision = file.revision.saturating_add(1);
@@ -284,7 +290,9 @@ impl DriveIndex {
 
     pub fn restore_file(&mut self, id: &FileId) -> bool {
         match self.files.get_mut(id) {
-            Some(file) if file.trashed => {
+            Some(file)
+                if file.trashed && !self.purging.contains(id) && !self.purged.contains(id) =>
+            {
                 file.trashed = false;
                 file.trashed_unix = None;
                 file.revision = file.revision.saturating_add(1);
@@ -301,6 +309,8 @@ impl DriveIndex {
             .values()
             .filter(|f| {
                 f.trashed
+                    && !self.purging.contains(&f.id)
+                    && !self.purged.contains(&f.id)
                     && f.trashed_unix
                         .is_some_and(|t| now_unix.saturating_sub(t) >= TRASH_GRACE_SECS)
             })
@@ -858,8 +868,8 @@ pub enum JournalRecord {
         id: DeviceId,
         state_code: u8,
         read_only: bool,
-        upload_limit_bps: Option<u64>,
-        download_limit_bps: Option<u64>,
+        upload_limit_bytes_per_sec: Option<u64>,
+        download_limit_bytes_per_sec: Option<u64>,
         monthly_limit_bytes: Option<u64>,
         at_unix: i64,
     },
@@ -957,7 +967,12 @@ pub struct Conflict {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayReport {
     pub applied: usize,
+    /// প্রয়োগ বাতিল হওয়া record। Gap এ প্রয়োগ হওয়া record
+    /// এখানে নয়, `gaps` এ: outcome দুটো আলাদা।
     pub conflicts: Vec<Conflict>,
+    /// মাঝের record না পেয়েও প্রয়োগ হওয়া record এর gap
+    /// সতর্কতা, আর বাতিল record এর পাশের gap।
+    pub gaps: Vec<Conflict>,
 }
 
 impl DriveIndex {
@@ -1012,7 +1027,14 @@ impl DriveIndex {
             .get(&env.device_id)
             .copied()
             .unwrap_or(0);
-        let contiguous = watermark.max(seen_before);
+        let sparse = self
+            .applied_journal
+            .iter()
+            .filter(|(id, _)| id == &env.device_id)
+            .map(|(_, seq)| *seq)
+            .max()
+            .unwrap_or(0);
+        let contiguous = watermark.max(seen_before).max(sparse);
         let gap = if seq > contiguous.saturating_add(1) {
             Some(conflict(ConflictKind::SequenceGap {
                 expected: contiguous.saturating_add(1),
@@ -1107,6 +1129,7 @@ impl DriveIndex {
             || !file_entry_structure_ok(entry)
             || entry.trashed != entry.trashed_unix.is_some()
             || self.folders.contains_key(&entry.id)
+            || entry.folder == entry.id
         {
             return Err(ConflictKind::InvalidRecord);
         }
@@ -1132,6 +1155,43 @@ impl DriveIndex {
         Ok(())
     }
 
+    fn ensure_placeholder_folder(&mut self, id: FolderId) -> bool {
+        if self.folders.contains_key(&id) {
+            return true;
+        }
+        if id == ROOT_FOLDER_ID
+            || self.files.contains_key(&id)
+            || self.purged.contains(&id)
+            || self.purging.contains(&id)
+        {
+            return false;
+        }
+        let name = self.recovered_folder_name(&id);
+        self.folders.insert(
+            id,
+            FolderEntry {
+                id,
+                parent: Some(ROOT_FOLDER_ID),
+                name,
+                revision: 0,
+                trashed: false,
+                trashed_unix: None,
+            },
+        );
+        true
+    }
+
+    fn has_live_descendant(&self, folder: &FolderId) -> bool {
+        self.files
+            .values()
+            .any(|f| !f.trashed && self.is_descendant(&f.folder, folder))
+            || self.folders.values().any(|f| {
+                f.id != *folder
+                    && !f.trashed
+                    && f.parent.is_some_and(|p| self.is_descendant(&p, folder))
+            })
+    }
+
     fn apply_record(&mut self, env: &JournalEnvelope) -> std::result::Result<(), Conflict> {
         let seq = env.sequence;
         let conflict = |kind: ConflictKind| Conflict {
@@ -1149,6 +1209,11 @@ impl DriveIndex {
                     || entry.parent == Some(entry.id)
                     || entry.trashed != entry.trashed_unix.is_some()
                     || self.files.contains_key(&entry.id)
+                    || self.purged.contains(&entry.id)
+                    || self.purging.contains(&entry.id)
+                    || entry.parent.is_some_and(|parent| {
+                        self.purged.contains(&parent) || self.purging.contains(&parent)
+                    })
                 {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
@@ -1167,6 +1232,9 @@ impl DriveIndex {
                     }
                     _ => {}
                 }
+                if entry.trashed && self.has_live_descendant(&entry.id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 let parent = entry.parent.expect("checked above");
                 // সব যাচাই mutation এর আগে: conflict হলে index
                 // বদলাবে না, অস্থায়ী parent ও বসবে না।
@@ -1184,25 +1252,8 @@ impl DriveIndex {
                 if self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                if !self.folders.contains_key(&parent) {
-                    // Parent এর record হারিয়ে থাকলে অস্থায়ী
-                    // folder বসে, child টা হারায় না। Parent
-                    // এর আসল record পরে এলে সেটা এই অস্থায়ী
-                    // রূপটা বদলে দেবে (revision 0 চিহ্ন)। নাম
-                    // root এ ফাঁকা দেখে বসে, সংঘর্ষে snapshot
-                    // নষ্ট হবে না।
-                    let name = self.recovered_folder_name(&parent);
-                    self.folders.insert(
-                        parent,
-                        FolderEntry {
-                            id: parent,
-                            parent: Some(ROOT_FOLDER_ID),
-                            name,
-                            revision: 0,
-                            trashed: false,
-                            trashed_unix: None,
-                        },
-                    );
+                if !self.folders.contains_key(&parent) && !self.ensure_placeholder_folder(parent) {
+                    return Err(conflict(ConflictKind::MissingFolder));
                 }
                 self.folders.insert(entry.id, entry.clone());
                 Ok(())
@@ -1217,6 +1268,11 @@ impl DriveIndex {
                 }
                 // Lost-response duplicate: একই rename আগেই
                 // প্রয়োগ হয়ে থাকলে আবার conflict নয়।
+                if self.folders.get(id).is_some_and(|f| f.revision == 0) {
+                    // Placeholder বদলালে revision বেড়ে আসল
+                    // FolderCreated পরে DuplicateId হয়ে হারাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if self.folders.get(id).is_some_and(|f| {
                     f.name == *name && f.revision == base_revision.saturating_add(1)
                 }) {
@@ -1251,6 +1307,11 @@ impl DriveIndex {
                 parent,
                 base_revision,
             } => {
+                if self.folders.get(id).is_some_and(|f| f.revision == 0) {
+                    // Placeholder বদলালে revision বেড়ে আসল
+                    // FolderCreated পরে DuplicateId হয়ে হারাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if self.folders.get(id).is_some_and(|f| {
                     f.parent == Some(*parent) && f.revision == base_revision.saturating_add(1)
                 }) {
@@ -1297,6 +1358,11 @@ impl DriveIndex {
                 if *id == ROOT_FOLDER_ID {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                if self.folders.get(id).is_some_and(|f| f.revision == 0) {
+                    // Placeholder বদলালে revision বেড়ে আসল
+                    // FolderCreated পরে DuplicateId হয়ে হারাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if self
                     .folders
                     .get(id)
@@ -1306,7 +1372,7 @@ impl DriveIndex {
                 }
                 let folder = self
                     .folders
-                    .get_mut(id)
+                    .get(id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFolder))?;
                 if folder.revision != *base_revision {
                     return Err(conflict(ConflictKind::RevisionMismatch {
@@ -1319,12 +1385,26 @@ impl DriveIndex {
                     // হতো, পুরনো tombstone এর সময় হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                if self.has_live_descendant(id) {
+                    // জীবন্ত সন্তানসহ folder trash হলে সেগুলো
+                    // অদৃশ্য হতো, restore ও আটকাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                let folder = self
+                    .folders
+                    .get_mut(id)
+                    .ok_or_else(|| conflict(ConflictKind::MissingFolder))?;
                 folder.trashed = true;
                 folder.trashed_unix = Some(*at_unix);
                 folder.revision = folder.revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FolderRestored { id, base_revision } => {
+                if self.folders.get(id).is_some_and(|f| f.revision == 0) {
+                    // Placeholder বদলালে revision বেড়ে আসল
+                    // FolderCreated পরে DuplicateId হয়ে হারাত।
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if self
                     .folders
                     .get(id)
@@ -1372,6 +1452,9 @@ impl DriveIndex {
                 Ok(())
             }
             JournalRecord::FileAdded { entry } => {
+                if self.purged.contains(&entry.id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if let Err(kind) = self.check_file_entry_basic(entry) {
                     return Err(conflict(kind));
                 }
@@ -1403,7 +1486,17 @@ impl DriveIndex {
                 if self.purging.contains(&entry.id) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                // Folder record হারিয়ে থাকলে file বাতিল নয়:
+                // placeholder folder এ ফিরবে, আসল record এলে
+                // সেটা বদলে যাবে (FolderCreated এর মতোই)।
+                let made_placeholder = !self.folders.contains_key(&entry.folder);
+                if made_placeholder && !self.ensure_placeholder_folder(entry.folder) {
+                    return Err(conflict(ConflictKind::MissingFolder));
+                }
                 if let Err(kind) = self.check_file_entry(entry) {
+                    if made_placeholder {
+                        self.folders.remove(&entry.folder);
+                    }
                     return Err(conflict(kind));
                 }
                 self.files.insert(entry.id, (**entry).clone());
@@ -1413,6 +1506,9 @@ impl DriveIndex {
                 entry,
                 base_revision,
             } => {
+                if self.purged.contains(&entry.id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if let Err(kind) = self.check_file_entry_basic(entry) {
                     return Err(conflict(kind));
                 }
@@ -1596,8 +1692,19 @@ impl DriveIndex {
                 Ok(())
             }
             JournalRecord::FilePurgeStarted { id, base_revision } => {
+                if self.folders.contains_key(id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 match self.files.get(id) {
-                    None => Ok(()),
+                    None => {
+                        // Entry আগেই সরানো থাকলেও intent টা
+                        // tombstone হিসেবে থাকে, stale addition
+                        // ফিরবে না।
+                        if !self.purged.contains(id) {
+                            self.purging.insert(*id);
+                        }
+                        Ok(())
+                    }
                     Some(file) if file.revision != *base_revision => {
                         Err(conflict(ConflictKind::RevisionMismatch {
                             expected: *base_revision,
@@ -1613,31 +1720,39 @@ impl DriveIndex {
                     }
                 }
             }
-            JournalRecord::FilePurged { id, base_revision } => match self.files.get(id) {
-                None => {
-                    self.purging.remove(id);
-                    Ok(())
+            JournalRecord::FilePurged { id, base_revision } => {
+                if self.folders.contains_key(id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                // Purge শুরু হয়ে থাকলে completion ই শেষ কথা,
-                // resumed purge এর base_revision পুরনো/0 হলেও।
-                Some(file) if self.purging.contains(id) && file.trashed => {
-                    self.files.remove(id);
-                    self.purging.remove(id);
-                    Ok(())
+                match self.files.get(id) {
+                    None => {
+                        self.purging.remove(id);
+                        self.purged.insert(*id);
+                        Ok(())
+                    }
+                    // Purge শুরু হয়ে থাকলে completion ই শেষ কথা,
+                    // resumed purge এর base_revision পুরনো/0 হলেও।
+                    Some(file) if self.purging.contains(id) && file.trashed => {
+                        self.files.remove(id);
+                        self.purging.remove(id);
+                        self.purged.insert(*id);
+                        Ok(())
+                    }
+                    Some(file) if file.revision != *base_revision => {
+                        Err(conflict(ConflictKind::RevisionMismatch {
+                            expected: *base_revision,
+                            got: file.revision,
+                        }))
+                    }
+                    Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
+                    Some(_) => {
+                        self.files.remove(id);
+                        self.purging.remove(id);
+                        self.purged.insert(*id);
+                        Ok(())
+                    }
                 }
-                Some(file) if file.revision != *base_revision => {
-                    Err(conflict(ConflictKind::RevisionMismatch {
-                        expected: *base_revision,
-                        got: file.revision,
-                    }))
-                }
-                Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
-                Some(_) => {
-                    self.files.remove(id);
-                    self.purging.remove(id);
-                    Ok(())
-                }
-            },
+            }
             // Device ঘটনা তালিকা বদলায় না, engine journal পড়ে
             // device registry তে প্রয়োগ করে।
             JournalRecord::DeviceSeen { .. }
@@ -1689,14 +1804,18 @@ impl DriveIndex {
                         report.applied += 1;
                     }
                     if let Some((expected, got)) = c.also_gap {
-                        report.conflicts.push(Conflict {
+                        report.gaps.push(Conflict {
                             sequence: env.sequence,
                             device_id: env.device_id,
                             kind: ConflictKind::SequenceGap { expected, got },
                             also_gap: None,
                         });
                     }
-                    report.conflicts.push(c);
+                    if matches!(c.kind, ConflictKind::SequenceGap { .. }) {
+                        report.gaps.push(c);
+                    } else {
+                        report.conflicts.push(c);
+                    }
                 }
             }
         }
@@ -1807,8 +1926,8 @@ fn write_record(w: &mut Writer, record: &JournalRecord) {
             id,
             state_code,
             read_only,
-            upload_limit_bps,
-            download_limit_bps,
+            upload_limit_bytes_per_sec,
+            download_limit_bytes_per_sec,
             monthly_limit_bytes,
             at_unix,
         } => {
@@ -1816,7 +1935,11 @@ fn write_record(w: &mut Writer, record: &JournalRecord) {
             w.fixed(id);
             w.u8(*state_code);
             w.bool(*read_only);
-            for limit in [upload_limit_bps, download_limit_bps, monthly_limit_bytes] {
+            for limit in [
+                upload_limit_bytes_per_sec,
+                download_limit_bytes_per_sec,
+                monthly_limit_bytes,
+            ] {
                 w.bool(limit.is_some());
                 if let Some(v) = limit {
                     w.varint(*v);
@@ -1941,8 +2064,8 @@ fn read_record(r: &mut Reader) -> Result<JournalRecord> {
                 id,
                 state_code,
                 read_only,
-                upload_limit_bps: limits[0],
-                download_limit_bps: limits[1],
+                upload_limit_bytes_per_sec: limits[0],
+                download_limit_bytes_per_sec: limits[1],
                 monthly_limit_bytes: limits[2],
                 at_unix: r.i64()?,
             }
@@ -1986,14 +2109,20 @@ fn read_record(r: &mut Reader) -> Result<JournalRecord> {
     })
 }
 
-const JOURNAL_MAGIC: &[u8; 8] = b"TDJRNL02";
+const JOURNAL_MAGIC: &[u8; 8] = b"TDJRNL03";
+const JOURNAL_MAGIC_V2: &[u8; 8] = b"TDJRNL02";
 const JOURNAL_MAGIC_V1: &[u8; 8] = b"TDJRNL01";
 const JOURNAL_AAD: &[u8] = b"telegram-drive/journal/v1";
 
 /// Journal record গুলো batch করে encrypt করা, channel এ এক message
 /// এ যাবে। অনেক পরিবর্তন একসাথে হলে message সংখ্যা কমে।
-pub fn seal_journal_batch(dmk: &MasterKey, records: &[JournalEnvelope]) -> Vec<u8> {
+pub fn seal_journal_batch(
+    dmk: &MasterKey,
+    drive_id: &DriveId,
+    records: &[JournalEnvelope],
+) -> Vec<u8> {
     let mut plain = Writer::new();
+    plain.fixed(drive_id);
     plain.varint(records.len() as u64);
     for env in records {
         plain.varint(env.sequence);
@@ -2002,7 +2131,9 @@ pub fn seal_journal_batch(dmk: &MasterKey, records: &[JournalEnvelope]) -> Vec<u
         plain.varint(env.lamport);
         write_record(&mut plain, &env.record);
     }
-    let (nonce, ct) = seal_with_master_key(dmk, JOURNAL_AAD, &plain.0);
+    let mut aad = JOURNAL_AAD.to_vec();
+    aad.extend_from_slice(drive_id);
+    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0);
     let mut out = Vec::with_capacity(8 + 24 + ct.len());
     out.extend_from_slice(JOURNAL_MAGIC);
     out.extend_from_slice(&nonce);
@@ -2010,14 +2141,36 @@ pub fn seal_journal_batch(dmk: &MasterKey, records: &[JournalEnvelope]) -> Vec<u
     out
 }
 
-pub fn open_journal_batch(dmk: &MasterKey, blob: &[u8]) -> Result<Vec<JournalEnvelope>> {
-    if blob.len() < 8 + 24 || (&blob[..8] != JOURNAL_MAGIC && &blob[..8] != JOURNAL_MAGIC_V1) {
+/// V3 batch drive_id তে বাঁধা (AAD + plaintext মাথা): অন্য
+/// drive এর batch একই DMK থাকলেও এই drive এ চলবে না। V1/V2
+/// পুরনো batch compatibility র জন্য পড়া হয়, সেগুলোতে bind
+/// ছিল না।
+pub fn open_journal_batch(
+    dmk: &MasterKey,
+    drive_id: &DriveId,
+    blob: &[u8],
+) -> Result<Vec<JournalEnvelope>> {
+    if blob.len() < 8 + 24
+        || (&blob[..8] != JOURNAL_MAGIC
+            && &blob[..8] != JOURNAL_MAGIC_V2
+            && &blob[..8] != JOURNAL_MAGIC_V1)
+    {
         return Err(Error::Malformed("not a journal batch"));
     }
-    let v2 = &blob[..8] == JOURNAL_MAGIC;
+    let v3 = &blob[..8] == JOURNAL_MAGIC;
+    let v2 = &blob[..8] == JOURNAL_MAGIC_V2;
     let nonce: [u8; 24] = blob[8..32].try_into().unwrap();
-    let plain = open_with_master_key(dmk, JOURNAL_AAD, &nonce, &blob[32..])?;
+    let plain = if v3 {
+        let mut aad = JOURNAL_AAD.to_vec();
+        aad.extend_from_slice(drive_id);
+        open_with_master_key(dmk, &aad, &nonce, &blob[32..])?
+    } else {
+        open_with_master_key(dmk, JOURNAL_AAD, &nonce, &blob[32..])?
+    };
     let mut r = Reader::new(&plain);
+    if v3 && &r.array::<16>()? != drive_id {
+        return Err(Error::Malformed("journal batch for another drive"));
+    }
     let count = r.count(MAX_ENTRIES)?;
     let mut records = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
@@ -2025,7 +2178,7 @@ pub fn open_journal_batch(dmk: &MasterKey, blob: &[u8]) -> Result<Vec<JournalEnv
         let device_id = r.array()?;
         let timestamp_unix = r.i64()?;
         // V1 batch এ lamport ছিল না, 0 ধরা হয়।
-        let lamport = if v2 { r.varint()? } else { 0 };
+        let lamport = if v2 || v3 { r.varint()? } else { 0 };
         records.push(JournalEnvelope {
             sequence,
             device_id,
@@ -2058,6 +2211,17 @@ pub struct SnapshotMeta {
     /// journal_sequence, descriptor) AEAD এর AAD তে বাঁধা, তাই
     /// header বদলে পুরনো snapshot কে নতুন বলে চালানো যায় না।
     /// 3 থেকে per-device journal হিসাব payload এ থাকে।
+    /// 6 থেকে journal ইতিহাসের checkpoint (device/version
+    /// হিসাব) payload এ থাকে, যাতে snapshot এ ঢাকা journal
+    /// message মোছা যায়।
+    ///
+    /// Compatibility note (v6): v6 না চেনা পুরনো build এই
+    /// snapshot পড়তে পারবে না, caption/journal rebuild এ
+    /// ফিরবে। Checkpoint এর ভরসায় journal prune হয়ে গেলে
+    /// পুরনো build এ device/version হিসাব আর পুরো ফিরবে
+    /// না। তাই সব device আপডেট না করে পুরনো build এ
+    /// ফেরা (downgrade) নিরাপদ নয়; format এখানে বদলানো
+    /// হয়নি, শুধু সীমাটা লিখে রাখা হলো।
     /// 1 আর পড়া হয় না, header বাঁধা ছিল না বলে।
     pub version: u8,
 }
@@ -2073,6 +2237,11 @@ pub struct Snapshot {
     /// Vault descriptor এর copy, যেমনটা দেওয়া হয়েছিল।
     pub descriptor: Vec<u8>,
     pub index: DriveIndex,
+    /// Version 6 checkpoint: journal ইতিহাস থেকে তৈরি
+    /// device/version হিসাবের opaque copy, AEAD payload এর
+    /// ভিতরে। খালি মানে checkpoint নেই (পুরনো snapshot বা
+    /// cap এর বড়), তখন journal ইতিহাস মোছা যাবে না।
+    pub checkpoint: Vec<u8>,
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TDSNAP01";
@@ -2083,6 +2252,15 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"TDSNAP01";
 /// বিশাল জঞ্জাল descriptor candidate হিসেবে উঠত, অথচ
 /// আসল descriptor কখনোই অত বড় নয়।
 pub const MAX_DESCRIPTOR_BYTES: usize = 32 * 1024;
+/// Checkpoint এর সর্বোচ্চ মাপ। এর বড় হলে checkpoint বাদ
+/// পড়ে snapshot তবু লেখা হয়, শুধু journal prune হবে না।
+pub const MAX_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
+/// Channel scan এ একটা snapshot document নামানোর সর্বোচ্চ
+/// মাপ। এর বড় snapshot post করা যাবে না: নিজের scan এই
+/// সেটা document=None হয়ে ফিরত আর load অসম্পূর্ণ দেখাত।
+/// Checkpoint (32MiB পর্যন্ত) আর index মিলিয়ে এই সীমার
+/// ভিতরে থাকতে হবে, নইলে checkpoint বাদ দিয়ে snapshot।
+pub const MAX_SNAPSHOT_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const SNAPSHOT_AAD: &[u8] = b"telegram-drive/snapshot/v1";
 
 /// Index থেকে snapshot blob বানানো, channel এ document হিসেবে
@@ -2096,6 +2274,32 @@ pub fn make_snapshot(
     previous_hash: [u8; 32],
     created_unix: i64,
     descriptor: &[u8],
+) -> (SnapshotMeta, Vec<u8>) {
+    make_snapshot_with_checkpoint(
+        index,
+        drive_id,
+        dmk,
+        sequence,
+        previous_hash,
+        created_unix,
+        descriptor,
+        &[],
+    )
+}
+
+/// Checkpoint সহ snapshot। Checkpoint থাকলেই snapshot এ
+/// ঢাকা journal message পরে মোছা নিরাপদ, কারণ device আর
+/// version হিসাব journal ছাড়াই এই copy থেকে ফেরে।
+#[allow(clippy::too_many_arguments)]
+pub fn make_snapshot_with_checkpoint(
+    index: &DriveIndex,
+    drive_id: DriveId,
+    dmk: &MasterKey,
+    sequence: u64,
+    previous_hash: [u8; 32],
+    created_unix: i64,
+    descriptor: &[u8],
+    checkpoint: &[u8],
 ) -> (SnapshotMeta, Vec<u8>) {
     let mut plain = Writer::new();
     plain.varint(index.folders.len() as u64);
@@ -2131,13 +2335,25 @@ pub fn make_snapshot(
     for id in &index.purging {
         plain.fixed(id);
     }
+    // Version 5: purge শেষ file এর tombstone।
+    plain.varint(index.purged.len() as u64);
+    for id in &index.purged {
+        plain.fixed(id);
+    }
+    // Version 6: journal ইতিহাসের checkpoint। Cap এর বড়
+    // হলে বাদ, নিজের reader ই নইলে snapshot বাতিল করত।
+    plain.bytes(if checkpoint.len() <= MAX_CHECKPOINT_BYTES {
+        checkpoint
+    } else {
+        &[]
+    });
     // Header আগে বানিয়ে AAD তে বাঁধা হয় (version 2)। আগের
     // version এ header শুধু unkeyed hash দিয়ে ছিল, যে কেউ
     // sequence/journal_sequence/descriptor বদলে hash আবার
     // হিসাব করে বসাতে পারত।
     let mut header = Writer::new();
     header.fixed(SNAPSHOT_MAGIC);
-    header.u8(4);
+    header.u8(6);
     header.fixed(&drive_id);
     header.varint(sequence);
     header.varint(index.last_journal_sequence);
@@ -2166,7 +2382,7 @@ pub fn make_snapshot(
             sequence,
             previous_hash,
             hash,
-            version: 4,
+            version: 6,
         },
         blob.0,
     )
@@ -2201,14 +2417,20 @@ pub fn read_snapshot(
     // বসালে পরের journal record গুলো প্রয়োগ হওয়া বলে ধরে
     // পুরনো অবস্থায় ফিরিয়ে নেওয়া যেত। V1 ই একমাত্র snapshot
     // থাকলে caption+journal rebuild পথ আছে, সেটাই নিরাপদ।
-    if !(2..=4).contains(&version) {
+    if !(2..=6).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
     let drive_id = r.array()?;
     let sequence = r.varint()?;
+    if sequence == 0 {
+        return Err(Error::SnapshotCorrupt);
+    }
     let journal_sequence = r.varint()?;
     let created_unix = r.i64()?;
     let previous_hash = r.array()?;
+    if sequence == 1 && previous_hash != [0u8; 32] {
+        return Err(Error::SnapshotCorrupt);
+    }
     if let Some(expected) = expected_previous {
         if &previous_hash != expected {
             return Err(Error::SnapshotChainMismatch);
@@ -2281,7 +2503,22 @@ pub fn read_snapshot(
                 }
             }
         }
+        if version >= 5 {
+            let purged_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+            for _ in 0..purged_count {
+                let id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
+                if !index.purged.insert(id) {
+                    return Err(Error::SnapshotCorrupt);
+                }
+            }
+        }
     }
+    let checkpoint = if version >= 6 {
+        pr.bytes(MAX_CHECKPOINT_BYTES)
+            .map_err(|_| Error::SnapshotCorrupt)?
+    } else {
+        Vec::new()
+    };
     pr.finish().map_err(|_| Error::SnapshotCorrupt)?;
     // গঠন যাচাই: duplicate id চুপচাপ overwrite হবে না, root
     // থাকতে হবে, parent/folder এর ঠিকানা থাকতে হবে, চক্র নয়।
@@ -2357,7 +2594,44 @@ pub fn read_snapshot(
             return Err(Error::SnapshotCorrupt);
         }
     }
-    index.last_journal_sequence = journal_sequence;
+    if index.purging.iter().any(|id| index.purged.contains(id))
+        || index.purged.iter().any(|id| index.files.contains_key(id))
+        || index.purged.iter().any(|id| index.folders.contains_key(id))
+        || index
+            .purging
+            .iter()
+            .any(|id| index.folders.contains_key(id))
+    {
+        return Err(Error::SnapshotCorrupt);
+    }
+    for (device_id, seq) in &index.applied_journal {
+        let seen = index.journal_seen.entry(*device_id).or_insert(0);
+        *seen = (*seen).max(*seq);
+    }
+    for (device_id, watermark) in &index.journal_watermarks {
+        let seen = index.journal_seen.entry(*device_id).or_insert(0);
+        *seen = (*seen).max(*watermark);
+    }
+    // Header এর journal_sequence payload এর seen/watermark
+    // এর নিচে হলে rollback floor হিসেবে বড়টাই থাকে।
+    index.last_journal_sequence = journal_sequence
+        .max(index.journal_seen.values().copied().max().unwrap_or(0))
+        .max(
+            index
+                .journal_watermarks
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(0),
+        )
+        .max(
+            index
+                .applied_journal
+                .iter()
+                .map(|(_, seq)| *seq)
+                .max()
+                .unwrap_or(0),
+        );
 
     Ok(Snapshot {
         meta: SnapshotMeta {
@@ -2371,6 +2645,7 @@ pub fn read_snapshot(
         created_unix,
         descriptor,
         index,
+        checkpoint,
     })
 }
 
@@ -2381,7 +2656,7 @@ pub fn read_snapshot(
 /// বসালে passphrase মিলবে না, data র ক্ষতি হয় না (H4)। Version
 /// 1 snapshot এর header থেকেও descriptor নেওয়া হয় শুধু এই
 /// anchor হিসেবে, snapshot টা নিজে আর পড়া হয় না।
-pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
+pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     if blob.len() < 8 + 32 {
         return None;
     }
@@ -2394,15 +2669,25 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let version = r.u8().ok()?;
-    if !(1..=4).contains(&version) {
+    if !(1..=6).contains(&version) {
         return None;
     }
-    let _drive_id = r.array::<16>().ok()?;
-    let _sequence = r.varint().ok()?;
+    let drive_id = r.array::<16>().ok()?;
+    let sequence = r.varint().ok()?;
+    if sequence == 0 {
+        return None;
+    }
     let _journal_sequence = r.varint().ok()?;
     let _created = r.i64().ok()?;
     let _previous = r.array::<32>().ok()?;
-    r.bytes(MAX_DESCRIPTOR_BYTES).ok()
+    let descriptor = r.bytes(MAX_DESCRIPTOR_BYTES).ok()?;
+    if descriptor.is_empty() {
+        return None;
+    }
+    // Header unauthenticated: drive_id সহ ফেরে, caller
+    // descriptor এর নিজের drive_id মিলিয়ে তবেই candidate
+    // নেবে। আসল যাচাই unlock এ MAC দিয়েই হয়।
+    Some((drive_id, descriptor))
 }
 
 /// অনেক snapshot প্রজন্ম থেকে সবচেয়ে নতুন বৈধটা বেছে নেওয়া। নতুনটা
@@ -2427,6 +2712,20 @@ pub fn choose_latest_valid_snapshot_for(
         .filter_map(|blob| read_snapshot(blob, dmk, None).ok())
         .filter(|snap| drive_id.is_none_or(|id| &snap.drive_id == id))
         .collect();
+    choose_latest_valid_snapshot_from(&valid).cloned()
+}
+
+/// আগেই পড়া বৈধ snapshot তালিকা থেকে সবচেয়ে নতুনটা।
+/// Caller এর কাছে message id সহ তালিকা থাকলে (prune এর
+/// জন্য) একই blob দুবার পড়তে হয় না।
+pub fn choose_latest_valid_snapshot_from(valid: &[Snapshot]) -> Option<&Snapshot> {
+    let refs: Vec<&Snapshot> = valid.iter().collect();
+    choose_latest_valid_snapshot_from_refs(&refs)
+}
+
+/// Reference তালিকা থেকে বাছাই, caller এর কাছে message id
+/// সহ snapshot থাকলে clone ছাড়াই।
+pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Option<&'a Snapshot> {
     // সবচেয়ে নতুন format এর pool ই শুধু: পুরনো format এর
     // ভুয়া বেশি sequence দিয়ে নতুনটাকে হারানো যাবে না।
     let best_version = valid
@@ -2436,6 +2735,7 @@ pub fn choose_latest_valid_snapshot_for(
         .unwrap_or(0);
     let pool: Vec<&Snapshot> = valid
         .iter()
+        .copied()
         .filter(|snap| snap.meta.version == best_version)
         .collect();
     // Hash chain যাচাই: একই sequence এ দুটো fork থাকলে যেটার
@@ -2452,23 +2752,22 @@ pub fn choose_latest_valid_snapshot_for(
     // snapshot এর previous_hash আগের version এর snapshot
     // কে ধরে, pool এ সেটা না থাকলে আসলটাই chain-বিচ্ছিন্ন
     // দেখাত আর একই sequence এর fork জিতে যেত।
-    let hashes: std::collections::BTreeSet<[u8; 32]> =
-        valid.iter().map(|snap| snap.meta.hash).collect();
+    let by_hash: BTreeMap<[u8; 32], &Snapshot> =
+        valid.iter().map(|snap| (snap.meta.hash, *snap)).collect();
     let chain_linked = |snap: &Snapshot| {
-        // শূন্য previous শুধু প্রথম snapshot এই বৈধ: পরে শূন্য
-        // মানে chain ছিন্ন fork, linked বলে জেতানো যাবে না।
         (snap.meta.sequence <= 1 && snap.meta.previous_hash == [0u8; 32])
-            || hashes.contains(&snap.meta.previous_hash)
+            || by_hash.get(&snap.meta.previous_hash).is_some_and(|prev| {
+                prev.drive_id == snap.drive_id
+                    && prev.meta.sequence.saturating_add(1) == snap.meta.sequence
+            })
     };
-    pool.into_iter()
-        .max_by(|a, b| {
-            a.meta
-                .sequence
-                .cmp(&b.meta.sequence)
-                .then_with(|| chain_linked(a).cmp(&chain_linked(b)))
-                .then_with(|| a.meta.hash.cmp(&b.meta.hash))
-        })
-        .cloned()
+    pool.into_iter().max_by(|a, b| {
+        a.meta
+            .sequence
+            .cmp(&b.meta.sequence)
+            .then_with(|| chain_linked(a).cmp(&chain_linked(b)))
+            .then_with(|| a.meta.hash.cmp(&b.meta.hash))
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -2622,7 +2921,8 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     // বানাতে গিয়ে memory ভরত, index সীমার বাইরে হলে manifest
     // গুলিয়ে যেত। Caption DMK দিয়ে বাঁধা, তবু নষ্ট data তে
     // app আটকাবে না।
-    if part_count == 0
+    if (!trashed && trashed_unix.is_some())
+        || part_count == 0
         || part_count as u64 > MAX_PARTS
         || part.index >= part_count
         || part.chunk_count == 0
@@ -2827,12 +3127,22 @@ pub fn rebuild_from_captions(
             .validate()
             .is_ok()
         };
-        let latest_revision = revisions
+        let newest = revisions.last().copied().unwrap_or(0);
+        let newest_trashed = captions
             .iter()
-            .rev()
-            .find(|revision| complete(**revision))
-            .copied()
-            .unwrap_or_else(|| revisions.last().copied().unwrap_or(0));
+            .any(|(c, _)| c.revision == newest && c.trashed);
+        let latest_revision = if newest_trashed {
+            // নতুন revision trash অবস্থায় অসম্পূর্ণ হলেও
+            // পুরনো জীবন্ত version ফিরবে না।
+            newest
+        } else {
+            revisions
+                .iter()
+                .rev()
+                .find(|revision| complete(**revision))
+                .copied()
+                .unwrap_or(newest)
+        };
         if revisions.last().copied().unwrap_or(0) > latest_revision {
             report.conflicts.push(format!(
                 "file {}: newest revision is incomplete, kept the newest complete revision {}",
@@ -3036,9 +3346,15 @@ pub fn rebuild_from_captions(
                 manifest,
                 wrapped_file_key: first.wrapped_file_key.clone(),
                 revision: latest_revision,
-                trashed: first.trashed,
-                trashed_unix: if first.trashed {
-                    Some(first.trashed_unix.unwrap_or(now_unix))
+                trashed: captions.iter().any(|(c, _)| c.trashed),
+                trashed_unix: if captions.iter().any(|(c, _)| c.trashed) {
+                    Some(
+                        captions
+                            .iter()
+                            .filter_map(|(c, _)| c.trashed_unix)
+                            .max()
+                            .unwrap_or(now_unix),
+                    )
                 } else {
                     None
                 },
@@ -3376,8 +3692,9 @@ mod tests {
         assert_eq!(report.applied, 1);
         // 6 নম্বর record দেখা হয়েছে (conflict), তাই ফাঁক
         // 7 থেকে, 6 থেকে নয়।
+        assert!(report.conflicts.is_empty());
         assert!(matches!(
-            report.conflicts[0].kind,
+            report.gaps[0].kind,
             ConflictKind::SequenceGap {
                 expected: 7,
                 got: 9
@@ -3407,16 +3724,17 @@ mod tests {
             },
         )]);
         assert_eq!(report.applied, 0);
-        assert_eq!(report.conflicts.len(), 2);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.gaps.len(), 1);
         assert!(matches!(
-            report.conflicts[0].kind,
+            report.gaps[0].kind,
             ConflictKind::SequenceGap {
                 expected: 11,
                 got: 13
             }
         ));
         assert!(matches!(
-            report.conflicts[1].kind,
+            report.conflicts[0].kind,
             ConflictKind::RevisionMismatch { .. }
         ));
         assert_eq!(index.folders[&folder.id].name, "Photos 2026");
@@ -3452,8 +3770,8 @@ mod tests {
                 id: [10u8; 16],
                 state_code: 1,
                 read_only: false,
-                upload_limit_bps: None,
-                download_limit_bps: None,
+                upload_limit_bytes_per_sec: None,
+                download_limit_bytes_per_sec: None,
                 monthly_limit_bytes: None,
                 at_unix: 101,
             },
@@ -3498,13 +3816,40 @@ mod tests {
         index.journal_mark_applied(&[11u8; 16], 1);
         index.journal_mark_seen(&[11u8; 16], 5);
         let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc");
-        assert_eq!(meta.version, 4);
+        assert_eq!(meta.version, 6);
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, index);
-        assert_eq!(extract_snapshot_descriptor(&blob).unwrap(), b"desc");
+        assert_eq!(extract_snapshot_descriptor(&blob).unwrap().1, b"desc");
         assert!(snap.index.journal_applied(&[10u8; 16], 1));
         assert!(!snap.index.journal_applied(&[10u8; 16], 2));
         assert_eq!(snap.index.next_journal_counter(&[11u8; 16]), 6);
+        assert!(snap.checkpoint.is_empty());
+    }
+
+    #[test]
+    fn snapshot_checkpoint_round_trips_and_oversize_is_dropped() {
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let (_meta, blob) = make_snapshot_with_checkpoint(
+            &index,
+            [8u8; 16],
+            &dmk,
+            1,
+            [0u8; 32],
+            0,
+            b"desc",
+            b"checkpoint-bytes",
+        );
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.checkpoint, b"checkpoint-bytes");
+        // Cap এর বড় checkpoint বাদ পড়ে, snapshot তবু পড়া যায়।
+        let big = vec![7u8; MAX_CHECKPOINT_BYTES + 1];
+        let (_meta, blob) =
+            make_snapshot_with_checkpoint(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc", &big);
+        assert!(read_snapshot(&blob, &dmk, None)
+            .unwrap()
+            .checkpoint
+            .is_empty());
     }
 
     #[test]
@@ -3584,10 +3929,104 @@ mod tests {
                 },
             ),
         ];
-        let blob = seal_journal_batch(&dmk, &records);
-        assert_eq!(open_journal_batch(&dmk, &blob).unwrap(), records);
-        assert!(open_journal_batch(&MasterKey::generate(), &blob).is_err());
-        assert!(open_journal_batch(&dmk, b"not a journal").is_err());
+        let blob = seal_journal_batch(&dmk, &[8u8; 16], &records);
+        assert_eq!(
+            open_journal_batch(&dmk, &[8u8; 16], &blob).unwrap(),
+            records
+        );
+        assert!(open_journal_batch(&MasterKey::generate(), &[8u8; 16], &blob).is_err());
+        assert!(open_journal_batch(&dmk, &[8u8; 16], b"not a journal").is_err());
+        // অন্য drive এ একই DMK দিয়েও খুলবে না।
+        assert!(open_journal_batch(&dmk, &[9u8; 16], &blob).is_err());
+    }
+
+    #[test]
+    fn placeholder_purge_tombstone_and_folder_trash_guard() {
+        let mut index = DriveIndex::new();
+        let missing_folder = [42u8; 16];
+        let file = test_file(1, missing_folder, "a.jpg", 1);
+        // Folder record হারানো file placeholder এ ফেরে।
+        let report = index.replay_journal(vec![envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(file.clone()),
+            },
+        )]);
+        assert_eq!(report.applied, 1, "{:?}", report.conflicts);
+        assert_eq!(index.folders[&missing_folder].revision, 0);
+        // Placeholder trash/rename আসল record আটকাত বলে বাতিল।
+        let report = index.replay_journal(vec![envelope(
+            2,
+            JournalRecord::FolderTrashed {
+                id: missing_folder,
+                at_unix: 10,
+                base_revision: 0,
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        // জীবন্ত সন্তানসহ আসল folder ও trash নয়।
+        let folder = test_folder(2, "Photos");
+        let child = test_file(3, folder.id, "b.jpg", 1);
+        index.replay_journal(vec![
+            envelope(
+                3,
+                JournalRecord::FolderCreated {
+                    entry: folder.clone(),
+                },
+            ),
+            envelope(
+                4,
+                JournalRecord::FileAdded {
+                    entry: Box::new(child),
+                },
+            ),
+        ]);
+        let report = index.replay_journal(vec![envelope(
+            5,
+            JournalRecord::FolderTrashed {
+                id: folder.id,
+                at_unix: 10,
+                base_revision: 1,
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        assert!(!index.folders[&folder.id].trashed);
+        // Purge tombstone: stale FileAdded ফিরবে না, snapshot
+        // roundtrip এর পরও নয়।
+        let mut trashed = file.clone();
+        trashed.trashed = true;
+        trashed.trashed_unix = Some(1);
+        trashed.revision = 2;
+        index.files.insert(trashed.id, trashed);
+        index.replay_journal(vec![
+            envelope(
+                6,
+                JournalRecord::FilePurgeStarted {
+                    id: file.id,
+                    base_revision: 2,
+                },
+            ),
+            envelope(
+                7,
+                JournalRecord::FilePurged {
+                    id: file.id,
+                    base_revision: 2,
+                },
+            ),
+        ]);
+        assert!(index.purged.contains(&file.id));
+        let report = index.replay_journal(vec![envelope(
+            8,
+            JournalRecord::FileAdded {
+                entry: Box::new(file.clone()),
+            },
+        )]);
+        assert_eq!(report.applied, 0);
+        assert!(!index.files.contains_key(&file.id));
+        let dmk = MasterKey::generate();
+        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"");
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert!(snap.index.purged.contains(&file.id));
     }
 
     #[test]
@@ -3913,7 +4352,7 @@ mod tests {
     fn snapshot_header_tampering_is_detected() {
         let dmk = MasterKey::generate();
         let (_meta, blob) = make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d");
-        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 4);
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 6);
         // Header এর sequence বদলে trailer hash আবার হিসাব করে
         // বসালেও AEAD AAD মিলবে না।
         let mut forged = blob.clone();
@@ -4098,7 +4537,7 @@ mod tests {
         assert!(read_snapshot(&blob.0, &dmk, None).is_err());
         assert!(choose_latest_valid_snapshot(&[blob.0.clone()], &dmk).is_none());
         assert_eq!(
-            extract_snapshot_descriptor(&blob.0).unwrap(),
+            extract_snapshot_descriptor(&blob.0).unwrap().1,
             b"descriptor-bytes"
         );
     }
@@ -4291,14 +4730,11 @@ mod tests {
             make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &big);
         // বড় descriptor বাদ পড়ে, snapshot তবু পড়া যায়।
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
-        assert_eq!(
-            extract_snapshot_descriptor(&blob).unwrap(),
-            Vec::<u8>::new()
-        );
+        assert!(extract_snapshot_descriptor(&blob).is_none());
         let ok = vec![7u8; MAX_DESCRIPTOR_BYTES];
         let (_meta, blob) =
             make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &ok);
-        assert_eq!(extract_snapshot_descriptor(&blob).unwrap(), ok);
+        assert_eq!(extract_snapshot_descriptor(&blob).unwrap().1, ok);
     }
 
     #[test]

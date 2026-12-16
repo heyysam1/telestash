@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::activity::{date_of, device_month_bytes, LogEntry};
+use crate::activity::{date_of, device_month_bytes, LogEntry, TzOffset};
 use crate::index::{DeviceId, FolderId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,8 +37,8 @@ pub struct DeviceRecord {
     pub state: DeviceState,
     /// শুধু পড়া যাবে: দেখা আর নামানো, upload/delete/বদল নয়।
     pub read_only: bool,
-    pub upload_limit_bps: Option<u64>,
-    pub download_limit_bps: Option<u64>,
+    pub upload_limit_bytes_per_sec: Option<u64>,
+    pub download_limit_bytes_per_sec: Option<u64>,
     /// মাসে সর্বোচ্চ কত byte ওঠাতে+নামাতে পারবে।
     pub monthly_limit_bytes: Option<u64>,
     /// None মানে সব folder (Recovery Codes বাদে, ওটা আলাদা
@@ -57,8 +57,8 @@ impl DeviceRecord {
             last_active_unix: now_unix,
             state: DeviceState::Active,
             read_only: false,
-            upload_limit_bps: None,
-            download_limit_bps: None,
+            upload_limit_bytes_per_sec: None,
+            download_limit_bytes_per_sec: None,
             monthly_limit_bytes: None,
             allowed_folders: None,
             recovery_codes_allowed: false,
@@ -308,9 +308,9 @@ impl DeviceRegistry {
         folder: Option<&FolderId>,
         entries: &[LogEntry],
         now_unix: i64,
-        tz_offset_secs: i64,
+        tz_offset: TzOffset,
     ) -> Decision {
-        self.authorize_transfer(id, action, folder, entries, now_unix, tz_offset_secs, 0)
+        self.authorize_transfer(id, action, folder, entries, now_unix, tz_offset, 0)
     }
 
     /// Transfer এর মাপসহ সিদ্ধান্ত: মাসের সীমা শুধু আগের
@@ -325,7 +325,7 @@ impl DeviceRegistry {
         folder: Option<&FolderId>,
         entries: &[LogEntry],
         now_unix: i64,
-        tz_offset_secs: i64,
+        tz_offset: TzOffset,
         transfer_bytes: u64,
     ) -> Decision {
         let Some(device) = self.devices.get(id) else {
@@ -348,9 +348,9 @@ impl DeviceRegistry {
         }
         if let Some(limit) = device.monthly_limit_bytes {
             if matches!(action, DeviceAction::Upload | DeviceAction::Download) {
-                let today = date_of(now_unix, tz_offset_secs);
+                let today = date_of(now_unix, tz_offset(now_unix));
                 let (up, down) =
-                    device_month_bytes(entries, id, today.year, today.month, tz_offset_secs);
+                    device_month_bytes(entries, id, today.year, today.month, tz_offset);
                 if up.saturating_add(down) >= limit
                     || up.saturating_add(down).saturating_add(transfer_bytes) > limit
                 {
@@ -387,9 +387,9 @@ impl DeviceRegistry {
     pub fn speed_limit(&self, id: &DeviceId, upload: bool) -> Option<u64> {
         self.devices.get(id).and_then(|device| {
             if upload {
-                device.upload_limit_bps
+                device.upload_limit_bytes_per_sec
             } else {
-                device.download_limit_bps
+                device.download_limit_bytes_per_sec
             }
         })
     }
@@ -412,7 +412,7 @@ mod tests {
     }
 
     fn allow(registry: &DeviceRegistry, id: u8, action: DeviceAction) -> Decision {
-        registry.authorize(&[id; 16], action, None, &[], NOW, DHAKA)
+        registry.authorize(&[id; 16], action, None, &[], NOW, &|_| DHAKA)
     }
 
     #[test]
@@ -537,7 +537,7 @@ mod tests {
         let mut registry = registry();
         let device = registry.devices.get_mut(&[2; 16]).unwrap();
         device.monthly_limit_bytes = Some(1000);
-        device.upload_limit_bps = Some(500_000);
+        device.upload_limit_bytes_per_sec = Some(500_000);
         assert_eq!(registry.speed_limit(&[2; 16], true), Some(500_000));
         assert_eq!(registry.speed_limit(&[2; 16], false), None);
 
@@ -551,7 +551,9 @@ mod tests {
             success: true,
         }];
         assert_eq!(
-            registry.authorize(&[2; 16], DeviceAction::Upload, None, &entries, NOW, DHAKA),
+            registry.authorize(&[2; 16], DeviceAction::Upload, None, &entries, NOW, &|_| {
+                DHAKA
+            }),
             Decision::Deny(DenyReason::MonthlyLimitReached)
         );
         // আসন্ন transfer এর মাপও হিসাব: 1000 সীমায় 1001
@@ -563,17 +565,27 @@ mod tests {
                 None,
                 &[],
                 NOW,
-                DHAKA,
+                &|_| DHAKA,
                 1001
             ),
             Decision::Deny(DenyReason::MonthlyLimitReached)
         );
         assert!(registry
-            .authorize_transfer(&[2; 16], DeviceAction::Upload, None, &[], NOW, DHAKA, 1000)
+            .authorize_transfer(
+                &[2; 16],
+                DeviceAction::Upload,
+                None,
+                &[],
+                NOW,
+                &|_| DHAKA,
+                1000
+            )
             .is_allowed());
         // দেখা তখনো যাবে, সীমা শুধু ওঠানামায়।
         assert!(registry
-            .authorize(&[2; 16], DeviceAction::View, None, &entries, NOW, DHAKA)
+            .authorize(&[2; 16], DeviceAction::View, None, &entries, NOW, &|_| {
+                DHAKA
+            })
             .is_allowed());
     }
 
