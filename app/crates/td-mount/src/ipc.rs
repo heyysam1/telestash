@@ -34,11 +34,21 @@ pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\telegram-drive-app-";
 /// None: registry/তালিকা থেকে আসা লেখা সরাসরি pipe নামে
 /// বসানো যাবে না।
 pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
-    let valid = sid.starts_with("S-")
-        && sid.len() > 2
-        && sid.len() <= 184
-        && sid[2..].chars().all(|c| c.is_ascii_digit() || c == '-')
-        && !sid.ends_with('-');
+    // কড়া আকার: S-1-<authority>(-<sub>)+, অংশগুলো সংখ্যা
+    // আর সীমার ভিতরে। শুধু digit/hyphen দেখলে "S-1--2" বা
+    // সীমাহীন বড় অংশও pipe নামে ঢুকে যেত।
+    let valid = sid.strip_prefix("S-").is_some_and(|rest| {
+        let parts: Vec<&str> = rest.split('-').collect();
+        let number = |part: &str, max: u64| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u64>().is_ok_and(|value| value <= max)
+        };
+        (3..=17).contains(&parts.len())
+            && parts[0] == "1"
+            && number(parts[1], (1 << 48) - 1)
+            && parts[2..].iter().all(|part| number(part, u32::MAX as u64))
+    });
     valid.then(|| format!("{PIPE_NAME_PREFIX}{sid}"))
 }
 
