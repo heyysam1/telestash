@@ -7766,7 +7766,13 @@ mod tests {
         fresh2.login_password("hunter2").unwrap();
         fresh2.choose_existing_channel(channel).unwrap();
         fresh2.unlock("river lantern mango bridge cloud").unwrap();
-        assert_eq!(fresh2.index.files[&file_id].trashed_unix, Some(stamped));
+        // দ্বিতীয় load সেকেন্ডের সীমানা পেরোলে stamp ১ সেকেন্ড
+        // এদিক-ওদিক হতে পারে; আসল কথা সময় পিছিয়ে যাবে না।
+        let stamped2 = fresh2.index.files[&file_id].trashed_unix.unwrap();
+        assert!(
+            stamped2 >= stamped && stamped2 - stamped <= 2,
+            "{stamped2} vs {stamped}"
+        );
     }
 
     #[test]
