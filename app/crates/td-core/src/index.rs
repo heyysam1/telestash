@@ -875,6 +875,17 @@ pub enum JournalRecord {
         name: String,
         at_unix: i64,
     },
+    /// Folder access restriction. Journal is authoritative:
+    /// local devices.txt is only a cache, editing it must not
+    /// lift a restriction. Separate tag so old batches keep
+    /// tag 14 layout.
+    DeviceAccessChanged {
+        id: DeviceId,
+        allowed_folders: Option<Vec<FolderId>>,
+        recovery_codes_allowed: bool,
+        recovery_folder_id: Option<FolderId>,
+        at_unix: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1631,6 +1642,7 @@ impl DriveIndex {
             // device registry তে প্রয়োগ করে।
             JournalRecord::DeviceSeen { .. }
             | JournalRecord::DeviceChanged { .. }
+            | JournalRecord::DeviceAccessChanged { .. }
             | JournalRecord::DeviceRemoved { .. }
             | JournalRecord::DeviceRejoined { .. } => Ok(()),
         }
@@ -1827,6 +1839,29 @@ fn write_record(w: &mut Writer, record: &JournalRecord) {
             w.fixed(id);
             w.varint(*base_revision);
         }
+        JournalRecord::DeviceAccessChanged {
+            id,
+            allowed_folders,
+            recovery_codes_allowed,
+            recovery_folder_id,
+            at_unix,
+        } => {
+            w.u8(18);
+            w.fixed(id);
+            w.bool(allowed_folders.is_some());
+            if let Some(folders) = allowed_folders {
+                w.varint(folders.len() as u64);
+                for folder in folders {
+                    w.fixed(folder);
+                }
+            }
+            w.bool(*recovery_codes_allowed);
+            w.bool(recovery_folder_id.is_some());
+            if let Some(folder) = recovery_folder_id {
+                w.fixed(folder);
+            }
+            w.i64(*at_unix);
+        }
     }
 }
 
@@ -1922,6 +1957,31 @@ fn read_record(r: &mut Reader) -> Result<JournalRecord> {
             id: r.array()?,
             base_revision: r.varint()?,
         },
+        18 => {
+            let id = r.array()?;
+            let allowed_folders = if r.bool()? {
+                let count = r.varint()?;
+                if count > 4096 {
+                    return Err(Error::Malformed("too many allowed folders"));
+                }
+                let mut folders = Vec::new();
+                for _ in 0..count {
+                    folders.push(r.array()?);
+                }
+                Some(folders)
+            } else {
+                None
+            };
+            let recovery_codes_allowed = r.bool()?;
+            let recovery_folder_id = if r.bool()? { Some(r.array()?) } else { None };
+            JournalRecord::DeviceAccessChanged {
+                id,
+                allowed_folders,
+                recovery_codes_allowed,
+                recovery_folder_id,
+                at_unix: r.i64()?,
+            }
+        }
         _ => return Err(Error::Malformed("unknown journal record tag")),
     })
 }
@@ -2395,7 +2455,10 @@ pub fn choose_latest_valid_snapshot_for(
     let hashes: std::collections::BTreeSet<[u8; 32]> =
         valid.iter().map(|snap| snap.meta.hash).collect();
     let chain_linked = |snap: &Snapshot| {
-        snap.meta.previous_hash == [0u8; 32] || hashes.contains(&snap.meta.previous_hash)
+        // শূন্য previous শুধু প্রথম snapshot এই বৈধ: পরে শূন্য
+        // মানে chain ছিন্ন fork, linked বলে জেতানো যাবে না।
+        (snap.meta.sequence <= 1 && snap.meta.previous_hash == [0u8; 32])
+            || hashes.contains(&snap.meta.previous_hash)
     };
     pool.into_iter()
         .max_by(|a, b| {

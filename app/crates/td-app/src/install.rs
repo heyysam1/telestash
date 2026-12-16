@@ -283,10 +283,13 @@ impl DriveIconControl for SystemDriveIconControl {
         let current_label = reg_value(&format!("{key}\\DefaultLabel"), None);
         let icon_ours = current_icon
             .as_deref()
-            .is_some_and(|v| v.contains(DRIVE_ICON_FILE));
+            .is_some_and(|v| v.contains(&format!("\\{DRIVE_ICON_FILE}")));
         let label_ours = current_label.as_deref() == Some("Tele Stash");
-        // আমাদের কিছুই না থাকলে অন্য কারো icon/label ছোঁব না।
+        // আমাদের কিছুই না থাকলে অন্য কারো icon/label ছোঁব না,
+        // কিন্তু আমাদের backup value পড়ে থাকলে সেগুলো যাবে।
         if !icon_ours && !label_ours {
+            let _ = run_reg(&["delete", &key, "/v", "TeleStashBackupIcon", "/f"]);
+            let _ = run_reg(&["delete", &key, "/v", "TeleStashBackupLabel", "/f"]);
             return Ok(());
         }
         // ফিরিয়ে দেওয়ার মান: আমাদেরটা থাকলে backup, ব্যবহারকারী

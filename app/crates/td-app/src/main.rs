@@ -219,15 +219,56 @@ fn set_autostart(enabled: bool) {
 type AppEngine = Engine<AppTransport>;
 type MountBackendShared = Arc<Mutex<td_app::mount_backend::MountBackend<AppTransport>>>;
 #[cfg(unix)]
-type FolderMountSlot = Arc<Mutex<Option<td_mount::fuse::FolderMount>>>;
+enum FolderMountState {
+    Live(td_mount::fuse::FolderMount, std::path::PathBuf),
+    /// Unmount ব্যর্থ: mount এখনো থাকতে পারে, handle নেই।
+    /// খালি slot ধরে "removed" বলা বা ওপর দিয়ে আবার mount
+    /// করা যাবে না, আগে mountpoint যাচাই হবে।
+    Unknown(std::path::PathBuf),
+}
+#[cfg(unix)]
+type FolderMountSlot = Arc<Mutex<Option<FolderMountState>>>;
 #[cfg(not(unix))]
 type FolderMountSlot = Arc<Mutex<Option<()>>>;
+
+#[cfg(unix)]
+fn mountpoint_still_mounted(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // Stale FUSE mount এ stat error স্বাভাবিক: জানা না গেলে
+    // mount আছে ধরেই এগোনো, "removed" ভান নয়।
+    let (Ok(meta), Some(parent)) = (std::fs::metadata(path), path.parent()) else {
+        return true;
+    };
+    std::fs::metadata(parent)
+        .map(|parent_meta| parent_meta.dev() != meta.dev())
+        .unwrap_or(false)
+}
 
 /// Drive যোগ/সরানো: Windows এ আসল service, Mac/Linux এ
 /// ~/TeleStash folder mount। সফল হলেই settings বদলায়;
 /// ব্যর্থ হলে আগের অবস্থাই থাকে, error status এ। Engine lock
 /// mount/unmount এর সময় ধরা থাকে না: FUSE ডাক backend হয়ে
 /// engine চাইতে পারে, lock ধরে থাকলে deadlock হতো।
+#[cfg(unix)]
+fn try_unmount_path(path: &std::path::Path) -> bool {
+    for (cmd, args) in [
+        ("fusermount3", vec!["-u"]),
+        ("fusermount", vec!["-u"]),
+        ("umount", vec![]),
+    ] {
+        let ok = std::process::Command::new(cmd)
+            .args(&args)
+            .arg(path)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if ok {
+            return true;
+        }
+    }
+    !mountpoint_still_mounted(path)
+}
+
 fn apply_drive_present(
     engine: &Arc<Mutex<AppEngine>>,
     present: bool,
@@ -274,32 +315,55 @@ fn apply_drive_present(
     #[cfg(unix)]
     {
         if present {
-            if folder_mount
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
             {
-                engine.lock().unwrap().settings.drive_enabled = true;
-                return "Drive added".into();
+                let mut slot = folder_mount.lock().unwrap_or_else(|e| e.into_inner());
+                match &*slot {
+                    Some(FolderMountState::Live(_, _)) => {
+                        engine.lock().unwrap().settings.drive_enabled = true;
+                        return "Drive added".into();
+                    }
+                    Some(FolderMountState::Unknown(mountpoint)) => {
+                        if mountpoint_still_mounted(mountpoint) {
+                            engine.lock().unwrap().settings.drive_enabled = true;
+                            return format!("Drive added: {}", mountpoint.display());
+                        }
+                        *slot = None;
+                    }
+                    None => {}
+                }
             }
             let mountpoint = td_app::mount_backend::folder_mountpoint();
             match td_app::mount_backend::mount_folder(mount_backend, &mountpoint) {
                 Ok(session) => {
-                    *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                    *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(FolderMountState::Live(session, mountpoint.clone()));
                     engine.lock().unwrap().settings.drive_enabled = true;
                     format!("Drive added: {}", mountpoint.display())
                 }
                 Err(e) => e,
             }
         } else {
-            let session = folder_mount
+            let state = folder_mount
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            if let Some(session) = session {
-                if let Err(e) = session.umount_and_join() {
-                    return format!("Drive folder unmount হয়নি: {e}");
+            match state {
+                Some(FolderMountState::Live(session, mountpoint)) => {
+                    if let Err(e) = session.umount_and_join() {
+                        *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(FolderMountState::Unknown(mountpoint));
+                        return format!("Drive folder unmount হয়নি: {e}");
+                    }
                 }
+                Some(FolderMountState::Unknown(mountpoint))
+                    if mountpoint_still_mounted(&mountpoint) && !try_unmount_path(&mountpoint) =>
+                {
+                    *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(FolderMountState::Unknown(mountpoint));
+                    return "Drive folder এখনো mount আছে, unmount হয়নি".into();
+                }
+                Some(FolderMountState::Unknown(_)) => {}
+                None => {}
             }
             engine.lock().unwrap().settings.drive_enabled = false;
             "Drive removed".into()
@@ -509,6 +573,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     )));
     window.set_devices_count(engine.devices.devices.len().to_string().into());
     window.set_device_detail(engine.selected_device_text().into());
+    window.set_journal_gap(engine.journal_gap_pending());
     let selected = engine
         .selected_device
         .and_then(|id| engine.devices.devices.get(&id));
@@ -518,6 +583,15 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
             .map(|d| d.state == DeviceState::Paused)
             .unwrap_or(false),
     );
+    let (total_up, total_down, month, last_active, up_limit, down_limit, monthly_limit) =
+        engine.selected_device_stats();
+    window.set_device_total_up(total_up.into());
+    window.set_device_total_down(total_down.into());
+    window.set_device_month(month.into());
+    window.set_device_last_active(last_active.into());
+    window.set_device_upload_limit(up_limit.into());
+    window.set_device_download_limit(down_limit.into());
+    window.set_device_monthly_limit(monthly_limit.into());
     window.set_admins_text(
         if engine.admins.is_empty() {
             "No admins loaded yet".to_string()
@@ -701,6 +775,14 @@ fn spawn_upload_worker(
             // থামানো যথেষ্ট নয়।
             if engine.is_unlocked() && !engine.queue.metered_pause {
                 let _ = engine.sync_from_channel();
+                if !engine.is_unlocked() {
+                    // Remote revoke/block: staged plaintext
+                    // পড়ে থাকবে না।
+                    drop(engine);
+                    clear_plaintext(&dir);
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
                 if engine.is_unlocked() {
                     let _ = engine.auto_sync_once(now_unix());
                 }
@@ -814,16 +896,17 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // icon/label (backup ফিরিয়ে) আর autostart entry মোছা,
     // তারপর বেরিয়ে যাওয়া। Elevated uninstaller এর HKCU
     // অন্য admin এর হতে পারত বলে installer নিজে ছোঁয় না।
-    if std::env::args().any(|a| a == "--uninstall-cleanup") {
+    if std::env::args().any(|a| a == "--uninstall-cleanup" || a.starts_with("--uninstall-cleanup="))
+    {
         #[cfg(windows)]
         {
-            use td_app::install::{DriveIconControl, DriveStateStore};
-            let mut store = td_app::install::SystemDriveStateStore;
-            let letter = store.read_letter().unwrap_or('T');
+            use td_app::install::DriveIconControl;
+            // Installer letter টা পাঠায়, তবু সব letter যাচাই:
+            // আগের letter বদলের icon পড়ে থাকলে সেটাও যাবে।
+            // clear শুধু আমাদের icon/label ছোঁয়।
             let mut icon = td_app::install::SystemDriveIconControl;
-            let _ = icon.clear_drive_icon(letter);
-            if letter != 'T' {
-                let _ = icon.clear_drive_icon('T');
+            for letter in 'A'..='Z' {
+                let _ = icon.clear_drive_icon(letter);
             }
             set_autostart(false);
         }
@@ -958,7 +1041,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let mountpoint = td_app::mount_backend::folder_mountpoint();
         match td_app::mount_backend::mount_folder(&mount_backend, &mountpoint) {
             Ok(session) => {
-                *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(FolderMountState::Live(session, mountpoint.clone()));
                 // Fallback নামে mount হলে (~/TeleStash ব্যস্ত)
                 // কোথায় drive উঠল status এ বলা, নইলে
                 // ব্যবহারকারী আসল folder এই খুঁজবেন।
@@ -1054,6 +1138,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             locked_now = true;
                         } else if tick % 5 == 0 && !engine.queue.metered_pause {
                             let _ = engine.sync_from_channel();
+                            if !engine.is_unlocked() {
+                                // Remote revoke/block ও manual
+                                // lock এর মতোই cleanup + lock page।
+                                locked_now = true;
+                            }
                             if engine.is_unlocked() {
                                 queued = engine
                                     .auto_sync_once(now_unix())
@@ -1132,6 +1221,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             return;
         }
         let mut engine = eng.lock().unwrap();
+        let was_unlocked = engine.is_unlocked();
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
             match action.as_str() {
@@ -1184,6 +1274,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 "device-reset-identity" => {
                     engine.reset_device_identity(now_unix())?;
                     status = "এই device এর নতুন পরিচয় বসেছে".into();
+                }
+                a if a.starts_with("device-limit-") => {
+                    engine.cycle_selected_device_limit(
+                        a.trim_start_matches("device-limit-"),
+                        now_unix(),
+                    )?;
+                    status = "Device limit বসানো হয়েছে".into();
                 }
                 a if a.starts_with("device-") => {
                     engine.device_control(a.trim_start_matches("device-"))?;
@@ -1286,6 +1383,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 }
                 "sync-on" => engine.settings.sync_enabled = true,
                 "sync-off" => engine.settings.sync_enabled = false,
+                "repair-journal-gap" => {
+                    engine.accept_journal_gap_and_repair(now_unix())?;
+                    status = "তালিকা repair হয়েছে, লেখা আবার চলবে".into();
+                }
                 "sync-now" => {
                     engine.sync_from_channel()?;
                     let queued = engine.auto_sync_once(now_unix())?;
@@ -1327,10 +1428,16 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         if let Err(e) = result {
             status = e.to_string();
         }
+        let locked_now = was_unlocked
+            && !engine.is_unlocked()
+            && matches!(engine.state, td_app::engine::SetupState::Locked);
+        if locked_now {
+            window.set_page("lock".into());
+        }
         let _ = engine.save_local_state(&dir2);
         refresh(&window, &engine, &status);
         drop(engine);
-        if action.as_str() == "lock" {
+        if action.as_str() == "lock" || locked_now {
             mount_backend_action
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1517,12 +1624,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             // Folder unmount করে বন্ধ: mount ঝুলে থাকলে Finder
             // মরা folder দেখাত।
             #[cfg(unix)]
-            if let Some(session) = folder_mount
+            if let Some(FolderMountState::Live(session, _)) = folder_mount
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
             {
-                let _ = session.umount_and_join();
+                if let Err(e) = session.umount_and_join() {
+                    eprintln!("Drive folder unmount হয়নি: {e}");
+                }
             }
             let _ = slint::quit_event_loop();
         });

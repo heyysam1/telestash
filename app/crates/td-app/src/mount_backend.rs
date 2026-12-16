@@ -33,6 +33,13 @@ struct StagedFile {
     /// আগের file বদলানো হলে তার id, নতুন হলে None।
     existing: Option<FileId>,
     dirty: bool,
+    /// Staging file এর প্রত্যাশিত মাপ। বাইরে থেকে কেটে
+    /// ছোট করা হলে flush এ ধরা পড়বে, শূন্য গর্তসহ নতুন
+    /// version উঠে আসল file নষ্ট হবে না।
+    expected_len: u64,
+    /// শেষ write/truncate ব্যর্থ হয়েছে: মাপ অমিলটা বাইরের
+    /// কাটা নয়, নিজের আংশিক লেখা, retry চলবে।
+    write_failed: bool,
     /// Flush হয়ে upload queue তে গেছে কিন্তু index এ এখনো
     /// ঢোকেনি: (job_id, file_id)। এই অবস্থায় staged রূপটাই
     /// mount এ দেখা যাবে, নইলে copy শেষ হলেই file টা
@@ -79,6 +86,23 @@ fn components(path: &str) -> Vec<String> {
 fn staged_key(path: &str) -> String {
     let parts: Vec<String> = components(path).iter().map(|c| name_key(c)).collect();
     format!("/{}", parts.join("/"))
+}
+
+/// OS নিজে বানানো জঞ্জাল, যেকোনো platform থেকে channel এ
+/// উঠলে সব folder এ আবর্জনা জমে।
+fn is_os_junk(name: &str) -> bool {
+    name.starts_with("._")
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            ".ds_store"
+                | ".spotlight-v100"
+                | ".fseventsd"
+                | ".trashes"
+                | ".temporaryitems"
+                | ".documentrevisions-v100"
+                | ".appledouble"
+                | ".volumeicon.icns"
+        )
 }
 
 fn parent_and_name(path: &str) -> Result<(String, String), VfsError> {
@@ -215,8 +239,12 @@ impl<T: ChannelTransport> MountBackend<T> {
         // একই নামে নতুন file বানালে finalize এ সংঘর্ষ হতো।
         // থাকলে নিচের হিসাব job বাতিল করে dirty করে দেয়,
         // read/write/flush পরিষ্কার error দেয়।
-        self.staged
-            .retain(|_, staged| staged.dirty || staged.queued.is_some() || staged.path.exists());
+        self.staged.retain(|_, staged| {
+            staged.dirty
+                || staged.queued.is_some()
+                || std::fs::metadata(&staged.path).map(|m| m.len()).ok()
+                    == Some(staged.expected_len)
+        });
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -326,10 +354,11 @@ impl<T: ChannelTransport> MountBackend<T> {
         if let Some(staged) = self.staged.get(&staged_key(path)) {
             Self::authorize(engine, DeviceAction::View, &staged.folder)?;
             let size = match std::fs::metadata(&staged.path) {
+                Ok(m) if m.len() == staged.expected_len => m.len(),
+                // Dirty staged এর file নেই/কাটা মানে সম্পাদনা
+                // হারিয়েছে, মাপ ভান করে দেখানো নয়।
+                _ if staged.dirty => return Err(VfsError::Io),
                 Ok(m) => m.len(),
-                // Dirty staged এর file নেই মানে সম্পাদনা হারিয়েছে,
-                // মাপ 0 বলে ভান নয়।
-                Err(_) if staged.dirty => return Err(VfsError::Io),
                 Err(_) => 0,
             };
             return Ok(Node {
@@ -387,12 +416,21 @@ impl<T: ChannelTransport> MountBackend<T> {
                 let engine = Self::lock_ready_engine(&self.engine)?;
                 Self::authorize(&engine, DeviceAction::Modify, &staged.folder)?;
             }
-            if staged.path.exists() {
+            // Staging file হারিয়েছে বা বাইরে থেকে কাটা:
+            // dirty হলে সম্পাদনা গেছে, খালি/কাটা file দিয়ে
+            // ভান নয়। Dirty না হলে আবার stage করা যায়।
+            let actual = std::fs::metadata(&staged.path).map(|m| m.len()).ok();
+            if actual == Some(staged.expected_len) {
                 return Ok(());
             }
-            // Staging file হারিয়েছে: dirty হলে সম্পাদনা গেছে,
-            // খালি file বানিয়ে ভান নয়, পরিষ্কার error। Dirty
-            // না হলে আবার stage করা যায়।
+            if staged.dirty && staged.write_failed {
+                if let Some(actual) = actual {
+                    let staged = self.staged.get_mut(&staged_key(path)).unwrap();
+                    staged.expected_len = actual;
+                    staged.write_failed = false;
+                    return Ok(());
+                }
+            }
             if staged.dirty {
                 return Err(VfsError::Io);
             }
@@ -415,21 +453,45 @@ impl<T: ChannelTransport> MountBackend<T> {
             Err(e) => return Err(e),
         };
         std::fs::create_dir_all(&self.staging_dir).map_err(|_| VfsError::Io)?;
-        let staging_path = self.staging_dir.join(format!("stage-{}", hex_random()));
-        match existing {
+        // create_new: নাম সংঘর্ষে অন্য staged file কেটে
+        // ফেলা নয়, নতুন নামে আবার চেষ্টা।
+        let mut staging_path = self.staging_dir.join(format!("stage-{}", hex_random()));
+        for _ in 0..16 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging_path)
+            {
+                Ok(file) => {
+                    drop(file);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    staging_path = self.staging_dir.join(format!("stage-{}", hex_random()));
+                }
+                Err(_) => return Err(VfsError::Io),
+            }
+        }
+        let expected_len = match existing {
             Some(id) => {
                 let cache = engine
                     .download_to_cache(id, now_unix())
                     .map_err(|_| VfsError::Io)?;
-                let copied = std::fs::copy(&cache, &staging_path).map_err(|_| VfsError::Io);
+                let cache_len = std::fs::metadata(&cache).map(|m| m.len()).ok();
+                let copied = std::fs::copy(&cache, &staging_path);
                 // সীমার চেয়ে বড় file cache এ পড়ে থাকবে না।
                 engine.release_cache_file(&cache);
-                copied?;
+                match (copied, cache_len) {
+                    (Ok(copied), Some(len)) if copied == len => len,
+                    _ => {
+                        // আংশিক plaintext staging পড়ে থাকবে না।
+                        let _ = std::fs::remove_file(&staging_path);
+                        return Err(VfsError::Io);
+                    }
+                }
             }
-            None => {
-                std::fs::File::create(&staging_path).map_err(|_| VfsError::Io)?;
-            }
-        }
+            None => 0,
+        };
         let ino = match existing {
             Some(id) => self.ino_for(&id),
             None => self.fresh_ino(),
@@ -442,6 +504,8 @@ impl<T: ChannelTransport> MountBackend<T> {
                 name,
                 existing,
                 dirty: false,
+                expected_len,
+                write_failed: false,
                 queued: None,
                 ino,
             },
@@ -452,7 +516,14 @@ impl<T: ChannelTransport> MountBackend<T> {
 
 fn hex_random() -> String {
     let mut bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut bytes);
+    if getrandom::fill(&mut bytes).is_err() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (std::process::id() as u64).rotate_left(32);
+        bytes = seed.to_le_bytes();
+    }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -566,6 +637,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         if let Some(staged) = self.staged.get(&staged_key(path)) {
             let engine = Self::lock_ready_engine(&self.engine)?;
             Self::authorize(&engine, DeviceAction::Download, &staged.folder)?;
+            if std::fs::metadata(&staged.path).map(|m| m.len()).ok() != Some(staged.expected_len) {
+                return Err(VfsError::Io);
+            }
             return read_range(&staged.path, offset, size);
         }
         let mut engine = Self::lock_engine(&self.engine);
@@ -600,10 +674,22 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // আংশিক লেখা ব্যর্থ হলেও dirty: নইলে flush সফল বলে
         // অর্ধেক বদল চুপচাপ হারাত।
         staged.dirty = true;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|_| VfsError::Io)?;
-        file.write_all(data).map_err(|_| VfsError::Io)?;
-        Ok(data.len() as u32)
+        let result = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(data));
+        match result {
+            Ok(()) => {
+                staged.expected_len = staged
+                    .expected_len
+                    .max(offset.saturating_add(data.len() as u64));
+                staged.write_failed = false;
+                Ok(data.len() as u32)
+            }
+            Err(_) => {
+                staged.write_failed = true;
+                Err(VfsError::Io)
+            }
+        }
     }
 
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
@@ -611,6 +697,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.prune_queued();
         let (parent, name) = parent_and_name(path)?;
         validate_name(&name).map_err(|_| VfsError::InvalidName)?;
+        if is_os_junk(&name) {
+            return Err(VfsError::InvalidName);
+        }
         {
             let engine = Self::lock_ready_engine(&self.engine)?;
             let parent_id = match self.resolve(&engine, &parent)? {
@@ -1140,8 +1229,17 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             .write(true)
             .open(&staged.path)
             .map_err(|_| VfsError::Io)?;
-        file.set_len(size).map_err(|_| VfsError::Io)?;
-        Ok(())
+        match file.set_len(size) {
+            Ok(()) => {
+                staged.expected_len = size;
+                staged.write_failed = false;
+                Ok(())
+            }
+            Err(_) => {
+                staged.write_failed = true;
+                Err(VfsError::Io)
+            }
+        }
     }
 
     fn flush(&mut self, path: &str) -> Result<(), VfsError> {
@@ -1153,7 +1251,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         if !staged.dirty {
             return Ok(());
         }
-        if !staged.path.exists() {
+        if std::fs::metadata(&staged.path).map(|m| m.len()).ok() != Some(staged.expected_len) {
             return Err(VfsError::Io);
         }
         let (staging_path, folder, mut existing, name, queued) = (

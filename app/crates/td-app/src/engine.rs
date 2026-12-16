@@ -27,8 +27,9 @@ use td_core::devices::{Decision, DeviceAction, DeviceRegistry, DeviceState};
 use td_core::index::{
     choose_latest_valid_snapshot_for, extract_snapshot_descriptor, make_caption, make_snapshot,
     names_collide, open_journal_batch, parse_caption, read_snapshot, rebuild_from_captions,
-    seal_journal_batch, validate_name, DriveId, DriveIndex, FileEntry, FileId, FolderEntry,
-    FolderId, JournalEnvelope, JournalRecord, PartCaption, ScannedCaption, ROOT_FOLDER_ID,
+    seal_journal_batch, validate_name, DeviceId, DriveId, DriveIndex, FileEntry, FileId,
+    FolderEntry, FolderId, JournalEnvelope, JournalRecord, PartCaption, ScannedCaption,
+    ROOT_FOLDER_ID,
 };
 use td_core::parts::{split_and_encrypt_streaming, PartMeta, PartSinkEvent, DEFAULT_PART_SIZE};
 use td_core::queue::UploadQueue;
@@ -912,6 +913,13 @@ pub struct Engine<T: ChannelTransport> {
     /// Journal/snapshot পড়া না গেলে index অসম্পূর্ণ: লেখা বন্ধ,
     /// নইলে অসম্পূর্ণ তালিকা snapshot হয়ে আসলটা ঢেকে দিত।
     index_incomplete: bool,
+    /// Incomplete শুধু journal gap এর জন্য: owner মেনে নিলে
+    /// snapshot বসিয়ে repair করা যাবে, অন্য কারণ থাকলে নয়।
+    journal_gap_only: bool,
+    /// Descriptor scan cap এ কাটা পড়েছে: unlock ব্যর্থ হলে
+    /// "passphrase ভুল" নয়, আসলটা scan এর বাইরে থাকতে পারে।
+    descriptor_scan_truncated: bool,
+    scan_journal_incomplete: bool,
     /// Journal এ FilePurged হয়ে যাওয়া file। Caption rebuild এ
     /// পড়ে থাকা orphan part থেকে file ফিরে এলেও তালিকায়
     /// উঠবে না, purge শেষ মানেই শেষ।
@@ -1012,6 +1020,9 @@ impl<T: ChannelTransport> Engine<T> {
             versions: VersionStore::new(),
             pending_purges: Default::default(),
             index_incomplete: false,
+            journal_gap_only: false,
+            descriptor_scan_truncated: false,
+            scan_journal_incomplete: false,
             purged_file_ids: Default::default(),
             cache_dir: None,
             spool_dir: None,
@@ -1426,8 +1437,21 @@ impl<T: ChannelTransport> Engine<T> {
             .get(&self.device_id)
             .map(|d| d.state == DeviceState::Blocked)
             .unwrap_or(false);
+        // Paused device journal এ কিছু লিখবে না, DeviceSeen ও
+        // নয়: pause মানে metadata লেখাও বন্ধ। Resume হলে
+        // pending খবরটা তখন যাবে।
+        let paused = self
+            .devices
+            .devices
+            .get(&self.device_id)
+            .map(|d| d.state == DeviceState::Paused)
+            .unwrap_or(false);
+        if paused && (is_new || reactivated || self.device_journal_pending) {
+            self.device_journal_pending = true;
+        }
         if (is_new || reactivated || self.device_journal_pending)
             && !blocked
+            && !paused
             && self.state == SetupState::Ready
             && self.channel.is_some()
             && self.descriptor.is_some()
@@ -1564,6 +1588,16 @@ impl<T: ChannelTransport> Engine<T> {
     /// code বানিয়ে পুরো drive দখল বা passphrase বদলে
     /// মালিককে lock করা যেত।
     fn authorize_owner_self(&self) -> Result<()> {
+        // অসম্পূর্ণ journal এ restriction record টাই হারিয়ে
+        // থাকতে পারে: তখন মালিকের কাজ চললে সীমাবদ্ধ device
+        // ওই ফাঁকে recovery code/passphrase বদলে ফেলত।
+        if self.index_incomplete {
+            return Err(state_err("তালিকা অসম্পূর্ণ, মালিকের কাজ বন্ধ রাখা হয়েছে"));
+        }
+        self.authorize_owner_self_allow_incomplete()
+    }
+
+    fn authorize_owner_self_allow_incomplete(&self) -> Result<()> {
         match self.devices.authorize_owner(&self.device_id) {
             Decision::Allow => Ok(()),
             Decision::Deny(reason) => Err(EngineError::Locked(format!(
@@ -1924,6 +1958,112 @@ impl<T: ChannelTransport> Engine<T> {
         Ok(())
     }
 
+    /// Device এর গতি/মাসের সীমা বসানো, journal দিয়ে ছড়ায়।
+    /// শুধু মালিক device। Journal ব্যর্থ হলে স্থানীয় বদল ফেরত।
+    pub fn set_device_limits(
+        &mut self,
+        id: DeviceId,
+        upload_limit_bps: Option<u64>,
+        download_limit_bps: Option<u64>,
+        monthly_limit_bytes: Option<u64>,
+        now: i64,
+    ) -> Result<()> {
+        self.require_unlocked()?;
+        self.authorize_owner_self()?;
+        let before = self.devices.clone();
+        let Some(d) = self.devices.devices.get_mut(&id) else {
+            return Err(state_err("device নেই"));
+        };
+        d.upload_limit_bps = upload_limit_bps;
+        d.download_limit_bps = download_limit_bps;
+        d.monthly_limit_bytes = monthly_limit_bytes;
+        let d = self.devices.devices.get(&id).unwrap().clone();
+        let record = JournalRecord::DeviceChanged {
+            id,
+            state_code: d.state.code(),
+            read_only: d.read_only,
+            upload_limit_bps: d.upload_limit_bps,
+            download_limit_bps: d.download_limit_bps,
+            monthly_limit_bytes: d.monthly_limit_bytes,
+            at_unix: now,
+        };
+        if let Err(e) = self.journal(record, now) {
+            self.devices = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Device কোন folder দেখতে পারবে তা বসানো, journal দিয়ে
+    /// ছড়ায় (tag 18)। শুধু মালিক device। Local devices.txt
+    /// বদলে এই সীমা তোলা যাবে না: sync এ journal ই আসল।
+    pub fn set_device_folder_access(
+        &mut self,
+        id: DeviceId,
+        allowed_folders: Option<std::collections::BTreeSet<FolderId>>,
+        recovery_codes_allowed: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.require_unlocked()?;
+        self.authorize_owner_self()?;
+        if !self.devices.devices.contains_key(&id) {
+            return Err(state_err("device নেই"));
+        }
+        // Recovery Codes folder চেনা থাকলে তার পরিচয়ও
+        // record এ যাবে, নইলে অন্য device নাম দেখে চিনতে
+        // হতো আর নাম বদলালে gate ফাঁকি যেত।
+        if self.devices.recovery_folder_id.is_none() {
+            self.devices.recovery_folder_id = self
+                .index
+                .folders
+                .values()
+                .find(|f| !f.trashed && f.name == "Recovery Codes")
+                .map(|f| f.id);
+        }
+        let before = self.devices.clone();
+        let d = self.devices.devices.get_mut(&id).unwrap();
+        d.allowed_folders = allowed_folders.clone();
+        d.recovery_codes_allowed = recovery_codes_allowed;
+        let record = JournalRecord::DeviceAccessChanged {
+            id,
+            allowed_folders: allowed_folders.map(|set| set.into_iter().collect()),
+            recovery_codes_allowed,
+            recovery_folder_id: self.devices.recovery_folder_id,
+            at_unix: now,
+        };
+        if let Err(e) = self.journal(record, now) {
+            self.devices = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Journal gap মেনে নিয়ে repair: শুধু মালিক, আর
+    /// incomplete এর একমাত্র কারণ gap হলেই। Snapshot বসলে
+    /// watermark/seen লেখা থাকে, পরের load এ gap আর ফেরে না।
+    pub fn journal_gap_pending(&self) -> bool {
+        self.index_incomplete && self.journal_gap_only
+    }
+
+    pub fn accept_journal_gap_and_repair(&mut self, now: i64) -> Result<()> {
+        self.require_unlocked()?;
+        self.authorize_owner_self_allow_incomplete()?;
+        if !self.index_incomplete || !self.journal_gap_only {
+            return Err(state_err("journal gap repair এর অবস্থা নেই"));
+        }
+        self.index_incomplete = false;
+        match self.post_snapshot(now) {
+            Ok(()) => {
+                self.journal_gap_only = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.index_incomplete = true;
+                Err(e)
+            }
+        }
+    }
+
     /// এই device এর পরিচয় নতুন করে বানানো। PC/state clone
     /// হলে দুই জায়গায় একই device id চলে, journal counter
     /// সংঘর্ষে record হারায় আর revoke/block দুটোকেই ধরে।
@@ -1979,6 +2119,104 @@ impl<T: ChannelTransport> Engine<T> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// UI limit row click: সীমা ধাপে ধাপে বদলায়, journal
+    /// দিয়ে ছড়ায় (set_device_limits পথে)।
+    pub fn cycle_selected_device_limit(&mut self, kind: &str, now: i64) -> Result<()> {
+        let id = self
+            .selected_device
+            .ok_or_else(|| state_err("device বাছা হয়নি"))?;
+        let d = self
+            .devices
+            .devices
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| state_err("device নেই"))?;
+        let cycle_rate = |current: Option<u64>| match current {
+            None => Some(1024 * 1024),
+            Some(v) if v < 5 * 1024 * 1024 => Some(5 * 1024 * 1024),
+            Some(v) if v < 10 * 1024 * 1024 => Some(10 * 1024 * 1024),
+            _ => None,
+        };
+        let cycle_monthly = |current: Option<u64>| match current {
+            None => Some(1024 * 1024 * 1024),
+            Some(v) if v < 5 * 1024 * 1024 * 1024 => Some(5 * 1024 * 1024 * 1024),
+            Some(v) if v < 10 * 1024 * 1024 * 1024 => Some(10 * 1024 * 1024 * 1024),
+            _ => None,
+        };
+        let (up, down, monthly) = match kind {
+            "upload" => (
+                cycle_rate(d.upload_limit_bps),
+                d.download_limit_bps,
+                d.monthly_limit_bytes,
+            ),
+            "download" => (
+                d.upload_limit_bps,
+                cycle_rate(d.download_limit_bps),
+                d.monthly_limit_bytes,
+            ),
+            "monthly" => (
+                d.upload_limit_bps,
+                d.download_limit_bps,
+                cycle_monthly(d.monthly_limit_bytes),
+            ),
+            _ => return Err(state_err("অজানা limit")),
+        };
+        self.set_device_limits(id, up, down, monthly, now)
+    }
+
+    /// Device page এর আসল হিসাব: (মোট up, মোট down, এই মাস,
+    /// শেষ সক্রিয়, upload limit, download limit, monthly limit)।
+    pub fn selected_device_stats(
+        &self,
+    ) -> (String, String, String, String, String, String, String) {
+        let none = || "No limit".to_string();
+        let Some(d) = self
+            .selected_device
+            .and_then(|id| self.devices.devices.get(&id))
+        else {
+            return (
+                "0 B".into(),
+                "0 B".into(),
+                "0 B up · 0 B down".into(),
+                "Never".into(),
+                none(),
+                none(),
+                none(),
+            );
+        };
+        let totals = totals_by_device(&self.log);
+        let (up, down) = totals.get(&d.id).copied().unwrap_or((0, 0));
+        let today = date_of(now_unix(), TZ_DHAKA_SECS);
+        let month = td_core::activity::device_month_bytes(
+            &self.log,
+            &d.id,
+            today.year,
+            today.month,
+            TZ_DHAKA_SECS,
+        );
+        let rate = |v: Option<u64>| {
+            v.map(|bps| format!("{}/s", format_bytes(bps)))
+                .unwrap_or_else(none)
+        };
+        (
+            format_bytes(up),
+            format_bytes(down),
+            format!(
+                "{} up · {} down this month",
+                format_bytes(month.0),
+                format_bytes(month.1)
+            ),
+            if d.last_active_unix > 0 {
+                d.last_active_unix.to_string()
+            } else {
+                "Never".into()
+            },
+            rate(d.upload_limit_bps),
+            rate(d.download_limit_bps),
+            d.monthly_limit_bytes.map(format_bytes).unwrap_or_else(none),
+        )
     }
 
     pub fn selected_device_text(&self) -> String {
@@ -2293,6 +2531,9 @@ impl<T: ChannelTransport> Engine<T> {
         let Ok(messages) = self.transport().scan_channel(channel.id) else {
             return;
         };
+        self.descriptor_scan_truncated = messages
+            .iter()
+            .any(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}truncated-descriptor"));
         // Current descriptor টা ভুয়া বেশি generation এর হলে
         // তার drive_id দিয়ে ছাঁকলে আসল candidate বাদ পড়ে
         // fresh PC তে unlock আটকে যেত। জানা drive হলেই
@@ -2417,6 +2658,8 @@ impl<T: ChannelTransport> Engine<T> {
         let Some((descriptor, dmk)) = chosen else {
             return Err(state_err(if opened_but_tampered {
                 "vault descriptor মিলছে না, নষ্ট হতে পারে"
+            } else if self.descriptor_scan_truncated {
+                "vault descriptor scan সীমায় কাটা পড়েছে, আসল descriptor scan এর বাইরে থাকতে পারে"
             } else {
                 "passphrase ভুল"
             }));
@@ -3034,6 +3277,10 @@ impl<T: ChannelTransport> Engine<T> {
         let drive_id = self.descriptor.as_ref().map(|d| d.drive_id);
         let messages = self.transport().scan_channel(channel.id)?;
         self.index_incomplete = false;
+        self.journal_gap_only = false;
+        let snapshot_scan_truncated = messages
+            .iter()
+            .any(|m| m.caption == format!("{RECORD_CAPTION_PREFIX}truncated-snapshot"));
         let mut warnings: Vec<String> = Vec::new();
 
         let snapshot_messages: Vec<&ScannedMessage> = messages
@@ -3134,9 +3381,24 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let all_records = deduped;
         let journal_record_count = all_records.len();
+        self.scan_journal_incomplete = missing_journals > 0 || corrupted_journals > 0;
         self.rebuild_versions_and_devices(&all_records);
 
         let snapshot = choose_latest_valid_snapshot_for(&snapshot_blobs, &dmk, drive_id.as_ref());
+        let mut journal_gap = false;
+        let note_conflicts = |conflicts: &[td_core::index::Conflict],
+                              warnings: &mut Vec<String>,
+                              journal_gap: &mut bool| {
+            if conflicts.iter().any(|c| {
+                matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. })
+                    || c.also_gap.is_some()
+            }) {
+                *journal_gap = true;
+            }
+            if !conflicts.is_empty() {
+                warnings.push(format!("{} journal record মেলেনি", conflicts.len()));
+            }
+        };
         if missing_snapshots > 0 || missing_journals > 0 || corrupted_journals > 0 {
             self.index_incomplete = true;
         }
@@ -3147,6 +3409,18 @@ impl<T: ChannelTransport> Engine<T> {
         }
         if snapshot.is_none() && !snapshot_blobs.is_empty() {
             warnings.push("কোনো snapshot পড়া যায়নি, caption থেকে তালিকা ফেরানো হয়েছে".into());
+        }
+        if snapshot_scan_truncated {
+            warnings
+                .push("snapshot scan সীমায় কাটা পড়েছে, পুরনো snapshot scan এর বাইরে থাকতে পারে".into());
+        }
+        // Snapshot বন্যায় আসলগুলো scan এর বাইরে গেলে
+        // snapshot None হয়ে rollback যাচাই এড়িয়ে যেত।
+        // আগে নতুন snapshot দেখা থাকলে এখন একটাও বৈধ না
+        // পাওয়া মানেই অসম্পূর্ণ, লেখা বন্ধ।
+        if snapshot.is_none() && self.known_snapshot_sequence > 0 {
+            self.index_incomplete = true;
+            warnings.push("আগে দেখা snapshot এখন পাওয়া যাচ্ছে না, লেখা বন্ধ রাখা হয়েছে".into());
         }
         if let Some(snapshot) = snapshot {
             // Rollback: এই PC আগে এর চেয়ে নতুন snapshot
@@ -3162,10 +3436,24 @@ impl<T: ChannelTransport> Engine<T> {
                 && self.known_snapshot_sequence > 0
                 && snapshot.meta.hash != self.known_snapshot_hash
             {
-                warnings
-                    .push("একই sequence এ অন্য snapshot পাওয়া গেছে (অন্য device এর হতে পারে)".into());
+                // একই sequence এ অন্য hash মানে fork: সতর্কতা
+                // দিয়ে এগোলে fork টাই নতুন মাথা হয়ে যেত।
+                self.index_incomplete = true;
+                warnings.push("একই sequence এ অন্য snapshot পাওয়া গেছে, লেখা বন্ধ রাখা হয়েছে".into());
+            } else if snapshot.meta.sequence == self.known_snapshot_sequence.saturating_add(1)
+                && self.known_snapshot_sequence > 0
+                && snapshot.meta.previous_hash != self.known_snapshot_hash
+            {
+                // জানা মাথার ঠিক পরের sequence অথচ আগের hash
+                // মেলে না: fork। আরও এগিয়ে থাকলে মাঝের
+                // snapshot cleanup এ মুছে যাওয়া বৈধ হতে পারে,
+                // তাই সেখানে কড়া যাচাই নয়।
+                self.index_incomplete = true;
+                warnings.push(
+                    "snapshot এর আগের hash জানা snapshot এর সাথে মেলে না, লেখা বন্ধ রাখা হয়েছে".into(),
+                );
             }
-            if snapshot.meta.sequence >= self.known_snapshot_sequence {
+            if snapshot.meta.sequence >= self.known_snapshot_sequence && !self.index_incomplete {
                 self.known_snapshot_sequence = snapshot.meta.sequence;
                 self.known_snapshot_hash = snapshot.meta.hash;
                 self.remember_known_head();
@@ -3201,9 +3489,7 @@ impl<T: ChannelTransport> Engine<T> {
                         colliding.len()
                     ));
                     let report = self.index.replay_journal(colliding);
-                    if !report.conflicts.is_empty() {
-                        warnings.push(format!("{} journal record মেলেনি", report.conflicts.len()));
-                    }
+                    note_conflicts(&report.conflicts, &mut warnings, &mut journal_gap);
                 }
             }
             let records: Vec<JournalEnvelope> = all_records
@@ -3211,9 +3497,7 @@ impl<T: ChannelTransport> Engine<T> {
                 .filter(|r| !self.index.journal_applied(&r.device_id, r.sequence))
                 .collect();
             let report = self.index.replay_journal(records);
-            if !report.conflicts.is_empty() {
-                warnings.push(format!("{} journal record মেলেনি", report.conflicts.len()));
-            }
+            note_conflicts(&report.conflicts, &mut warnings, &mut journal_gap);
         } else {
             let scanned: Vec<ScannedCaption> = messages
                 .iter()
@@ -3240,10 +3524,16 @@ impl<T: ChannelTransport> Engine<T> {
             self.index = report.index;
             if !all_records.is_empty() {
                 let replay = self.index.replay_journal(all_records);
-                if !replay.conflicts.is_empty() {
-                    warnings.push(format!("{} journal record মেলেনি", replay.conflicts.len()));
-                }
+                note_conflicts(&replay.conflicts, &mut warnings, &mut journal_gap);
             }
+        }
+        if journal_gap {
+            // মাঝের journal record নেই: অসম্পূর্ণ তালিকার ওপর
+            // লিখলে বা snapshot বসালে ফাঁকটা স্থায়ী হয়ে যেত।
+            // লেখা বন্ধ; মালিক মেনে নিলে repair পথ আছে।
+            self.journal_gap_only = !self.index_incomplete;
+            self.index_incomplete = true;
+            warnings.push("journal এ মাঝের record পাওয়া যায়নি, লেখা বন্ধ রাখা হয়েছে".into());
         }
         // Purge মাঝপথে আটকে থাকা file তালিকায় ফিরবে না,
         // caption rebuild এ উঠে এলেও নয়। Part বাকি থাকলে
@@ -3298,7 +3588,11 @@ impl<T: ChannelTransport> Engine<T> {
         // message মোছা হয় না: device/version ইতিহাস ওখান
         // থেকেই আসে, আর মোছা অন্য device এর হিসাব ভাঙতে
         // পারত। Snapshot ব্যর্থ হলে load ব্যর্থ নয়।
-        if journal_record_count >= 500 || stamped > 0 {
+        if (journal_record_count >= 500 || stamped > 0)
+            && self
+                .authorize_self(DeviceAction::Modify, None, now_unix())
+                .is_ok()
+        {
             let warnings_text = self.last_error.clone();
             self.post_snapshot_best_effort(now_unix());
             if warnings_text.is_some() {
@@ -3313,6 +3607,27 @@ impl<T: ChannelTransport> Engine<T> {
     /// device এর স্থানীয় নাম/সীমা journal এ না থাকলে মুছে যায় না,
     /// ঘটনা শুধু যেটা বলে সেটাই বদলায়।
     fn rebuild_versions_and_devices(&mut self, records: &[JournalEnvelope]) {
+        let journal_incomplete = self.scan_journal_incomplete;
+        // Journal ই আসল হিসাব: local devices.txt থেকে আসা
+        // সীমা/সীমাবদ্ধতা আগে মুছে journal record দিয়ে আবার
+        // বসানো হয়। নইলে সীমাবদ্ধ device নিজের devices.txt
+        // বদলে folder সীমা তুলে মালিকের কাজ করতে পারত।
+        // কিন্তু journal অসম্পূর্ণ হলে restriction record টাই
+        // হারিয়ে থাকতে পারে: তখন মুছলে fail-open হতো, তাই
+        // স্থানীয় সীমাই থাকে আর মালিকের কাজ বন্ধ থাকে।
+        if journal_incomplete {
+            // নিচের replay তবু চলবে, শুধু reset টা নয়।
+        } else {
+            for d in self.devices.devices.values_mut() {
+                d.read_only = false;
+                d.upload_limit_bps = None;
+                d.download_limit_bps = None;
+                d.monthly_limit_bytes = None;
+                d.allowed_folders = None;
+                d.recovery_codes_allowed = false;
+            }
+            self.devices.recovery_folder_id = None;
+        }
         self.versions = VersionStore::new();
         self.pending_purges.clear();
         self.purged_file_ids.clear();
@@ -3341,6 +3656,13 @@ impl<T: ChannelTransport> Engine<T> {
                             // read-only/remove) চলবে, যাতে আসল
                             // revoke ও হারায় না।
                             JournalRecord::DeviceRemoved { .. } => true,
+                            // Duplicate counter এ access record
+                            // শুধু কড়া দিক merge হবে (নিচে)।
+                            JournalRecord::DeviceAccessChanged {
+                                allowed_folders,
+                                recovery_codes_allowed,
+                                ..
+                            } => allowed_folders.is_some() || !recovery_codes_allowed,
                             JournalRecord::DeviceChanged {
                                 state_code,
                                 read_only,
@@ -3467,6 +3789,41 @@ impl<T: ChannelTransport> Engine<T> {
                             d.upload_limit_bps = *upload_limit_bps;
                             d.download_limit_bps = *download_limit_bps;
                             d.monthly_limit_bytes = *monthly_limit_bytes;
+                        }
+                    }
+                }
+                JournalRecord::DeviceAccessChanged {
+                    id,
+                    allowed_folders,
+                    recovery_codes_allowed,
+                    recovery_folder_id,
+                    at_unix,
+                } => {
+                    if !self.devices.devices.contains_key(id) {
+                        self.devices.register(*id, "Device".to_string(), *at_unix);
+                    }
+                    if recovery_folder_id.is_some() {
+                        self.devices.recovery_folder_id = *recovery_folder_id;
+                    }
+                    if let Some(d) = self.devices.devices.get_mut(id) {
+                        if duplicate_tightening {
+                            // শুধু কড়া দিক: folder তালিকা
+                            // ছোট হওয়া, recovery অনুমতি ওঠা নয়।
+                            if let Some(new) = allowed_folders {
+                                let new_set: std::collections::BTreeSet<FolderId> =
+                                    new.iter().copied().collect();
+                                d.allowed_folders = Some(match &d.allowed_folders {
+                                    Some(old) => old.intersection(&new_set).copied().collect(),
+                                    None => new_set,
+                                });
+                            }
+                            d.recovery_codes_allowed =
+                                d.recovery_codes_allowed && *recovery_codes_allowed;
+                        } else {
+                            d.allowed_folders = allowed_folders
+                                .as_ref()
+                                .map(|folders| folders.iter().copied().collect());
+                            d.recovery_codes_allowed = *recovery_codes_allowed;
                         }
                     }
                 }
@@ -4330,6 +4687,23 @@ impl<T: ChannelTransport> Engine<T> {
                 .mark_failed(job_id, now, "pending data নেই, আবার যোগ করতে হবে".into());
             return Ok(QueueStep::Progressed);
         }
+        // Queue তে ঢোকার সময় folder অনুমতি ছিল, এখন নাও
+        // থাকতে পারে (restriction বদলেছে, folder trash):
+        // part ওঠার আগেই আবার যাচাই। Replace হলে আসল
+        // file এর folder ও।
+        {
+            let pending = self.pending.get(&job_id).unwrap();
+            let entry_folder = pending.entry.folder;
+            let old_folder = self.index.files.get(&pending.entry.id).map(|f| f.folder);
+            self.authorize_self(DeviceAction::Upload, Some(&entry_folder), now)?;
+            self.check_folder_usable(&entry_folder)?;
+            if let Some(old_folder) = old_folder {
+                if old_folder != entry_folder {
+                    self.authorize_self(DeviceAction::Upload, Some(&old_folder), now)?;
+                    self.check_folder_usable(&old_folder)?;
+                }
+            }
+        }
         let next_part = self.queue.job(job_id).and_then(|j| j.next_part());
         if let Some(part_index) = next_part {
             let (opaque, path, caption, meta, quota_bytes) = {
@@ -4389,7 +4763,13 @@ impl<T: ChannelTransport> Engine<T> {
                         .saturating_add(part_plain(&part.meta)),
                 )
             };
-            self.authorize_self_transfer(DeviceAction::Upload, None, now, quota_bytes)?;
+            let upload_folder = self.pending.get(&job_id).map(|p| p.entry.folder);
+            self.authorize_self_transfer(
+                DeviceAction::Upload,
+                upload_folder.as_ref(),
+                now,
+                quota_bytes,
+            )?;
             // Spool file নষ্ট/বদলানো হলে সেটা channel এ তুলে
             // file টা চিরদিনের জন্য নষ্ট করা যাবে না: hash আর
             // মাপ manifest এর সাথে মিললেই upload।
@@ -4572,6 +4952,23 @@ impl<T: ChannelTransport> Engine<T> {
             entry.part_addresses = addresses;
             (entry, base)
         };
+        // Finalize ও metadata লেখা: queue চলার মাঝে device
+        // pause/restrict হলে বা folder trash হলে এখানেই
+        // আটকাবে, job Done অবস্থায় থাকবে, অনুমতি ফিরলে
+        // আবার চেষ্টা হবে (fail করে সম্পাদনা ফেলা নয়)।
+        {
+            let effective_folder = self
+                .index
+                .files
+                .get(&entry.id)
+                .map(|f| f.folder)
+                .unwrap_or(entry.folder);
+            self.authorize_self(DeviceAction::Upload, Some(&effective_folder), now)?;
+            self.check_folder_usable(&effective_folder)?;
+            if entry.folder != effective_folder {
+                self.authorize_self(DeviceAction::Upload, Some(&entry.folder), now)?;
+            }
+        }
         entry.missing_parts.clear();
         let bytes = entry.manifest.total_plaintext_len;
         let file_id = entry.id;
@@ -5072,7 +5469,7 @@ impl<T: ChannelTransport> Engine<T> {
             .index
             .files
             .values()
-            .filter(|f| self.device_can_access_folder(&f.folder, now))
+            .filter(|f| !f.trashed && self.device_can_access_folder(&f.folder, now))
         {
             for v in self.versions.versions_of(&file.id) {
                 rows.push((
@@ -5104,6 +5501,12 @@ impl<T: ChannelTransport> Engine<T> {
         // Folder ছাড়া Modify যাচাই সীমাবদ্ধ device কেও
         // লুকানো folder এর file বদলাতে দিত।
         self.authorize_self(DeviceAction::Modify, Some(&current.folder), now)?;
+        if current.trashed {
+            return Err(state_err(
+                "file টা trash এ আছে, আগে restore করে তারপর version ফেরান",
+            ));
+        }
+        self.check_folder_usable(&current.folder)?;
         let restored = self
             .versions
             .restore_entry(&current, revision)
@@ -5591,6 +5994,9 @@ impl<T: ChannelTransport> Engine<T> {
     // ---- UI র জন্য হিসাব, সব আসল data থেকে ----
 
     pub fn stats(&self, now: i64) -> StorageStats {
+        if self.authorize_self(DeviceAction::View, None, now).is_err() {
+            return storage_stats(&DriveIndex::new(), &[], now, TZ_DHAKA_SECS);
+        }
         storage_stats(&self.index, &self.log, now, TZ_DHAKA_SECS)
     }
 
@@ -5598,7 +6004,13 @@ impl<T: ChannelTransport> Engine<T> {
         if !self.is_unlocked() {
             return Vec::new();
         }
-        let mut files: Vec<&FileEntry> = self.index.files.values().filter(|f| !f.trashed).collect();
+        let now = now_unix();
+        let mut files: Vec<&FileEntry> = self
+            .index
+            .files
+            .values()
+            .filter(|f| !f.trashed && self.device_can_access_folder(&f.folder, now))
+            .collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.revision));
         files.iter().take(limit).map(|f| f.name.clone()).collect()
     }
@@ -7210,6 +7622,60 @@ mod tests {
         assert!(engine
             .create_folder(ROOT_FOLDER_ID, "Blocked", 101)
             .is_err());
+    }
+
+    #[test]
+    fn device_access_journal_authoritative_over_local_tamper() {
+        let (mut engine, _codes) = setup_engine();
+        let folder = engine
+            .create_folder(ROOT_FOLDER_ID, "Allowed", 100)
+            .unwrap();
+        let other = [9u8; 16];
+        engine.devices.register(other, "Other".into(), 100);
+        engine
+            .set_device_folder_access(other, Some([folder].into_iter().collect()), false, 101)
+            .unwrap();
+        // Local tamper: restriction lifted in memory/devices.txt.
+        engine
+            .devices
+            .devices
+            .get_mut(&other)
+            .unwrap()
+            .allowed_folders = None;
+        engine
+            .devices
+            .devices
+            .get_mut(&other)
+            .unwrap()
+            .recovery_codes_allowed = true;
+        engine.sync_from_channel().unwrap();
+        let d = engine.devices.devices.get(&other).unwrap();
+        assert_eq!(d.allowed_folders, Some([folder].into_iter().collect()));
+        assert!(!d.recovery_codes_allowed);
+    }
+
+    #[test]
+    fn journal_gap_blocks_writes_until_owner_repair() {
+        let (mut engine, _codes) = setup_engine();
+        // Burn a counter: journal post fails after counter use,
+        // next record leaves a gap other loads will see.
+        engine.transport().fail_records = true;
+        let _ = engine.create_folder(ROOT_FOLDER_ID, "Lost", 100);
+        engine.transport().fail_records = false;
+        engine
+            .create_folder(ROOT_FOLDER_ID, "AfterGap", 101)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.index_incomplete);
+        assert!(engine
+            .create_folder(ROOT_FOLDER_ID, "Blocked", 102)
+            .is_err());
+        engine.accept_journal_gap_and_repair(103).unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete);
+        engine
+            .create_folder(ROOT_FOLDER_ID, "Writable", 104)
+            .unwrap();
     }
 
     #[test]

@@ -1642,6 +1642,8 @@ impl ChannelTransport for GrammersTransport {
         // Descriptor ছোট (কয়েক KB), তাই অনেকগুলো রাখা যায়:
         // মাত্র 32টা রাখলে ভুয়া descriptor বন্যা বসিয়ে আসলটা
         // scan এর বাইরে ঠেলে unlock আটকানো যেত।
+        let descriptor_truncated = descriptor_ids.len() > 256;
+        let snapshot_truncated = snapshot_ids.len() > 32;
         let keep_descriptors: std::collections::HashSet<i64> =
             descriptor_ids.into_iter().take(256).collect();
         let keep_snapshots: std::collections::HashSet<i64> =
@@ -1718,6 +1720,23 @@ impl ChannelTransport for GrammersTransport {
                 message_id: message.message_id,
                 caption,
                 document: documents.remove(&message.message_id).flatten(),
+            });
+        }
+        // Cap এ কাটা পড়া চুপচাপ নয়: engine জানবে scan
+        // অসম্পূর্ণ, unlock ব্যর্থ হলে কারণটা আলাদা বলবে আর
+        // snapshot rollback যাচাই এড়ানো যাবে না।
+        if descriptor_truncated {
+            out.push(ScannedMessage {
+                message_id: 0,
+                caption: format!("{RECORD_CAPTION_PREFIX}truncated-descriptor"),
+                document: None,
+            });
+        }
+        if snapshot_truncated {
+            out.push(ScannedMessage {
+                message_id: 0,
+                caption: format!("{RECORD_CAPTION_PREFIX}truncated-snapshot"),
+                document: None,
             });
         }
         Ok(out)
