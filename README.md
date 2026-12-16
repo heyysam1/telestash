@@ -72,6 +72,8 @@ To remove the drive, use **Remove drive** in Settings. Uninstalling removes the 
 
 ## Please read before using
 
+**Updating and downgrading:** keep every device on the current version. Newer versions write a version 6 snapshot format that older builds cannot read; once old journal history has been cleaned up in reliance on that snapshot, an older build may not recover the full device and version history. Do not downgrade a device after it has used a current version on the same drive.
+
 Before using Tele Stash, please read the [disclaimer](DISCLAIMER.md). It explains the license, the risks, and the terms you accept by using this app.
 
 ## License
