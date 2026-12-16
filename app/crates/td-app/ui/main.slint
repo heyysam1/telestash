@@ -1,6 +1,6 @@
 // Tele Stash UI, Stitch design export এর 36 screen ধরে বানানো।
 // Window 440x640 fixed, dark আর light, software renderer।
-// রঙ/মাপ telegram_drive_design_system.md থেকে: কালো #0A0A0A,
+// রঙ/মাপ design system থেকে: কালো #0A0A0A,
 // card #171717, লেখা #F2EFE9, accent #F23A1D থেকে #FF6A2B,
 // light background #F4F2EE, card সাদা, লেখা #171615।
 // কোনো dummy data নেই: আসল data না থাকলে শূন্য আর খালি অবস্থা দেখায়।
@@ -434,6 +434,7 @@ component MainPage inherits VerticalLayout {
     in property <string> channel-text: "No channel selected";
     in property <bool> drive-on: false;
     in property <bool> drive-present: true;
+    in property <string> drive-letter-text: "T:";
     in property <string> account-initials: "";
     in property <bool> needs-passphrase-reset: false;
     in property <bool> journal-gap: false;
@@ -521,7 +522,7 @@ component MainPage inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                     MutedText {
-                        text: "Click here to add the Tele Stash (T:) to File Explorer.";
+                        text: "Click here to add the Tele Stash (" + root.drive-letter-text + ") to File Explorer.";
                         wrap: word-wrap;
                     }
                     PrimaryButton {
@@ -1240,6 +1241,7 @@ component ChannelPage inherits VerticalLayout {
             }
         }
     }
+    if root.status-text != "": MutedText { text: root.status-text; wrap: word-wrap; }
     Card {
         VerticalLayout {
             padding: 16px;
@@ -2107,6 +2109,7 @@ export component MainWindow inherits Window {
         channel-text: root.channel-text;
         drive-on: root.drive-on;
         drive-present: root.drive-present;
+        drive-letter-text: root.drive-letter-text;
         account-initials: root.account-initials;
         needs-passphrase-reset: root.needs-passphrase-reset;
         journal-gap: root.journal-gap;
@@ -2284,7 +2287,7 @@ export component MainWindow inherits Window {
                     wrap: word-wrap;
                 }
                 MutedText {
-                    text: "The T: drive will disappear from File Explorer and the drive service will stop.";
+                    text: "The " + root.drive-letter-text + " drive will disappear from File Explorer and the drive service will stop.";
                     wrap: word-wrap;
                 }
                 BodyText { text: "Are you sure?"; wrap: word-wrap; }
