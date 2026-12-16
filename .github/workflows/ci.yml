@@ -215,6 +215,7 @@ jobs:
             "(A;;CCLCSWRPWPLORC;;;IU)",
             "failureflag {#ServiceName} 1",
             "runasoriginaluser",
+            'Subkey: "SOFTWARE\TeleStashService"',
             "--autostart",
             "--uninstall-delete-cache",
             "--uninstall-delete-state"
@@ -222,6 +223,11 @@ jobs:
             if ($script -notmatch [regex]::Escape($phrase)) {
               throw "Installer drive state/icon code missing: $phrase"
             }
+          }
+          # Owner key must never get users-modify: that would
+          # let any signed-in user rewrite the drive owner.
+          if ($script -match 'TeleStashService"; ValueType: none; Permissions: users-modify') {
+            throw "Installer grants users-modify on the owner SID key"
           }
           if ($script -match [regex]::Escape('DriveIcons\T\DefaultIcon')) {
             throw "Installer still hard-codes the drive icon on T:"
@@ -313,7 +319,17 @@ jobs:
             throw "install.rs still calls bare ie4uinit.exe"
           }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          # Script needs ExecAndCaptureOutput/TExecOutput
+          # (Inno 6.4+). A preinstalled older Inno would fail
+          # the compile with a confusing Pascal error, so
+          # check the version and upgrade instead of only
+          # installing when ISCC is missing.
+          $needInno = -not (Test-Path $iscc)
+          if (-not $needInno) {
+            $ver = (Get-Item $iscc).VersionInfo.FileVersion
+            if (-not $ver -or [version]$ver -lt [version]"6.4") { $needInno = $true }
+          }
+          if ($needInno) { choco upgrade innosetup -y --no-progress }
           & $iscc installer\windows\telestash.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
           $setup = "installer\windows\Output\TeleStashSetup.exe"
