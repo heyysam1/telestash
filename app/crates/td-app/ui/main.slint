@@ -426,6 +426,7 @@ component MainPage inherits VerticalLayout {
     in property <bool> drive-present: true;
     in property <string> account-initials: "";
     in property <bool> needs-passphrase-reset: false;
+    in property <bool> journal-gap: false;
     in property <string> status-text: "";
     in-out property <string> reset-input;
     callback navigate(string);
@@ -476,6 +477,27 @@ component MainPage inherits VerticalLayout {
                 status-text: root.status-text;
                 input-text <=> root.reset-input;
                 submit(kind, value) => { root.submit(kind, value); }
+            }
+
+            if root.journal-gap: Card {
+                border-color: Theme.accent;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    BodyText {
+                        text: "Some changes could not be read, so writing is paused.";
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    MutedText {
+                        text: "If this keeps happening after reconnecting, accept the missing record and repair the list.";
+                        wrap: word-wrap;
+                    }
+                    PrimaryButton {
+                        label: "Accept and repair";
+                        clicked => { root.action("repair-journal-gap"); }
+                    }
+                }
             }
 
             if !root.drive-present: Card {
@@ -1014,6 +1036,13 @@ component DevicePage inherits VerticalLayout {
     in property <string> detail-text: "No device selected";
     in property <bool> read-only: false;
     in property <bool> paused: false;
+    in property <string> total-up: "0 B";
+    in property <string> total-down: "0 B";
+    in property <string> month-text: "0 B this month";
+    in property <string> last-active: "Never";
+    in property <string> upload-limit: "No limit";
+    in property <string> download-limit: "No limit";
+    in property <string> monthly-limit: "No limit";
     callback navigate(string);
     callback action(string);
     padding: 16px;
@@ -1039,25 +1068,25 @@ component DevicePage inherits VerticalLayout {
                             horizontal-stretch: 1;
                             spacing: 4px;
                             SmallLabel { text: "TOTAL UPLOADED"; }
-                            Text { text: "0 B"; color: Theme.text; font-size: 20px; font-weight: 700; }
+                            Text { text: root.total-up; color: Theme.text; font-size: 20px; font-weight: 700; }
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
                             spacing: 4px;
                             SmallLabel { text: "TOTAL DOWNLOADED"; }
-                            Text { text: "0 B"; color: Theme.text; font-size: 20px; font-weight: 700; }
+                            Text { text: root.total-down; color: Theme.text; font-size: 20px; font-weight: 700; }
                         }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
                     VerticalLayout {
                         spacing: 4px;
                         SmallLabel { text: "THIS MONTH"; }
-                        BodyText { text: "0 B up · 0 B down"; }
+                        BodyText { text: root.month-text; }
                     }
                     HorizontalLayout {
                         MutedText { text: "Last active"; }
                         Rectangle { }
-                        MutedText { text: "Never"; color: Theme.text; }
+                        MutedText { text: root.last-active; color: Theme.text; }
                     }
                 }
             }
@@ -1100,9 +1129,9 @@ component DevicePage inherits VerticalLayout {
                         Toggle { on: root.paused; toggled(on) => { root.action(on ? "device-pause" : "device-resume"); } }
                     }
                     Rectangle { height: 1px; background: Theme.border; }
-                    KVRow { k: "Upload limit"; v: "No limit"; chevron: true; }
-                    KVRow { k: "Download limit"; v: "No limit"; chevron: true; }
-                    KVRow { k: "Monthly limit"; v: "No limit"; chevron: true; last: true; }
+                    KVRow { k: "Upload limit"; v: root.upload-limit; chevron: true; clicked => { root.action("device-limit-upload"); } }
+                    KVRow { k: "Download limit"; v: root.download-limit; chevron: true; clicked => { root.action("device-limit-download"); } }
+                    KVRow { k: "Monthly limit"; v: root.monthly-limit; chevron: true; last: true; clicked => { root.action("device-limit-monthly"); } }
                 }
             }
             DangerButton { label: "Block device"; clicked => { root.action("device-block"); } }
@@ -1906,8 +1935,16 @@ export component MainWindow inherits Window {
     in property <[string]> channels;
     in property <[string]> devices;
     in property <string> device-detail: "No device selected";
+    in property <bool> journal-gap: false;
     in property <bool> device-read-only: false;
     in property <bool> device-paused: false;
+    in property <string> device-total-up: "0 B";
+    in property <string> device-total-down: "0 B";
+    in property <string> device-month: "0 B this month";
+    in property <string> device-last-active: "Never";
+    in property <string> device-upload-limit: "No limit";
+    in property <string> device-download-limit: "No limit";
+    in property <string> device-monthly-limit: "No limit";
     in property <string> admins-text: "No admins yet";
     in property <[int]> heat-levels;
     in property <string> heat-month: "No activity yet";
@@ -1935,6 +1972,7 @@ export component MainWindow inherits Window {
         drive-present: root.drive-present;
         account-initials: root.account-initials;
         needs-passphrase-reset: root.needs-passphrase-reset;
+        journal-gap: root.journal-gap;
         status-text: root.status-text;
         reset-input <=> root.input-text;
         navigate(p) => { root.page = p; }
@@ -1991,6 +2029,13 @@ export component MainWindow inherits Window {
         detail-text: root.device-detail;
         read-only: root.device-read-only;
         paused: root.device-paused;
+        total-up: root.device-total-up;
+        total-down: root.device-total-down;
+        month-text: root.device-month;
+        last-active: root.device-last-active;
+        upload-limit: root.device-upload-limit;
+        download-limit: root.device-download-limit;
+        monthly-limit: root.device-monthly-limit;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
     }
