@@ -170,7 +170,20 @@ impl TelegramConfig {
                     "proxy scheme চলবে না: {scheme} (socks5 বা http লাগবে)"
                 )));
             }
-            parse_proxy_url(proxy)?;
+            let parts = parse_proxy_url(proxy)?;
+            // Authenticated HTTP proxy তে Basic credential
+            // plaintext এ যায়: loopback ছাড়া নেওয়া হবে না,
+            // TLS proxy (https) এখনো সমর্থিত নয়। Dev VM এর
+            // মতো বিশ্বস্ত network এ সচেতন opt-in লাগবে।
+            if matches!(scheme, "http" | "socks5")
+                && parts.username.is_some()
+                && !is_loopback_host(&parts.host)
+                && std::env::var("TD_ALLOW_INSECURE_PROXY_AUTH").as_deref() != Ok("1")
+            {
+                return Err(TelegramError::Config(
+                    "credential সহ proxy loopback ছাড়া চলবে না (plaintext এ credential যেত); বিশ্বস্ত network হলে TD_ALLOW_INSECURE_PROXY_AUTH=1 দিন".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -569,10 +582,20 @@ mod dpapi {
 fn write_session_part(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = session_sidecar_path(path, ".tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    // Plaintext session: অনুমানযোগ্য tmp নামে আগে থেকে বসানো
+    // file/symlink বা উত্তরাধিকার পাওয়া ACL বিশ্বাস নয়।
+    // পুরনো tmp মুছে protected DACL সহ CREATE_NEW, rename
+    // এর পর আসল file ও ওই ACL ই পায়।
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| -> Result<()> {
+        let mut f = crate::engine::create_private_file_windows(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, path)?;
     if let Ok(f) = std::fs::File::open(path) {
@@ -640,11 +663,17 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
         .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে মোড়ানো যায়নি".into()))?;
     let wrapped = session_wrapped_path(session_path);
     let tmp = session_sidecar_path(session_path, ".dpapi.tmp");
-    {
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| -> Result<()> {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = crate::engine::create_private_file_windows(&tmp)?;
         f.write_all(&protected)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, &wrapped)?;
     // Rename এর পর wrapped file আবার sync, তারপরই plaintext
@@ -1187,18 +1216,35 @@ impl TelegramAdapter {
         &self,
         channel: &ChannelInfo,
         limit: Option<usize>,
-    ) -> Result<Vec<(MessageRef, String)>> {
-        let mut iter = self.client.iter_messages(channel.peer).reverse(true);
-        if let Some(limit) = limit {
-            iter = iter.limit(limit);
-        }
+    ) -> Result<(Vec<(MessageRef, String)>, bool)> {
+        // Bound: channel বন্যা (লক্ষ লক্ষ ভুয়া TD1./TDREC1:
+        // message) scan কে RAM/সময়ে অনির্দিষ্ট করতে পারবে না।
+        // নতুন থেকে পড়া হয় যাতে cap এ কাটলেও সবচেয়ে নতুন
+        // descriptor/snapshot আগে আসে; শেষে পুরনো থেকে নতুন
+        // ক্রমে ফেরত। কাটা পড়লে truncated=true, engine
+        // index_incomplete ধরে লেখা বন্ধ রাখবে।
+        const MAX_EXAMINED: usize = 250_000;
+        const MAX_CAPTIONS: usize = 100_000;
+        const MAX_CAPTION_BYTES: usize = 64 * 1024 * 1024;
+        let cap = limit.map(|l| l.min(MAX_EXAMINED)).unwrap_or(MAX_EXAMINED);
+        let mut iter = self.client.iter_messages(channel.peer).limit(cap + 1);
         let mut out = Vec::new();
+        let mut bytes = 0usize;
+        let mut examined = 0usize;
+        let mut truncated = false;
         while let Some(message) = iter.next().await? {
+            examined += 1;
+            if examined > cap {
+                truncated = limit.is_none() || cap < limit.unwrap_or(0);
+                break;
+            }
             let text = message.text();
-            // শুধু Tele Stash caption: channel এর অন্য লম্বা
-            // message text জমিয়ে RAM ভরবে না। Part caption
-            // সীমা 1024 character, record caption ছোট।
             if text.len() <= 8192 && (text.starts_with("TD1.") || text.starts_with("TDREC1:")) {
+                if out.len() >= MAX_CAPTIONS || bytes + text.len() > MAX_CAPTION_BYTES {
+                    truncated = true;
+                    break;
+                }
+                bytes += text.len();
                 out.push((
                     MessageRef {
                         channel_id: channel.bare_id,
@@ -1208,7 +1254,8 @@ impl TelegramAdapter {
                 ));
             }
         }
-        Ok(out)
+        out.reverse();
+        Ok((out, truncated))
     }
 
     /// আসল part message মোছা। Delete মানে প্রথমে tombstone,
@@ -1319,13 +1366,15 @@ impl GrammersTransport {
         reference
     }
 
-    /// UI র settings থেকে গতি সীমা, kbps এ। None বা 0 মানে
-    /// সীমা নেই।
-    pub fn set_rate_limits(&mut self, upload_kbps: Option<u64>, download_kbps: Option<u64>) {
-        let convert =
-            |kbps: Option<u64>| kbps.filter(|v| *v > 0).map(|v| v.saturating_mul(1024 / 8));
-        self.adapter.config.limits.upload_bytes_per_sec = convert(upload_kbps);
-        self.adapter.config.limits.download_bytes_per_sec = convert(download_kbps);
+    /// গতি সীমা byte/second এ। None বা 0 মানে সীমা নেই।
+    pub fn set_rate_limits(
+        &mut self,
+        upload_bytes_per_sec: Option<u64>,
+        download_bytes_per_sec: Option<u64>,
+    ) {
+        self.adapter.config.limits.upload_bytes_per_sec = upload_bytes_per_sec.filter(|v| *v > 0);
+        self.adapter.config.limits.download_bytes_per_sec =
+            download_bytes_per_sec.filter(|v| *v > 0);
     }
 
     /// সীমা ছাড়ালে None, পুরো scan ব্যর্থ নয়।
@@ -1620,7 +1669,7 @@ impl ChannelTransport for GrammersTransport {
         channel_id: i64,
     ) -> std::result::Result<Vec<ScannedMessage>, EngineError> {
         let channel = self.channel(channel_id)?;
-        let captions = map_err(
+        let (captions, scan_truncated) = map_err(
             self.runtime
                 .block_on(self.adapter.scan_captions(&channel, None)),
         )?;
@@ -1656,7 +1705,12 @@ impl ChannelTransport for GrammersTransport {
         // index_incomplete জানায় (চুপচাপ এগোনো নয়)।
         // অজানা TDREC ধরন নামানোই হয় না, engine ওগুলো
         // ব্যবহার করে না।
-        let mut snapshot_budget: u64 = 96 * 1024 * 1024;
+        // বাজেটে অন্তত দুটো পূর্ণ মাপের snapshot: checkpoint
+        // সহ snapshot বড় হলে শুধু বাজেটের কারণে পুরনোটা
+        // document=None হয়ে load আটকে যাবে না (engine ও
+        // chosen এর চেয়ে পুরনো missing snapshot এ লেখা
+        // বন্ধ করে না)।
+        let mut snapshot_budget: u64 = 2 * td_core::index::MAX_SNAPSHOT_SCAN_BYTES as u64;
         let mut journal_budget: u64 = 64 * 1024 * 1024;
         let mut documents: std::collections::HashMap<i64, Option<Vec<u8>>> =
             std::collections::HashMap::new();
@@ -1670,7 +1724,10 @@ impl ChannelTransport for GrammersTransport {
                 if !keep_snapshots.contains(&message.message_id) {
                     continue;
                 }
-                (Some(64 * 1024 * 1024), Some(&mut snapshot_budget))
+                (
+                    Some(td_core::index::MAX_SNAPSHOT_SCAN_BYTES as u64),
+                    Some(&mut snapshot_budget),
+                )
             } else if caption == &format!("{RECORD_CAPTION_PREFIX}journal") {
                 (Some(16 * 1024 * 1024), Some(&mut journal_budget))
             } else {
@@ -1725,6 +1782,13 @@ impl ChannelTransport for GrammersTransport {
         // Cap এ কাটা পড়া চুপচাপ নয়: engine জানবে scan
         // অসম্পূর্ণ, unlock ব্যর্থ হলে কারণটা আলাদা বলবে আর
         // snapshot rollback যাচাই এড়ানো যাবে না।
+        if scan_truncated {
+            out.push(ScannedMessage {
+                message_id: 0,
+                caption: format!("{RECORD_CAPTION_PREFIX}truncated-scan"),
+                document: None,
+            });
+        }
         if descriptor_truncated {
             out.push(ScannedMessage {
                 message_id: 0,
@@ -1789,6 +1853,14 @@ fn percent_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// `scheme://[user[:pass]@]host:port` আকারের proxy URL parse।
@@ -1860,34 +1932,60 @@ fn base64_encode(data: &[u8]) -> String {
 /// স্থানীয় SOCKS5 server, যেটা প্রতিটা connection HTTP CONNECT
 /// দিয়ে upstream proxy তে পাঠায়। Grammers শুধু SOCKS5 বোঝে,
 /// কিন্তু অনেক network এ (এই পরীক্ষার VM সহ) শুধু HTTP proxy
-/// থাকে, সরাসরি TCP আটকে যায়। শুধু 127.0.0.1 এ শোনে।
+/// থাকে, সরাসরি TCP আটকে যায়। শুধু 127.0.0.1 এ শোনে, আর
+/// প্রতিবার নতুন random password লাগে: loopback হলেও অন্য
+/// local process/user যেন upstream credential দিয়ে tunnel
+/// ব্যবহার করতে না পারে।
 async fn spawn_connect_bridge(upstream: ProxyParts) -> Result<(String, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let local_port = listener.local_addr()?.port();
+    let mut secret = [0u8; 16];
+    getrandom::fill(&mut secret)
+        .map_err(|e| TelegramError::Config(format!("random source পাওয়া যায়নি: {e}")))?;
+    let password: String = secret.iter().map(|b| format!("{b:02x}")).collect();
     let upstream = Arc::new(upstream);
+    let expected = Arc::new(password.clone());
     let task = tokio::spawn(async move {
+        // একসাথে সীমিত connection: local flood এ FD শেষ
+        // করে bridge মেরে ফেলা যাবে না। Accept error এ
+        // loop মরে না, ছোট বিরতি দিয়ে আবার শোনে।
+        let permits = Arc::new(tokio::sync::Semaphore::new(32));
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
             };
             let upstream = upstream.clone();
+            let expected = expected.clone();
             tokio::spawn(async move {
-                let _ = bridge_one(stream, &upstream).await;
+                let _permit = permit;
+                let _ = bridge_one(stream, &upstream, &expected).await;
             });
         }
     });
-    Ok((format!("socks5://127.0.0.1:{local_port}"), task))
+    Ok((
+        format!("socks5://td:{password}@127.0.0.1:{local_port}"),
+        task,
+    ))
 }
 
 async fn bridge_one(
     mut client: tokio::net::TcpStream,
     upstream: &ProxyParts,
+    expected_password: &str,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     // Handshake এ timeout, ঝুলে থাকা connection thread আটকাবে না।
     let handshake = tokio::time::timeout(Duration::from_secs(15), async {
-        bridge_setup(&mut client, upstream).await
+        bridge_setup(&mut client, upstream, expected_password).await
     })
     .await;
     let tunnel = match handshake {
@@ -1911,6 +2009,7 @@ async fn bridge_one(
 async fn bridge_setup(
     client: &mut tokio::net::TcpStream,
     upstream: &ProxyParts,
+    expected_password: &str,
 ) -> std::io::Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1922,8 +2021,36 @@ async fn bridge_setup(
     }
     let mut methods = vec![0u8; head[1] as usize];
     client.read_exact(&mut methods).await?;
-    // No-auth বেছে নেওয়া, স্থানীয় loopback বলে যথেষ্ট।
-    client.write_all(&[5, 0]).await?;
+    // Username/password (RFC 1929) ছাড়া কোনো method নয়।
+    if !methods.contains(&2) {
+        client.write_all(&[5, 0xff]).await?;
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    client.write_all(&[5, 2]).await?;
+    let mut auth_head = [0u8; 2];
+    client.read_exact(&mut auth_head).await?;
+    if auth_head[0] != 1 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut username = vec![0u8; auth_head[1] as usize];
+    client.read_exact(&mut username).await?;
+    let mut pass_len = [0u8; 1];
+    client.read_exact(&mut pass_len).await?;
+    let mut password = vec![0u8; pass_len[0] as usize];
+    client.read_exact(&mut password).await?;
+    // দৈর্ঘ্য মিলিয়ে সব byte তুলনা, আগেভাগে থামা নয়।
+    let expected = expected_password.as_bytes();
+    let mut diff = (username.len() != 2) as u8 | (password.len() != expected.len()) as u8;
+    diff |= username.first().copied().unwrap_or(0) ^ b't';
+    diff |= username.get(1).copied().unwrap_or(0) ^ b'd';
+    for (i, byte) in expected.iter().enumerate() {
+        diff |= password.get(i).copied().unwrap_or(0) ^ byte;
+    }
+    if diff != 0 {
+        client.write_all(&[1, 1]).await?;
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    client.write_all(&[1, 0]).await?;
 
     // Request: version, command(connect=1), reserved, addr type।
     let mut req = [0u8; 4];
@@ -2064,6 +2191,14 @@ mod tests {
         assert!(config.validate().is_err());
         config.proxy_url = Some("http://127.0.0.1:3128".into());
         assert!(config.validate().is_ok());
+        // Credential সহ http proxy দূরের host এ plaintext:
+        // reject। Loopback এ ঠিক আছে।
+        config.proxy_url = Some("http://user:pass@proxy.example:3128".into());
+        assert!(config.validate().is_err());
+        config.proxy_url = Some("http://user:pass@127.0.0.1:3128".into());
+        assert!(config.validate().is_ok());
+        config.proxy_url = Some("http://user:pass@[::1]:3128".into());
+        assert!(config.validate().is_ok());
         config.proxy_url = None;
         assert!(config.validate().is_ok());
     }
@@ -2155,6 +2290,72 @@ mod tests {
             Ok::<u64, TelegramError>(7)
         }));
         assert_eq!(ready.unwrap(), 7);
+    }
+
+    #[test]
+    fn connect_bridge_requires_its_random_password() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let upstream = ProxyParts {
+                host: "127.0.0.1".into(),
+                port: 9,
+                username: None,
+                password: None,
+            };
+            let (url, task) = spawn_connect_bridge(upstream).await.unwrap();
+            let parts = parse_proxy_url(&url).unwrap();
+            let password = parts.password.clone().unwrap();
+            assert_eq!(password.len(), 32);
+
+            // No-auth শুধু দিলে ফিরিয়ে দেওয়া।
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
+                .await
+                .unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0u8; 2];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 0xff]);
+
+            // ভুল password এ auth ব্যর্থ।
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
+                .await
+                .unwrap();
+            client.write_all(&[5, 1, 2]).await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 2]);
+            client
+                .write_all(&[1, 2, b't', b'd', 5, b'w', b'r', b'o', b'n', b'g'])
+                .await
+                .unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [1, 1]);
+
+            // ঠিক password এ auth পাস; তারপর 443 নয় এমন port
+            // আগের নিয়মেই আটকায় (upstream এ যাওয়ার আগেই)।
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
+                .await
+                .unwrap();
+            client.write_all(&[5, 1, 2]).await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 2]);
+            let mut auth = vec![1, 2, b't', b'd', password.len() as u8];
+            auth.extend_from_slice(password.as_bytes());
+            client.write_all(&auth).await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [1, 0]);
+            client
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut denied = [0u8; 10];
+            client.read_exact(&mut denied).await.unwrap();
+            assert_eq!(denied[1], 2);
+            task.abort();
+        });
     }
 
     #[test]

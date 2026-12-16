@@ -147,9 +147,13 @@ fn load_transport(dir: &std::path::Path) -> AppTransport {
 }
 
 impl AppTransport {
-    fn set_rate_limits(&mut self, upload_kbps: Option<u64>, download_kbps: Option<u64>) {
+    fn set_rate_limits(
+        &mut self,
+        upload_bytes_per_sec: Option<u64>,
+        download_bytes_per_sec: Option<u64>,
+    ) {
         if let AppTransport::Real(t) = self {
-            t.set_rate_limits(upload_kbps, download_kbps);
+            t.set_rate_limits(upload_bytes_per_sec, download_bytes_per_sec);
         }
     }
 }
@@ -615,12 +619,13 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
         }
         .into(),
     );
-    let (month, levels, totals, busiest, selected_day) = engine.heatmap(now);
+    let (month, levels, totals, busiest, selected_day, selected_num) = engine.heatmap(now);
     window.set_heat_month(month.into());
     window.set_heat_levels(slint::ModelRc::new(slint::VecModel::from(levels)));
     window.set_heat_totals(totals.into());
     window.set_heat_busiest(busiest.into());
     window.set_heat_selected(selected_day.into());
+    window.set_heat_selected_day(selected_num);
     window.set_heat_filter(match engine.activity_filter {
         ActivityFilter::All => 0,
         ActivityFilter::Uploads => 1,
@@ -675,6 +680,13 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     if let Some(folder) = &engine.settings.sync_folder {
         window.set_sync_input(folder.clone().into());
     }
+    window.set_speed_text(
+        match engine.settings.upload_limit_kib_per_sec {
+            None => "No limit".to_string(),
+            Some(kib_per_sec) => format!("{kib_per_sec} KB/s"),
+        }
+        .into(),
+    );
     window.set_lock_text(
         if engine.settings.lock_timeout_min == 0 {
             "Never".to_string()
@@ -856,9 +868,66 @@ fn clear_plaintext(dir: &std::path::Path) {
     sweep_staging(&dir.join("mount-staging"));
     sweep_download_spool(&dir.join("pending-spool"));
     let _ = std::fs::remove_file(dir.join("activity.log"));
+    // আগের version state folder এ recovery code plaintext
+    // রেখে যেত, সেটা আর পড়ে থাকবে না। এখন download যায়
+    // user এর Downloads folder এ, নিজের হাতে মোছার জন্য।
+    let _ = std::fs::remove_file(dir.join("recovery-codes.txt"));
     // মোছা টেকসই: power loss এ plaintext entry ফিরে
     // আসা চলবে না।
     sync_dir(dir);
+}
+
+/// Recovery code download: লুকানো state folder এ নয়, user
+/// এর Downloads folder এ, যাতে নিজে দেখে print করে মুছে
+/// ফেলতে পারে। আগের file থাকলে গায়ে লেখা নয়, নতুন নাম।
+/// Unix এ শুধু মালিকের পড়ার অধিকার।
+fn save_recovery_codes(codes: &[String]) -> std::io::Result<PathBuf> {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    }
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "home folder পাওয়া যায়নি"))?;
+    let downloads = PathBuf::from(home).join("Downloads");
+    std::fs::create_dir_all(&downloads)?;
+    for attempt in 1..=99 {
+        let name = if attempt == 1 {
+            "recovery-codes.txt".to_string()
+        } else {
+            format!("recovery-codes-{attempt}.txt")
+        };
+        let path = downloads.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let written = file
+                    .write_all(codes.join("\n").as_bytes())
+                    .and_then(|()| file.write_all(b"\n"))
+                    .and_then(|()| file.sync_all());
+                if let Err(e) = written {
+                    // অর্ধেক code সহ plaintext পড়ে থাকবে না।
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Downloads এ একই নামের অনেক file আছে",
+    ))
 }
 
 /// Mount staging এর পড়ে থাকা stage-* plaintext মোছা।
@@ -920,6 +989,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         eprintln!("Tele Stash state folder ব্যবহার করা যাচ্ছে না: {e}");
         std::process::exit(1);
     }
+    td_app::diag::log_event(&dir, now_unix(), "app-start", env!("CARGO_PKG_VERSION"));
     // Logon এ Run entry দিয়ে উঠলে (--autostart) settings এ
     // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
     // এর HKLM entry admin ছাড়া সরানো যায় না, এই পথেই toggle
@@ -967,10 +1037,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     if td_app::install::connection_is_metered() == Some(true) {
         engine.queue.metered_pause = true;
     }
-    let (upload_kbps, download_kbps) = engine.effective_rate_limits_kbps();
+    let (upload_limit, download_limit) = engine.effective_rate_limits_bytes_per_sec();
     engine
         .transport()
-        .set_rate_limits(upload_kbps, download_kbps);
+        .set_rate_limits(upload_limit, download_limit);
     let mut status = String::new();
     // Session থাকলে login ধাপ বাদ, আগের channel থাকলে সেটাই বেছে
     // passphrase ধাপে যাওয়া। Network না থাকলে error লেখা থাকবে।
@@ -1121,10 +1191,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     if engine.is_unlocked() {
                         // Device speed limit sync এর পর বদলাতে
                         // পারে, প্রতি tick এ transport এ বসানো।
-                        let (upload_kbps, download_kbps) = engine.effective_rate_limits_kbps();
+                        let (upload_limit, download_limit) =
+                            engine.effective_rate_limits_bytes_per_sec();
                         engine
                             .transport()
-                            .set_rate_limits(upload_kbps, download_kbps);
+                            .set_rate_limits(upload_limit, download_limit);
                         let timeout = engine.settings.lock_timeout_min;
                         if timeout > 0
                             && now_unix()
@@ -1290,8 +1361,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let admins = engine.refresh_admins()?;
                     status = format!("{} admin", admins.len());
                 }
-                "heat-prev" => engine.activity_month_offset -= 1,
-                "heat-next" => engine.activity_month_offset += 1,
+                "heat-prev" => engine.activity_month_offset = (engine.activity_month_offset - 1).max(-1200),
+                "heat-next" => engine.activity_month_offset = (engine.activity_month_offset + 1).min(0),
                 "heat-filter-0" => engine.activity_filter = ActivityFilter::All,
                 "heat-filter-1" => engine.activity_filter = ActivityFilter::Uploads,
                 "heat-filter-2" => engine.activity_filter = ActivityFilter::Downloads,
@@ -1377,6 +1448,25 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     );
                     status = summary;
                 }
+                "cycle-lock-timeout" => {
+                    engine.settings.lock_timeout_min = match engine.settings.lock_timeout_min {
+                        0 => 5,
+                        5 => 15,
+                        15 => 30,
+                        30 => 60,
+                        _ => 0,
+                    };
+                }
+                "cycle-upload-speed" => {
+                    engine.settings.upload_limit_kib_per_sec =
+                        match engine.settings.upload_limit_kib_per_sec {
+                        None => Some(256),
+                        Some(256) => Some(512),
+                        Some(512) => Some(1024),
+                        Some(1024) => Some(2048),
+                        _ => None,
+                    };
+                }
                 "clear-cache" => {
                     let freed = engine.clear_cache()?;
                     status = format!("Cache মোছা হয়েছে: {}", format_bytes(freed));
@@ -1403,8 +1493,23 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             "code আর দেখানো যায় না, শুধু setup এর সময় একবার".into(),
                         ));
                     }
-                    std::fs::write(dir2.join("recovery-codes.txt"), codes.join("\n"))?;
-                    status = "Saved to recovery-codes.txt — keep it on paper too".into();
+                    let path = save_recovery_codes(&codes)?;
+                    status = format!(
+                        "Saved: {} — print or copy it to paper, then delete the file. Anyone with this file can open the drive.",
+                        path.display()
+                    );
+                }
+                "copy-problem-report" => {
+                    let (path, copied) = td_app::diag::save_report(
+                        &dir2,
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                    )?;
+                    status = if copied {
+                        "Problem report copied. Paste it where you report the bug.".into()
+                    } else {
+                        format!("Problem report saved: {}", path.display())
+                    };
                 }
                 "view-log" => {
                     let path = dir2.join("activity.log");
@@ -1425,8 +1530,17 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             }
             Ok(())
         })();
-        if let Err(e) = result {
-            status = e.to_string();
+        match &result {
+            Ok(()) => td_app::diag::log_event(&dir2, now_unix(), "action-ok", action.as_str()),
+            Err(e) => {
+                td_app::diag::log_event(
+                    &dir2,
+                    now_unix(),
+                    "action-error",
+                    &format!("{}: {e}", action.as_str()),
+                );
+                status = e.to_string();
+            }
         }
         let locked_now = was_unlocked
             && !engine.is_unlocked()
@@ -1434,10 +1548,16 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         if locked_now {
             window.set_page("lock".into());
         }
+        // Logout/switch-account এ state Locked নয়, NeedsLogin:
+        // তবু plaintext cleanup একইভাবে লাগবে। Unlock থেকে
+        // locked হওয়ার যেকোনো পথেই gate খুলবে।
+        let cleanup_now = action.as_str() == "lock"
+            || locked_now
+            || (was_unlocked && !engine.is_unlocked());
         let _ = engine.save_local_state(&dir2);
         refresh(&window, &engine, &status);
         drop(engine);
-        if action.as_str() == "lock" || locked_now {
+        if cleanup_now {
             mount_backend_action
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1490,6 +1610,30 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.add_admin(value.as_str(), AdminPreset::Full)?;
                     status = "Full admin যোগ হয়েছে".into();
                 }
+                "report-problem" => {
+                    if value.trim().is_empty() {
+                        return Err(EngineError::State("আগে লিখুন কী সমস্যা হয়েছে".into()));
+                    }
+                    let (path, copied, url) = td_app::diag::save_report_with_description(
+                        &dir2,
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        value.as_str(),
+                    )?;
+                    let opened = open_external(&PathBuf::from(url));
+                    status = match (opened, copied) {
+                        (true, true) => {
+                            "Report page opened. The full report is also copied.".into()
+                        }
+                        (true, false) => {
+                            format!("Report page opened. Full report saved: {}", path.display())
+                        }
+                        (false, true) => "Could not open the browser. The report is copied, paste it to the developer.".into(),
+                        (false, false) => {
+                            format!("Could not open the browser. Report saved: {}", path.display())
+                        }
+                    };
+                }
                 "sync-folder" => {
                     let folder = value.trim().to_string();
                     if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
@@ -1511,6 +1655,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.reset_passphrase_after_recovery(value.as_str())?;
                     status = "নতুন passphrase বসেছে".into();
                 }
+                "change-passphrase" => {
+                    let (old, new) = value
+                        .split_once('\n')
+                        .ok_or_else(|| EngineError::State("দুটো passphrase ই দিন".into()))?;
+                    engine.change_passphrase(old, new)?;
+                    status = "Passphrase বদলে গেছে".into();
+                }
                 _ => {}
             }
             Ok(())
@@ -1518,12 +1669,32 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         drop(value);
         match result {
             Ok(()) => {
-                window.set_input_text("".into());
-                if !matches!(kind.as_str(), "sync-folder" | "drive-letter") {
+                window.set_lock_input("".into());
+                window.set_setup_input("".into());
+                window.set_codes_input("".into());
+                window.set_reset_input("".into());
+                window.set_change_old_input("".into());
+                window.set_change_new_input("".into());
+                window.set_admin_input("".into());
+                if kind.as_str() == "report-problem" {
+                    window.set_report_input("".into());
+                }
+                if !matches!(
+                    kind.as_str(),
+                    "sync-folder" | "drive-letter" | "report-problem" | "change-passphrase"
+                ) {
                     window.set_page(page_for_state(&engine.state).into());
                 }
             }
-            Err(e) => status = e.to_string(),
+            Err(e) => {
+                td_app::diag::log_event(
+                    &dir2,
+                    now_unix(),
+                    "submit-error",
+                    &format!("{}: {e}", kind.as_str()),
+                );
+                status = e.to_string();
+            }
         }
         let _ = engine.save_local_state(&dir2);
         refresh(&window, &engine, &status);
@@ -1645,17 +1816,22 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-fn open_external(path: &PathBuf) {
+fn open_external(path: &PathBuf) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
+        // cmd /C start নয়: URL এর & কে cmd separator ধরত।
+        return std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &path.to_string_lossy()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn();
+            .spawn()
+            .is_ok();
     }
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
+    return std::process::Command::new("open").arg(path).spawn().is_ok();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    return std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .is_ok();
 }

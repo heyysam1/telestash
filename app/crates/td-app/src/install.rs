@@ -32,7 +32,9 @@ pub fn remove_drive_warning(letter: char) -> String {
 }
 
 fn valid_letter(letter: char) -> Result<char, String> {
-    if letter.is_ascii_alphabetic() {
+    // A/B floppy, C system drive: never mount there. The HKLM
+    // key is Users-modify, so this also guards planted values.
+    if letter.is_ascii_alphabetic() && letter.to_ascii_uppercase() >= 'D' {
         Ok(letter.to_ascii_uppercase())
     } else {
         Err(format!("'{letter}' is not a drive letter"))
@@ -1131,9 +1133,9 @@ mod tests {
             &mut svc,
             &mut icon,
             &mut store,
-            &MockProbe(vec!['C']),
+            &MockProbe(vec!['D']),
             'T',
-            'C',
+            'D',
             true,
         )
         .unwrap_err();
@@ -1295,6 +1297,8 @@ mod tests {
         assert!(parse_drive_letter_input("XY").is_err());
         assert!(parse_drive_letter_input("X::").is_err());
         assert!(parse_drive_letter_input("7").is_err());
+        assert!(parse_drive_letter_input("C").is_err());
+        assert!(parse_drive_letter_input("c:").is_err());
         assert!(parse_drive_letter_input("").is_err());
     }
 
