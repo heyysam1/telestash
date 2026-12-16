@@ -9,7 +9,7 @@
 //!
 //! সৎ সীমা: এখানে পাস মানে আমাদের code ঠিক পথে চলে, আসল
 //! Telegram সার্ভার একই আচরণ করবে তার প্রমাণ নয়। আসল account
-//! দিয়ে যাচাই FEATURE-TESTS.md তে আলাদা করে লেখা থাকে।
+//! দিয়ে যাচাই আলাদা করে করতে হয়।
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -422,6 +422,26 @@ impl ChannelTransport for MockTransport {
             .ok_or_else(|| EngineError::Transport("message নেই".into()))
     }
 
+    fn upload_part_file(
+        &mut self,
+        channel_id: i64,
+        name: &str,
+        path: &std::path::Path,
+        caption: &str,
+    ) -> Result<i64> {
+        let bytes = std::fs::read(path)?;
+        self.upload_part(channel_id, name, &bytes, caption)
+    }
+    fn download_part_to_writer(
+        &mut self,
+        channel_id: i64,
+        message_id: i64,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let bytes = self.download_part(channel_id, message_id)?;
+        writer.write_all(&bytes)?;
+        Ok(bytes.len() as u64)
+    }
     fn post_record(&mut self, channel_id: i64, kind: &str, bytes: &[u8]) -> Result<i64> {
         let phone = self.require_account()?;
         let mut server = self.server.borrow_mut();
@@ -447,6 +467,7 @@ impl ChannelTransport for MockTransport {
             .filter(|m| m.channel_id == channel_id && !m.deleted)
             .map(|m| ScannedMessage {
                 message_id: m.id,
+                date_unix: 0,
                 caption: m.caption.clone(),
                 document: if m.caption.starts_with(RECORD_CAPTION_PREFIX) {
                     Some(m.bytes.clone())
