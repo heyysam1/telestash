@@ -4,11 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Tele Stash mount layer: shared VFS over td-core index, FUSE adapter on Linux/macOS"
+description = "Tele Stash mount layer: IPC to the main app, WinFsp adapter on Windows, FUSE adapter on Linux/macOS"
 
 [dependencies]
-td-core = { path = "../td-core" }
-getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # GPL-3.0, same as the app. The `system` feature is not used:
