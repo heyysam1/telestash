@@ -5,7 +5,7 @@
 //!
 //! এটা আসল Telegram এর প্রমাণ নয়। আসল account, channel তৈরি,
 //! admin, FLOOD_WAIT, এসব আসল account দিয়েই যাচাই করতে হবে
-//! (FEATURE-TESTS.md দেখুন)। এখানে প্রমাণ হয় core এর অংশগুলো
+//! এখানে প্রমাণ হয় core এর অংশগুলো
 //! একসাথে জোড়া লেগে data আদান প্রদান করে কিনা।
 
 use std::collections::HashMap;
@@ -87,6 +87,7 @@ impl TelegramTransport for FakeChannel {
         Ok(MessageRef {
             channel_id: CHANNEL_ID,
             message_id: id,
+            date_unix: 0,
         })
     }
 
@@ -109,6 +110,7 @@ impl TelegramTransport for FakeChannel {
                     MessageRef {
                         channel_id,
                         message_id: *id,
+                        date_unix: 0,
                     },
                     caption.clone(),
                 )
@@ -119,7 +121,7 @@ impl TelegramTransport for FakeChannel {
 
 /// Vault descriptor এর test-রূপ: মোড়ানো DMK channel এ রাখা।
 /// আসল descriptor এর গঠন core এ এখনো বসেনি, এটা শুধু যাত্রাটা
-/// পরীক্ষা করার জন্য। FEATURE-TESTS.md তে এটা বাকি বলে লেখা আছে।
+/// পরীক্ষা করার জন্য। আসল descriptor এর পথ engine test এ যাচাই হয়।
 fn encode_descriptor(wrapped: &WrappedKey) -> Vec<u8> {
     let mut out = b"TDVAULT1".to_vec();
     out.extend_from_slice(&wrapped.salt);
@@ -242,6 +244,7 @@ fn download_file(channel: &mut FakeChannel, dmk: &MasterKey, entry: &FileEntry) 
         let bytes = channel.download_part(MessageRef {
             channel_id: CHANNEL_ID,
             message_id: *message_id,
+            date_unix: 0,
         })?;
         parts.insert(*index, bytes);
     }
