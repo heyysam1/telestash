@@ -79,7 +79,7 @@ component ProgressBar inherits Rectangle {
     background: Theme.high;
     Rectangle {
         x: 0;
-        width: parent.width * root.frac;
+        width: parent.width * Math.clamp(root.frac, 0, 1);
         height: parent.height;
         border-radius: 3px;
         background: @linear-gradient(90deg, #f23a1d, #ff6a2b);
@@ -114,7 +114,10 @@ component Toggle inherits Rectangle {
         animate x { duration: 120ms; }
     }
     TouchArea {
-        clicked => { root.on = !root.on; root.toggled(root.on); }
+        // Assigning root.on would break the caller's binding,
+        // so external state changes stopped showing. Report
+        // the wanted state; the owner updates the property.
+        clicked => { root.toggled(!root.on); }
     }
 }
 
@@ -222,7 +225,7 @@ component BackHeader inherits VerticalLayout {
     Headline { text: root.title; }
 }
 
-component KVRow inherits VerticalLayout {
+component KVRow inherits Rectangle {
     in property <string> k;
     in property <string> v;
     in property <bool> last: false;
@@ -230,30 +233,35 @@ component KVRow inherits VerticalLayout {
     in property <bool> muted-key: false;
     in property <bool> small: false;
     callback clicked;
-    HorizontalLayout {
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 12px;
-        BodyText { text: root.k; color: root.muted-key ? Theme.muted : Theme.text; font-size: root.small ? 12px : 14px; }
-        Rectangle { }
-        BodyText {
-            text: root.v;
-            color: root.muted-key ? Theme.text : Theme.muted;
-            font-size: root.small ? 12px : 14px;
-            horizontal-alignment: right;
+    // Rectangle root so the TouchArea overlays the whole row;
+    // inside a VerticalLayout it got a zero-height slot and
+    // every chevron row was dead.
+    VerticalLayout {
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 12px;
+            BodyText { text: root.k; color: root.muted-key ? Theme.muted : Theme.text; font-size: root.small ? 12px : 14px; }
+            Rectangle { }
+            BodyText {
+                text: root.v;
+                color: root.muted-key ? Theme.text : Theme.muted;
+                font-size: root.small ? 12px : 14px;
+                horizontal-alignment: right;
+            }
+            if root.chevron: Text {
+                text: "›";
+                color: Theme.muted;
+                font-size: 18px;
+                vertical-alignment: center;
+            }
         }
-        if root.chevron: Text {
-            text: "›";
-            color: Theme.muted;
-            font-size: 18px;
-            vertical-alignment: center;
+        if !root.last: Rectangle {
+            height: 1px;
+            background: Theme.border;
         }
     }
-    if !root.last: Rectangle {
-        height: 1px;
-        background: Theme.border;
-    }
-    TouchArea { clicked => { root.clicked(); } }
+    if root.chevron: TouchArea { clicked => { root.clicked(); } }
 }
 
 component LetterPill inherits Rectangle {
@@ -349,7 +357,9 @@ component PillInput inherits Rectangle {
         input-type: root.dots ? InputType.password : InputType.text;
         accepted => { root.accepted(self.text); }
     }
-    TouchArea { clicked => { edit.focus(); } }
+    // No TouchArea over the input: it swallowed clicks, so
+    // cursor placement and text selection never worked.
+    // TextInput focuses itself on click.
 }
 
 component LockGlyph inherits Rectangle {
@@ -690,6 +700,7 @@ component ActivityPage inherits VerticalLayout {
     in property <string> busiest-text: "—";
     in property <string> selected-text: "No day selected";
     in property <int> filter: 0;
+    in property <int> selected-day: 0;
     callback navigate(string);
     callback action(string);
     padding: 16px;
@@ -750,13 +761,14 @@ component ActivityPage inherits VerticalLayout {
                 for col in 7: Rectangle {
                     height: 27px;
                     HeatCell {
-                        level: root.levels[row * 7 + col] < 0 ? 0 : root.levels[row * 7 + col];
-                        selected: false;
-                        opacity: root.levels[row * 7 + col] < 0 ? 0 : 1;
+                        // Empty model before first refresh must not index out of range.
+                        level: row * 7 + col < root.levels.length && root.levels[row * 7 + col] > 0 ? root.levels[row * 7 + col] : 0;
+                        selected: row * 7 + col + 1 == root.selected-day;
+                        opacity: row * 7 + col < root.levels.length && root.levels[row * 7 + col] >= 0 ? 1 : 0;
                     }
                     TouchArea {
                         clicked => {
-                            if (root.levels[row * 7 + col] >= 0) {
+                            if (row * 7 + col < root.levels.length && root.levels[row * 7 + col] >= 0) {
                                 root.action("heat-day-" + (row * 7 + col + 1));
                             }
                         }
@@ -858,11 +870,14 @@ component AccountPage inherits VerticalLayout {
     in property <bool> needs-passphrase-reset: false;
     in property <string> status-text: "";
     in-out property <string> reset-input;
+    in-out property <string> change-old-input;
+    in-out property <string> change-new-input;
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
     property <bool> show-pass: false;
     property <bool> show-reset: true;
+    property <bool> show-change: false;
     padding: 16px;
     spacing: 12px;
     BackHeader {
@@ -966,7 +981,31 @@ component AccountPage inherits VerticalLayout {
                 clicked => {
                     if root.needs-passphrase-reset {
                         root.show-reset = !root.show-reset;
+                    } else {
+                        root.show-change = !root.show-change;
                     }
+                }
+            }
+            if root.show-change && !root.needs-passphrase-reset: Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    PillInput {
+                        placeholder: "Current passphrase";
+                        dots: true;
+                        text <=> root.change-old-input;
+                    }
+                    PillInput {
+                        placeholder: "New passphrase";
+                        dots: true;
+                        text <=> root.change-new-input;
+                        accepted(t) => { root.submit("change-passphrase", root.change-old-input + "\n" + t); }
+                    }
+                    PrimaryButton {
+                        label: "Change passphrase";
+                        clicked => { root.submit("change-passphrase", root.change-old-input + "\n" + root.change-new-input); }
+                    }
+                    if root.status-text != "": MutedText { text: root.status-text; wrap: word-wrap; }
                 }
             }
             if root.needs-passphrase-reset && root.show-reset: ResetPassphraseCard {
@@ -994,6 +1033,12 @@ component DevicesPage inherits VerticalLayout {
         title: "Devices";
         back => { root.navigate("settings"); }
     }
+    ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            spacing: 12px;
+            alignment: start;
     Card {
         VerticalLayout {
             padding-top: root.devices.length == 0 ? 8px : 0px;
@@ -1028,6 +1073,8 @@ component DevicesPage inherits VerticalLayout {
         wrap: word-wrap;
     }
     Rectangle { }
+        }
+    }
 }
 
 // ---- Device details ----
@@ -1158,6 +1205,12 @@ component ChannelPage inherits VerticalLayout {
         title: "Manage channel";
         back => { root.navigate("main"); }
     }
+    ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            spacing: 12px;
+            alignment: start;
     Card {
         HorizontalLayout {
             padding: 16px;
@@ -1207,6 +1260,8 @@ component ChannelPage inherits VerticalLayout {
     }
     SecondaryButton { label: "Change channel"; clicked => { root.navigate("setup-channel"); } }
     Rectangle { }
+        }
+    }
 }
 
 // ---- Recovery codes ----
@@ -1222,6 +1277,12 @@ component CodesPage inherits VerticalLayout {
         title: "Recovery codes";
         back => { root.navigate("main"); }
     }
+    ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            spacing: 12px;
+            alignment: start;
     HorizontalLayout {
         alignment: start;
         Rectangle {
@@ -1246,6 +1307,8 @@ component CodesPage inherits VerticalLayout {
         PrimaryButton { label: "Add code"; clicked => { root.action("add-code"); } }
     }
     Rectangle { }
+        }
+    }
 }
 
 // ---- Settings ----
@@ -1256,11 +1319,13 @@ component SettingsPage inherits VerticalLayout {
     in property <bool> autostart: true;
     in property <string> cache-text: "512 MB";
     in property <string> lock-text: "Never";
+    in property <string> speed-text: "No limit";
     in property <string> sync-text: "No folder chosen";
     in property <bool> sync-enabled: false;
     in property <bool> drive-present: true;
     in property <string> status-text: "";
     in-out property <string> sync-input;
+    in-out property <string> report-input;
     callback navigate(string);
     callback action(string);
     callback submit(string, string);
@@ -1392,8 +1457,8 @@ component SettingsPage inherits VerticalLayout {
                     }
                     Rectangle { height: 1px; background: Theme.border; }
                     KVRow { k: "Cache (tap to clear)"; v: root.cache-text; chevron: true; clicked => { root.action("clear-cache"); } }
-                    KVRow { k: "Lock after"; v: root.lock-text; chevron: true; }
-                    KVRow { k: "Upload speed limit"; v: "No limit"; chevron: true; }
+                    KVRow { k: "Lock after"; v: root.lock-text; chevron: true; clicked => { root.action("cycle-lock-timeout"); } }
+                    KVRow { k: "Upload speed limit"; v: root.speed-text; chevron: true; clicked => { root.action("cycle-upload-speed"); } }
                     KVRow { k: "Devices"; v: root.devices-count; chevron: true; last: true; clicked => { root.navigate("devices"); } }
                 }
             }
@@ -1417,6 +1482,35 @@ component SettingsPage inherits VerticalLayout {
                         }
                     }
                     SecondaryButton { label: "Sync now"; clicked => { root.action("sync-now"); } }
+                }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    BodyText { text: "Report a problem"; font-weight: 600; }
+                    MutedText {
+                        text: "Describe what happened. The report goes to the developer with a log; file names, passwords and codes are removed.";
+                        wrap: word-wrap;
+                    }
+                    PillInput {
+                        placeholder: "What happened?";
+                        text <=> root.report-input;
+                        accepted(t) => { root.submit("report-problem", t); }
+                    }
+                    PrimaryButton {
+                        label: "Send report";
+                        clicked => { root.submit("report-problem", root.report-input); }
+                    }
+                    SecondaryButton {
+                        label: "Copy problem report";
+                        clicked => { root.action("copy-problem-report"); }
+                    }
+                    if root.status-text != "": MutedText {
+                        text: root.status-text;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                    }
                 }
             }
             Card {
@@ -1451,6 +1545,12 @@ component HealthPage inherits VerticalLayout {
         title: "Health check";
         back => { root.navigate("main"); }
     }
+    ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            spacing: 12px;
+            alignment: start;
     Card {
         VerticalLayout {
             padding-left: 16px;
@@ -1468,7 +1568,15 @@ component HealthPage inherits VerticalLayout {
         }
     }
     PrimaryButton { label: "Check now"; clicked => { root.action("health-check"); } }
+    NavPill { label: "Copy problem report"; clicked => { root.action("copy-problem-report"); } }
+    MutedText {
+        text: "For a bug report. File names, passwords and codes are removed.";
+        wrap: word-wrap;
+        font-size: 12px;
+    }
     Rectangle { }
+        }
+    }
 }
 
 // ---- Trash ----
@@ -1679,6 +1787,7 @@ component SetupLoginPage inherits VerticalLayout {
     in property <string> button-label: "Continue";
     in property <string> hint: "We will send a code to Telegram.";
     in property <bool> secret: false;
+    in property <string> status-text: "";
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
@@ -1717,6 +1826,13 @@ component SetupLoginPage inherits VerticalLayout {
         font-size: 12px;
         horizontal-alignment: center;
     }
+    if root.status-text != "": Text {
+        text: root.status-text;
+        color: Theme.accent;
+        font-size: 12px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
     Rectangle { vertical-stretch: 1.35; }
 }
 
@@ -1751,10 +1867,21 @@ component SetupChannelPage inherits VerticalLayout {
             label: "Use existing channel";
             clicked => { root.action("existing-channel"); }
         }
-        if root.channels.length > 0: SmallLabel { text: "YOUR CHANNELS — TAP ONE"; }
-        for name[i] in root.channels: SecondaryButton {
-            label: name;
-            clicked => { root.action("choose-channel-" + i); }
+        // Logo prompt এলে list লুকিয়ে জায়গা ছাড়া হয়, নইলে
+        // prompt এর button 640px window এর নিচে কেটে যেত।
+        if root.channels.length > 0 && !root.show-logo-prompt: SmallLabel { text: "YOUR CHANNELS — TAP ONE"; }
+        if root.channels.length > 0 && !root.show-logo-prompt: ScrollView {
+            height: Math.min(root.channels.length * 52px, 208px);
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+                for name[i] in root.channels: SecondaryButton {
+                    label: name;
+                    clicked => { root.action("choose-channel-" + i); }
+                }
+            }
         }
         if root.status-text != "": MutedText {
             text: root.status-text;
@@ -1930,7 +2057,15 @@ export component MainWindow inherits Window {
     in property <bool> autostart: true;
     in property <string> cache-text: "512 MB";
     in property <string> lock-text: "Never";
-    in-out property <string> input-text;
+    in property <string> speed-text: "No limit";
+    // One input per purpose: a shared field carried the
+    // passphrase into the phone/code/recovery fields.
+    in-out property <string> lock-input;
+    in-out property <string> setup-input;
+    in-out property <string> codes-input;
+    in-out property <string> reset-input;
+    in-out property <string> change-old-input;
+    in-out property <string> change-new-input;
     in-out property <string> admin-input;
     in property <[string]> channels;
     in property <[string]> devices;
@@ -1952,6 +2087,7 @@ export component MainWindow inherits Window {
     in property <string> heat-busiest: "—";
     in property <string> heat-selected: "No day selected";
     in property <int> heat-filter: 0;
+    in property <int> heat-selected-day: 0;
     in property <string> devices-count: "0";
     in property <[string]> trash-items;
     in property <[string]> version-items;
@@ -1959,6 +2095,7 @@ export component MainWindow inherits Window {
     in property <string> sync-text: "No folder chosen";
     in property <bool> sync-enabled: false;
     in-out property <string> sync-input;
+    in-out property <string> report-input;
     callback action(string);
     callback submit(string, string);
 
@@ -1974,7 +2111,7 @@ export component MainWindow inherits Window {
         needs-passphrase-reset: root.needs-passphrase-reset;
         journal-gap: root.journal-gap;
         status-text: root.status-text;
-        reset-input <=> root.input-text;
+        reset-input <=> root.reset-input;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
@@ -1996,6 +2133,7 @@ export component MainWindow inherits Window {
         busiest-text: root.heat-busiest;
         selected-text: root.heat-selected;
         filter: root.heat-filter;
+        selected-day: root.heat-selected-day;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
     }
@@ -2015,7 +2153,9 @@ export component MainWindow inherits Window {
         passphrase-text: root.passphrase-text;
         needs-passphrase-reset: root.needs-passphrase-reset;
         status-text: root.status-text;
-        reset-input <=> root.input-text;
+        reset-input <=> root.reset-input;
+        change-old-input <=> root.change-old-input;
+        change-new-input <=> root.change-new-input;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
@@ -2060,11 +2200,13 @@ export component MainWindow inherits Window {
         autostart: root.autostart;
         cache-text: root.cache-text;
         lock-text: root.lock-text;
+        speed-text: root.speed-text;
         sync-text: root.sync-text;
         sync-enabled: root.sync-enabled;
         drive-present: root.drive-present;
         status-text: root.status-text;
         sync-input <=> root.sync-input;
+        report-input <=> root.report-input;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
@@ -2089,7 +2231,7 @@ export component MainWindow inherits Window {
     }
     if root.page == "lock": LockPage {
         status-text: root.status-text;
-        input-text <=> root.input-text;
+        input-text <=> root.lock-input;
         navigate(p) => { root.page = p; }
         submit(kind, value) => { root.submit(kind, value); }
     }
@@ -2100,8 +2242,9 @@ export component MainWindow inherits Window {
         placeholder: root.setup-placeholder;
         button-label: root.setup-button;
         hint: root.setup-hint;
+        status-text: root.status-text;
         secret: root.setup-secret;
-        input-text <=> root.input-text;
+        input-text <=> root.setup-input;
         navigate(p) => { root.page = p; }
         submit(kind, value) => { root.submit(kind, value); }
     }
@@ -2115,7 +2258,7 @@ export component MainWindow inherits Window {
     if root.page == "setup-codes": SetupCodesPage {
         codes-text: root.codes-text;
         status-text: root.status-text;
-        input-text <=> root.input-text;
+        input-text <=> root.codes-input;
         navigate(p) => { root.page = p; }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
