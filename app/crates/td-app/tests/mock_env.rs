@@ -1470,20 +1470,57 @@ fn health_check_cache_and_auto_sync() {
     assert!(engine.clear_cache().unwrap() > 0);
     assert_eq!(engine.cache_used_bytes(), 0);
     // Auto sync: নতুন file ওঠে, বদলানো file নতুন version,
-    // একই file আবার নয়, লুকানো আর ভিতরের folder বাদ।
+    // একই file আবার নয়, লুকানো বাদ, ভিতরের folder ও sync
+    // হয় (F10) drive এ একই নামের folder বানিয়ে।
     let sync_dir = std::env::temp_dir().join(format!("td-sync-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sync_dir);
-    std::fs::create_dir_all(sync_dir.join("inner")).unwrap();
+    std::fs::create_dir_all(sync_dir.join("inner").join("deep")).unwrap();
+    std::fs::create_dir_all(sync_dir.join(".hidden-dir")).unwrap();
     std::fs::write(sync_dir.join("a.txt"), b"alpha").unwrap();
     std::fs::write(sync_dir.join("b.txt"), b"beta").unwrap();
     std::fs::write(sync_dir.join(".hidden"), b"no").unwrap();
-    std::fs::write(sync_dir.join("inner").join("c.txt"), b"no").unwrap();
+    std::fs::write(sync_dir.join("inner").join("c.txt"), b"gamma").unwrap();
+    std::fs::write(sync_dir.join("inner").join("deep").join("d.txt"), b"delta").unwrap();
+    std::fs::write(sync_dir.join(".hidden-dir").join("e.txt"), b"no").unwrap();
     engine.settings.sync_folder = Some(sync_dir.to_string_lossy().to_string());
     engine.settings.sync_enabled = true;
-    assert_eq!(engine.auto_sync_once(NOW).unwrap(), 2);
+    assert_eq!(engine.auto_sync_once(NOW).unwrap(), 4);
     engine.run_queue(NOW).unwrap();
-    assert_eq!(engine.index.files.len(), 3);
+    assert_eq!(engine.index.files.len(), 5);
+    let inner_id = engine
+        .index
+        .folders
+        .values()
+        .find(|f| f.name == "inner")
+        .unwrap()
+        .id;
+    let c_file = engine
+        .index
+        .files
+        .values()
+        .find(|f| f.name == "c.txt")
+        .unwrap();
+    assert_eq!(c_file.folder, inner_id);
+    let c_id = c_file.id;
+    assert_eq!(engine.download_file(c_id, NOW).unwrap(), b"gamma");
+    assert!(engine.index.files.values().any(|f| f.name == "d.txt"));
+    assert!(!engine.index.files.values().any(|f| f.name == "e.txt"));
+    // দ্বিতীয় sync এ subfolder আবার বানানো বা file আবার ওঠা নয়।
     assert_eq!(engine.auto_sync_once(NOW).unwrap(), 0);
+    assert_eq!(
+        engine
+            .index
+            .folders
+            .values()
+            .filter(|f| f.name == "inner")
+            .count(),
+        1
+    );
+    // Subfolder এর file বদলালে সেটাও নতুন version হিসেবে ওঠে।
+    std::fs::write(sync_dir.join("inner").join("c.txt"), b"gamma changed").unwrap();
+    assert_eq!(engine.auto_sync_once(NOW).unwrap(), 1);
+    engine.run_queue(NOW).unwrap();
+    assert_eq!(engine.download_file(c_id, NOW).unwrap(), b"gamma changed");
     std::fs::write(sync_dir.join("a.txt"), b"alpha changed").unwrap();
     assert_eq!(engine.auto_sync_once(NOW).unwrap(), 1);
     engine.run_queue(NOW).unwrap();
@@ -1495,7 +1532,8 @@ fn health_check_cache_and_auto_sync() {
         .unwrap()
         .id;
     assert_eq!(engine.download_file(a_id, NOW).unwrap(), b"alpha changed");
-    assert_eq!(engine.version_rows().len(), 1);
+    // a.txt আর inner/c.txt, দুটোরই আগের version আছে।
+    assert_eq!(engine.version_rows().len(), 2);
     // Settings এ sync folder টিকে থাকে।
     let decoded = Settings::decode(&engine.settings.encode());
     assert_eq!(decoded.sync_folder, engine.settings.sync_folder);
