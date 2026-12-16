@@ -110,22 +110,73 @@ impl ChannelTransport for AppTransport {
 /// Config: TD_API_ID/TD_API_HASH environment, নয়তো state dir এর
 /// config.txt তে api_id= আর api_hash= লাইন। Public build এ কোনো
 /// আসল credential থাকে না।
-fn load_transport(dir: &std::path::Path) -> AppTransport {
-    let mut api_id = std::env::var("TD_API_ID").ok().and_then(|v| v.parse().ok());
-    let mut api_hash = std::env::var("TD_API_HASH").ok();
+/// Environment আর config.txt মেলানো: environment এ যা
+/// আছে সেটাই থাকে, config শুধু ফাঁকা জায়গা পূরণ করে।
+/// আংশিক config (শুধু একটা লাইন, বা ভুল/খালি মান) দিয়ে
+/// environment এর ঠিক credential মুছে যাবে না।
+fn merge_api_config(
+    mut api_id: Option<i32>,
+    mut api_hash: Option<String>,
+    config_text: Option<&str>,
+) -> (Option<i32>, Option<String>) {
+    // খালি/শুধু whitespace/ভুল মান মানে মান নেই: config.txt
+    // দিয়ে ফাঁকা পূরণ হবে, ভুল মান ধরে login আটকাবে না।
+    api_id = api_id.filter(|id| *id > 0);
+    api_hash = api_hash
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
     if api_id.is_none() || api_hash.is_none() {
-        if let Ok(text) = std::fs::read_to_string(dir.join("config.txt")) {
+        if let Some(text) = config_text {
             for line in text.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k.trim() {
-                        "api_id" => api_id = v.trim().parse().ok(),
-                        "api_hash" => api_hash = Some(v.trim().to_string()),
+                        "api_id" if api_id.is_none() => {
+                            api_id = v.trim().parse().ok().filter(|id| *id > 0);
+                        }
+                        "api_hash" if api_hash.is_none() => {
+                            let value = v.trim();
+                            if !value.is_empty() {
+                                api_hash = Some(value.to_string());
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
     }
+    (api_id, api_hash)
+}
+
+/// Environment এর কাঁচা মান থেকে config ঠিক করা। Env মান
+/// খালি, whitespace, বা ভুল হলে সেটা নেই ধরে config.txt
+/// পড়া হয়: আগে env hash খালি string থাকলেই config পড়া
+/// হতো না, ঠিক config থাকলেও app API config নেই বলত।
+fn resolve_api_config(
+    env_id: Option<String>,
+    env_hash: Option<String>,
+    read_config: impl FnOnce() -> Option<String>,
+) -> (Option<i32>, Option<String>) {
+    let env_id = env_id
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|id| *id > 0);
+    let env_hash = env_hash
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    let config_text = if env_id.is_none() || env_hash.is_none() {
+        read_config()
+    } else {
+        None
+    };
+    merge_api_config(env_id, env_hash, config_text.as_deref())
+}
+
+fn load_transport(dir: &std::path::Path) -> AppTransport {
+    let (api_id, api_hash) = resolve_api_config(
+        std::env::var("TD_API_ID").ok(),
+        std::env::var("TD_API_HASH").ok(),
+        || std::fs::read_to_string(dir.join("config.txt")).ok(),
+    );
     let (Some(api_id), Some(api_hash)) = (api_id, api_hash) else {
         return AppTransport::Unavailable(UnavailableTransport {
             reason: "API config নেই: config.txt তে api_id আর api_hash বসাতে হবে".into(),
@@ -282,11 +333,20 @@ fn apply_drive_present(
     #[cfg(windows)]
     {
         let _ = (mount_backend, folder_mount);
-        let mut engine = engine.lock().unwrap();
+        // Service/icon/state IO engine lock ধরে নয়: ওগুলো
+        // ধীর হতে পারে, ততক্ষণ UI আর mount আটকে থাকত।
+        // একসাথে দুটো drive বদল যাতে গুলিয়ে না যায়,
+        // তার জন্য আলাদা lock, engine lock শুধু settings
+        // পড়া/লেখার মুহূর্তে।
+        static DRIVE_PRESENT_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _serial = DRIVE_PRESENT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let letter = engine.lock().unwrap().settings.drive_letter;
         let mut svc = td_app::install::SystemServiceControl;
         let mut icon = td_app::install::SystemDriveIconControl;
         let mut store = td_app::install::SystemDriveStateStore;
-        let letter = engine.settings.drive_letter;
         let result = if present {
             td_app::install::add_drive(&mut svc, &mut icon, &mut store, letter)
         } else {
@@ -294,7 +354,7 @@ fn apply_drive_present(
         };
         match result {
             Ok(outcome) => {
-                engine.settings.drive_enabled = present;
+                engine.lock().unwrap().settings.drive_enabled = present;
                 match outcome.warning {
                     Some(warning) => format!(
                         "{} Logo could not be updated: {warning}",
@@ -382,11 +442,19 @@ fn apply_drive_present(
 
 /// Settings থেকে letter বদল। UI action `drive-letter-X` বা
 /// submit `drive-letter` দিয়ে আসে। সফল হলেই settings এর
-/// letter বদলায়; ব্যর্থ হলে পুরনোটাই থাকে।
-fn apply_letter_change(engine: &mut AppEngine, input: &str) -> String {
+/// letter বদলায়; ব্যর্থ হলে পুরনোটাই থাকে। Service থামানো/
+/// চালানো আর registry IO engine lock ধরে নয়: পুরনো মান
+/// lock এর ভিতরে পড়ে, IO বাইরে, ফলাফল আবার lock এর
+/// ভিতরে বসে, নইলে service restart এর পুরো সময় UI আর
+/// mount আটকে থাকত।
+fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
     let new = match td_app::install::parse_drive_letter_input(input) {
         Ok(letter) => letter,
         Err(e) => return e,
+    };
+    let (old, drive_enabled) = {
+        let engine = engine.lock().unwrap();
+        (engine.settings.drive_letter, engine.settings.drive_enabled)
     };
     let mut svc = td_app::install::SystemServiceControl;
     let mut icon = td_app::install::SystemDriveIconControl;
@@ -397,12 +465,12 @@ fn apply_letter_change(engine: &mut AppEngine, input: &str) -> String {
         &mut icon,
         &mut store,
         &probe,
-        engine.settings.drive_letter,
+        old,
         new,
-        engine.settings.drive_enabled,
+        drive_enabled,
     ) {
         Ok(outcome) => {
-            engine.settings.drive_letter = outcome.letter;
+            engine.lock().unwrap().settings.drive_letter = outcome.letter;
             match outcome.warning {
                 Some(warning) => format!(
                     "Drive moved to {}:. Logo could not be updated: {warning}",
@@ -766,6 +834,35 @@ fn page_for_state(state: &SetupState) -> &'static str {
 
 /// Upload পেছনের thread এ ধাপে ধাপে। প্রতিটা ধাপের পর lock ছেড়ে
 /// UI কে refresh এর সুযোগ দেয়, তাই window আটকায় না।
+/// একটা প্রস্তুত part পাঠানো আর ফলাফল বসানো। পাঠানোর সময়
+/// engine lock ধরা থাকে না, শুধু transport lock; commit এর
+/// সময় আবার engine lock, সেখানে session/drive পরিচয়
+/// মিললেই কেবল ঠিকানা বসে। ফেরত: আরও কাজ বাকি কিনা।
+fn upload_and_commit(
+    engine: &Arc<Mutex<AppEngine>>,
+    dir: &std::path::Path,
+    upload: td_app::engine::PreparedUpload,
+) -> bool {
+    let transport = engine.lock().unwrap().transport_handle();
+    let result = {
+        let mut transport = transport.lock().unwrap_or_else(|e| e.into_inner());
+        transport.upload_part_file(
+            upload.channel_id,
+            &upload.opaque_name,
+            &upload.path,
+            &upload.caption,
+        )
+    };
+    let mut engine = engine.lock().unwrap();
+    match engine.commit_upload(&upload, result, now_unix()) {
+        Ok(more) => {
+            let _ = engine.save_local_state(dir);
+            more
+        }
+        Err(_) => false,
+    }
+}
+
 fn spawn_upload_worker(
     engine: &Arc<Mutex<AppEngine>>,
     dir: &std::path::Path,
@@ -781,25 +878,36 @@ fn spawn_upload_worker(
     std::thread::spawn(move || {
         // Worker শুরুর আগে অন্য device এর বদল আর auto sync folder
         // দেখে নেওয়া। Block/revoke হয়ে থাকলে sync lock করে দেবে।
-        {
-            let mut engine = engine.lock().unwrap();
-            // Metered connection এ sync scan ও নয়, শুধু upload
-            // থামানো যথেষ্ট নয়।
+        // Channel scan (network) engine lock ধরে নয়: scan
+        // চলার সময় UI আর Explorer আটকাবে না। Metered
+        // connection এ sync scan ও নয়, শুধু upload থামানো
+        // যথেষ্ট নয়।
+        let scan = {
+            let engine = engine.lock().unwrap();
             if engine.is_unlocked() && !engine.queue.metered_pause {
-                let _ = engine.sync_from_channel();
-                if !engine.is_unlocked() {
-                    // Remote revoke/block: staged plaintext
-                    // পড়ে থাকবে না।
-                    drop(engine);
-                    clear_plaintext(&dir);
-                    running.store(false, Ordering::SeqCst);
-                    return;
-                }
-                if engine.is_unlocked() {
-                    let _ = engine.auto_sync_once(now_unix());
-                }
-                let _ = engine.save_local_state(&dir);
+                engine.begin_channel_sync().ok()
+            } else {
+                None
             }
+        };
+        if let Some(scan) = scan {
+            let scanned = scan.scan();
+            let mut engine = engine.lock().unwrap();
+            if let Ok(messages) = scanned {
+                let _ = engine.finish_channel_sync(&scan, messages);
+            }
+            if !engine.is_unlocked() {
+                // Remote revoke/block: staged plaintext
+                // পড়ে থাকবে না।
+                drop(engine);
+                clear_plaintext(&dir);
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+            if engine.is_unlocked() && !engine.queue.metered_pause {
+                let _ = engine.auto_sync_once(now_unix());
+            }
+            let _ = engine.save_local_state(&dir);
         }
         loop {
             // Part পাঠানোর সময় engine lock ধরা থাকে না: বড়
@@ -812,33 +920,37 @@ fn spawn_upload_worker(
                     match engine.prepare_queue_step(now_unix()) {
                         Ok(step) => {
                             let _ = engine.save_local_state(&dir);
-                            Some((step, engine.transport_handle()))
+                            Some(step)
                         }
                         Err(_) => None,
                     }
                 };
                 match prepared {
-                    Some((QueueStep::Idle, _)) => false,
-                    Some((QueueStep::Progressed, _)) => true,
-                    Some((QueueStep::Upload(upload), transport)) => {
-                        let result = {
-                            let mut transport = transport.lock().unwrap_or_else(|e| e.into_inner());
-                            transport.upload_part_file(
-                                upload.channel_id,
-                                &upload.opaque_name,
-                                &upload.path,
-                                &upload.caption,
-                            )
-                        };
-                        let mut engine = engine.lock().unwrap();
-                        match engine.commit_upload(&upload, result, now_unix()) {
-                            Ok(more) => {
-                                let _ = engine.save_local_state(&dir);
-                                more
+                    Some(QueueStep::Idle) => false,
+                    Some(QueueStep::Progressed) => true,
+                    // Spool hash ও engine lock এর বাইরে: বড়
+                    // part পড়ার সময় UI/mount আটকাবে না।
+                    Some(QueueStep::CheckSpool(check)) => {
+                        let verified = check.verify();
+                        let step = {
+                            let mut engine = engine.lock().unwrap();
+                            match engine.finish_prepare(*check, verified, now_unix()) {
+                                Ok(step) => {
+                                    let _ = engine.save_local_state(&dir);
+                                    Some(step)
+                                }
+                                Err(_) => None,
                             }
-                            Err(_) => false,
+                        };
+                        match step {
+                            Some(QueueStep::Upload(upload)) => {
+                                upload_and_commit(&engine, &dir, upload)
+                            }
+                            Some(QueueStep::Progressed) => true,
+                            _ => false,
                         }
                     }
+                    Some(QueueStep::Upload(upload)) => upload_and_commit(&engine, &dir, upload),
                     None => false,
                 }
             };
@@ -858,6 +970,71 @@ fn spawn_upload_worker(
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     });
+}
+
+/// হাতে Sync now: channel scan (network) engine lock ধরে
+/// নয়, UI thread এও নয়। Begin lock এর ভিতরে, scan বাইরে,
+/// finish আবার lock এর ভিতরে (session বদলে গেলে পুরনো
+/// scan বাতিল)। শেষে status সহ refresh আর upload worker।
+fn spawn_manual_sync(
+    engine: &Arc<Mutex<AppEngine>>,
+    dir: &std::path::Path,
+    weak: slint::Weak<MainWindow>,
+    worker_running: &Arc<AtomicBool>,
+    sync_running: &Arc<AtomicBool>,
+) -> bool {
+    if sync_running.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let engine = engine.clone();
+    let dir = dir.to_path_buf();
+    let worker_running = worker_running.clone();
+    let sync_running = sync_running.clone();
+    std::thread::spawn(move || {
+        let status = {
+            let scan = {
+                let engine = engine.lock().unwrap();
+                engine.begin_channel_sync()
+            };
+            match scan {
+                Err(e) => e.to_string(),
+                Ok(scan) => match scan.scan() {
+                    Err(e) => e.to_string(),
+                    Ok(messages) => {
+                        let mut engine = engine.lock().unwrap();
+                        match engine.finish_channel_sync(&scan, messages) {
+                            Err(e) => {
+                                let _ = engine.save_local_state(&dir);
+                                e.to_string()
+                            }
+                            Ok(_) => match engine.auto_sync_once(now_unix()) {
+                                Ok(queued) => {
+                                    let _ = engine.save_local_state(&dir);
+                                    format!("Sync দেখা হয়েছে, {queued} file উঠবে")
+                                }
+                                Err(e) => {
+                                    let _ = engine.save_local_state(&dir);
+                                    e.to_string()
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        };
+        sync_running.store(false, Ordering::SeqCst);
+        if engine.lock().unwrap().is_unlocked() {
+            spawn_upload_worker(&engine, &dir, weak.clone(), &worker_running);
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                if let Ok(engine) = engine.try_lock() {
+                    refresh(&window, &engine, &status);
+                }
+            }
+        });
+    });
+    true
 }
 
 /// Lock/quit/startup এ plaintext মোছা: mount staging,
@@ -980,6 +1157,34 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             set_autostart(false);
         }
         return Ok(());
+    }
+    // Uninstall এ cache/state মোছাও original user হিসেবে
+    // app নিজে করে (installer জিজ্ঞেস করে হ্যাঁ পেলে ডাকে)।
+    // Elevated uninstaller user এর folder মুছলে junction
+    // swap race এ admin অধিকারে অন্য folder মোছা যেত।
+    // Path argument এ আসে না: নিজের profile থেকেই বানানো,
+    // TD_HOME ও মানা হয় না।
+    for (flag, cache_only) in [
+        ("--uninstall-delete-cache", true),
+        ("--uninstall-delete-state", false),
+    ] {
+        if std::env::args().any(|a| a == flag) {
+            let profile = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute() && !p.as_os_str().is_empty());
+            match profile {
+                Some(profile) => {
+                    let state = profile.join(".telegram-drive");
+                    if let Err(e) = td_app::install::uninstall_delete_state(&state, cache_only) {
+                        eprintln!("Tele Stash uninstall delete: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                None => std::process::exit(1),
+            }
+            return Ok(());
+        }
     }
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-software");
@@ -1134,6 +1339,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         }
     }
     let worker_running = Arc::new(AtomicBool::new(false));
+    let sync_running = Arc::new(AtomicBool::new(false));
     let window = MainWindow::new()?;
     window.set_page(page_for_state(&engine.lock().unwrap().state).into());
     refresh(&window, &engine.lock().unwrap(), &status);
@@ -1163,6 +1369,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 let mut locked_now = false;
                 let mut queued = false;
                 let mut metered_msg: Option<&str> = None;
+                let mut sync_scan = None;
                 {
                     let mut engine = engine.lock().unwrap();
                     if let Some(metered) = metered {
@@ -1208,21 +1415,35 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             let _ = engine.save_local_state(&dir);
                             locked_now = true;
                         } else if tick % 5 == 0 && !engine.queue.metered_pause {
-                            let _ = engine.sync_from_channel();
-                            if !engine.is_unlocked() {
-                                // Remote revoke/block ও manual
-                                // lock এর মতোই cleanup + lock page।
-                                locked_now = true;
-                            }
-                            if engine.is_unlocked() {
-                                queued = engine
-                                    .auto_sync_once(now_unix())
-                                    .map(|n| n > 0)
-                                    .unwrap_or(false);
-                            }
-                            let _ = engine.save_local_state(&dir);
+                            // শুধু প্রস্তুতি lock এর ভিতরে, আসল
+                            // channel scan (network) lock ছেড়ে
+                            // নিচে: scan চলার সময় UI/mount
+                            // আটকাবে না।
+                            sync_scan = engine.begin_channel_sync().ok();
                         }
                     }
+                }
+                if let Some(scan) = sync_scan {
+                    let scanned = scan.scan();
+                    let mut engine = engine.lock().unwrap();
+                    let was_unlocked = engine.is_unlocked();
+                    if let Ok(messages) = scanned {
+                        let _ = engine.finish_channel_sync(&scan, messages);
+                    }
+                    if was_unlocked && !engine.is_unlocked() {
+                        // Remote revoke/block ও manual lock এর
+                        // মতোই cleanup + lock page। Scan এর
+                        // মাঝে নিজে lock করে থাকলে was_unlocked
+                        // মিথ্যা, দ্বিতীয় cleanup নয়।
+                        locked_now = true;
+                    }
+                    if engine.is_unlocked() && !engine.queue.metered_pause {
+                        queued = engine
+                            .auto_sync_once(now_unix())
+                            .map(|n| n > 0)
+                            .unwrap_or(false);
+                    }
+                    let _ = engine.save_local_state(&dir);
                 }
                 if locked_now {
                     // Engine lock ছাড়া অবস্থায় staged plaintext
@@ -1270,6 +1491,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let activity = last_activity.clone();
     let mount_backend_action = mount_backend.clone();
     let folder_mount_action = folder_mount.clone();
+    let sync_running_action = sync_running.clone();
     window.on_action(move |action| {
         activity.store(now_unix(), Ordering::SeqCst);
         let Some(window) = weak.upgrade() else { return };
@@ -1289,6 +1511,37 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let mut engine = eng.lock().unwrap();
             let _ = engine.save_local_state(&dir2);
             refresh(&window, &engine, &status);
+            return;
+        }
+        // Letter বদলের service/registry IO engine lock ধরে
+        // নয় (apply_letter_change নিজে lock ছেড়ে করে)।
+        if let Some(letter) = action.as_str().strip_prefix("drive-letter-") {
+            let status = apply_letter_change(&eng, letter);
+            let mut engine = eng.lock().unwrap();
+            let _ = engine.save_local_state(&dir2);
+            refresh(&window, &engine, &status);
+            return;
+        }
+        // হাতে sync পেছনের thread এ: channel scan engine lock
+        // বা UI thread ধরে নয়।
+        if action.as_str() == "sync-now" {
+            let started = spawn_manual_sync(
+                &eng,
+                &dir2,
+                window.as_weak(),
+                &worker,
+                &sync_running_action,
+            );
+            let engine = eng.lock().unwrap();
+            refresh(
+                &window,
+                &engine,
+                if started {
+                    "Sync চলছে..."
+                } else {
+                    "Sync আগেই চলছে"
+                },
+            );
             return;
         }
         let mut engine = eng.lock().unwrap();
@@ -1382,14 +1635,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     }
                     // আসল চালানো পেছনের thread এ, নিচে spawn হবে।
                 }
-                // Drive toggle শুধু settings নয়, আসল service ও
-                // চালু/বন্ধ হয়, ব্যর্থ হলে settings আগেরটাই।
-                a if a.starts_with("drive-letter-") => {
-                    status = apply_letter_change(
-                        &mut engine,
-                        a.trim_start_matches("drive-letter-"),
-                    );
-                }
                 "remove-drive-ask" => window.set_show_remove_warning(true),
                 "theme-dark" => engine.settings.dark = true,
                 "theme-light" => engine.settings.dark = false,
@@ -1477,11 +1722,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.accept_journal_gap_and_repair(now_unix())?;
                     status = "তালিকা repair হয়েছে, লেখা আবার চলবে".into();
                 }
-                "sync-now" => {
-                    engine.sync_from_channel()?;
-                    let queued = engine.auto_sync_once(now_unix())?;
-                    status = format!("Sync দেখা হয়েছে, {queued} file উঠবে");
-                }
                 "add-code" => {
                     let code = engine.add_recovery_code()?;
                     status = format!("New code: {code}");
@@ -1564,7 +1804,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 .clear_staged();
             clear_plaintext(&dir2);
         }
-        if matches!(action.as_str(), "resume-queue" | "sync-now" | "sync-on") {
+        if matches!(action.as_str(), "resume-queue" | "sync-on") {
             spawn_upload_worker(&eng, &dir2, window.as_weak(), &worker);
         }
     });
@@ -1579,6 +1819,16 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // UI এর নিজের SharedString copy Slint এর হাতে, সেটা
         // input খালি করে দেওয়া হয় সফল হলে।
         let value = zeroize::Zeroizing::new(value.to_string());
+        // Letter বদলের service/registry IO engine lock ধরে
+        // নয় (apply_letter_change নিজে lock ছেড়ে করে)।
+        if kind.as_str() == "drive-letter" {
+            let status = apply_letter_change(&eng, value.as_str());
+            drop(value);
+            let mut engine = eng.lock().unwrap();
+            let _ = engine.save_local_state(&dir2);
+            refresh(&window, &engine, &status);
+            return;
+        }
         let mut engine = eng.lock().unwrap();
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
@@ -1645,7 +1895,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.settings.sync_enabled = true;
                     status = "Auto sync folder বসানো হয়েছে".into();
                 }
-                "drive-letter" => status = apply_letter_change(&mut engine, value.as_str()),
                 "unlock" => engine.unlock(value.as_str())?,
                 "unlock-recovery" => {
                     engine.unlock_with_recovery_code(value.as_str())?;
@@ -1821,7 +2070,11 @@ fn open_external(path: &PathBuf) -> bool {
     {
         use std::os::windows::process::CommandExt;
         // cmd /C start নয়: URL এর & কে cmd separator ধরত।
-        return std::process::Command::new("rundll32")
+        let windir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        return std::process::Command::new(windir.join("System32").join("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", &path.to_string_lossy()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn()
@@ -1834,4 +2087,63 @@ fn open_external(path: &PathBuf) -> bool {
         .arg(path)
         .spawn()
         .is_ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_api_config, resolve_api_config};
+
+    #[test]
+    fn partial_config_does_not_discard_env_credentials() {
+        // Environment এ id, config এ শুধু hash।
+        let (id, hash) = merge_api_config(Some(42), None, Some("api_hash=filehash\n"));
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("filehash"));
+        // Environment এ hash, config এ ভুল id আর অন্য hash:
+        // hash environment এরটাই থাকবে, ভুল id ফাঁকা থাকবে।
+        let (id, hash) = merge_api_config(
+            None,
+            Some("envhash".into()),
+            Some("api_id=notanumber\napi_hash=filehash\n"),
+        );
+        assert_eq!(id, None);
+        assert_eq!(hash.as_deref(), Some("envhash"));
+        // খালি config মান environment এরটা মুছবে না, আর
+        // দুটোই environment এ থাকলে config পড়াই হয় না।
+        let (id, hash) = merge_api_config(Some(7), Some("envhash".into()), Some("api_hash=\n"));
+        assert_eq!(id, Some(7));
+        assert_eq!(hash.as_deref(), Some("envhash"));
+        // কিছুই না থাকলে config থেকেই দুটো।
+        let (id, hash) = merge_api_config(None, None, Some("api_id=9\napi_hash=h\n"));
+        assert_eq!(id, Some(9));
+        assert_eq!(hash.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn empty_or_invalid_env_falls_back_to_config_file() {
+        let config = || Some("api_id=9\napi_hash=filehash\n".to_string());
+        // Env hash খালি: config.txt পড়া হবেই, আগের bug এ
+        // খালি string থাকলেই config পড়া হতো না।
+        let (id, hash) = resolve_api_config(Some("42".into()), Some(String::new()), config);
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("filehash"));
+        // Env hash শুধু whitespace, id ও whitespace ঘেরা।
+        let (id, hash) = resolve_api_config(Some(" 42 ".into()), Some("   ".into()), config);
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("filehash"));
+        // Env id ভুল/ঋণাত্মক: config থেকে id, env hash থাকে।
+        let (id, hash) =
+            resolve_api_config(Some("notanumber".into()), Some("envhash".into()), config);
+        assert_eq!(id, Some(9));
+        assert_eq!(hash.as_deref(), Some("envhash"));
+        let (id, hash) = resolve_api_config(Some("-3".into()), Some(" envhash ".into()), config);
+        assert_eq!(id, Some(9));
+        assert_eq!(hash.as_deref(), Some("envhash"));
+        // দুটোই env এ ঠিক থাকলে config পড়া হয় না।
+        let (id, hash) = resolve_api_config(Some("42".into()), Some("envhash".into()), || {
+            panic!("config পড়ার কথা নয়")
+        });
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("envhash"));
+    }
 }

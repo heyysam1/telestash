@@ -203,14 +203,97 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_inner(path, bytes, false)
 }
 
+/// File পড়া সীমা মেনে: সীমার বেশি হলে None, পুরোটা
+/// memory তে তোলা নয়। বসানো/নষ্ট বিশাল queue.bin দিয়ে
+/// startup আটকানো যাবে না।
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > cap {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// File এর BLAKE3 hash টুকরো করে পড়ে: state commit যাচাইয়ে
+/// pending.bin/queue.bin যত বড়ই হোক পুরোটা memory তে নয়।
+fn hash_file_hex(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex(hasher.finalize().as_bytes()))
+}
+
 /// গোপন file এর জন্য: Unix এ tmp file টাই 0600 তে তৈরি হয়,
 /// rename এর পর permission বদলানোর ফাঁক থাকে না।
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_inner(path, bytes, true)
 }
 
+/// চলমান user এর SID লেখা আকারে। OW (owner) ব্যবহার নয়:
+/// folder/file elevated অবস্থায় তৈরি হলে owner হয়
+/// Administrators, তখন OW DACL আসল user কেই বের করে দিত।
+/// telegram.rs এর session ACL ও এই একই পদ্ধতি ব্যবহার করে।
+#[cfg(windows)]
+pub(crate) fn current_user_sid_string() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 || sid_text.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_text.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
+        LocalFree(sid_text as _);
+        if text.starts_with("S-") {
+            Some(text)
+        } else {
+            None
+        }
+    }
+}
+
 /// Windows: গোপন tmp file তৈরি এক ধাপে protected DACL সহ
-/// (শুধু SYSTEM আর owner)। আগে file বানিয়ে পরে
+/// (শুধু SYSTEM আর চলমান user)। আগে file বানিয়ে পরে
 /// SetFileSecurity দিলে মাঝের ফাঁকে উত্তরাধিকার পাওয়া
 /// ACL ধরে অন্য user handle খুলে রাখতে পারত, DACL বদলের
 /// পরও ওই handle দিয়ে গোপন bytes পড়া যেত (access যাচাই
@@ -234,8 +317,19 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // D:P = protected DACL, SY = LocalSystem, OW = owner।
-    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)\0".encode_utf16().collect();
+    // D:P = protected DACL, SY = LocalSystem, আর চলমান
+    // user এর নিজের SID (OW নয়: elevated তৈরি হলে owner
+    // Administrators হয়ে আসল user বের হয়ে যেত)। SID না
+    // পেলে OW তে ফেরা নয়, fail-closed।
+    let sid = current_user_sid_string().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "current user SID পাওয়া যায়নি",
+        )
+    })?;
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})\0")
+        .encode_utf16()
+        .collect();
     unsafe {
         let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -272,6 +366,29 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
     }
 }
 
+/// গোপন file CREATE_NEW দিয়ে জন্ম থেকেই আটকানো অধিকারে:
+/// Windows এ protected DACL (SYSTEM + চলমান user), Unix এ
+/// 0600। খোলা handle ফেরে, যাতে caller path আবার না খুলে
+/// ওই handle দিয়েই লিখতে পারে (path বদলে symlink বসানো
+/// বা copy তে permission বদলে যাওয়ার ফাঁক নেই)।
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        create_private_file_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
 fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -279,56 +396,60 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    // একই process এর দুই thread একই file লিখলে tmp নাম
-    // গুলিয়ে যাবে না: pid এর সাথে বাড়তি counter।
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp = path.with_extension(format!(
-        "{}.tmp-{}-{n}",
-        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        std::process::id()
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = if private {
-            // আগের পড়ে থাকা tmp এর permission বিশ্বাস নয়।
-            let _ = std::fs::remove_file(&tmp);
-            #[cfg(windows)]
-            {
-                create_private_file_windows(&tmp)?
-            }
-            #[cfg(not(windows))]
-            {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                options.open(&tmp)?
-            }
+    // Tmp নাম অনুমানযোগ্য নয় আর তৈরি create_new দিয়ে:
+    // আগে থেকে বসানো symlink/file থাকলে সেটা অনুসরণ করে
+    // অন্য file এ লেখা হবে না, নতুন নামে আবার চেষ্টা হবে।
+    // Predictable নাম + truncate হলে state folder এ লিখতে
+    // পারা কেউ symlink বসিয়ে যেকোনো file overwrite
+    // করাতে পারত।
+    let mut last_error = None;
+    for _ in 0..16 {
+        let mut suffix = [0u8; 12];
+        if getrandom::fill(&mut suffix).is_err() {
+            // Random না পেলে অনুমানযোগ্য নামে ফেরা নয়।
+            return Err(state_err("অস্থায়ী file এর নাম বানানো যায়নি"));
+        }
+        let tmp = path.with_extension(format!(
+            "{}.tmp-{}",
+            path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+            hex(&suffix)
+        ));
+        let created = if private {
+            create_private_file(&tmp)
         } else {
             std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?
+                .create_new(true)
+                .open(&tmp)
         };
-        file.write_all(bytes)?;
-        // Rename এর আগে fsync: power গেলে অর্ধেক লেখা file
-        // আসল নামে বসে থাকবে না (H3)।
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            sync_dir(parent);
+        let mut file = match created {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let result = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            // Rename এর আগে fsync: power গেলে অর্ধেক লেখা file
+            // আসল নামে বসে থাকবে না।
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                sync_dir(parent);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        return result;
     }
-    result
+    Err(last_error
+        .map(EngineError::from)
+        .unwrap_or_else(|| state_err("অস্থায়ী file বানানো যায়নি")))
 }
 
 /// Passphrase শক্তি যাচাই (M3)। পাঁচ-সাত শব্দের বাক্যই
@@ -826,10 +947,10 @@ impl VaultDescriptor {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = self.encode_body();
         // MAC না থাকলে flag টাই বসে না (আসল পুরনো আকার)।
-        // Flag 0 বসালে নিজের decode ই সেটা বাতিল করে
-        // (MAC কেটে ফেলার চিহ্ন বলে), ফলে MAC-ছাড়া
-        // descriptor encode করে snapshot header/local copy
-        // তে রাখলেই সেটা পড়া যেত না।
+        // শুধু generation 0 আর verifier-ছাড়া সত্যিকারের
+        // legacy descriptor ই MAC ছাড়া পড়া যায়; তার বেশি
+        // কিছু থাকলে decode বাতিল করে, তাই post/snapshot
+        // এ রাখার আগে seal_metadata বাধ্যতামূলক।
         if let Some((nonce, ct)) = &self.mac {
             out.push(1);
             out.extend_from_slice(nonce);
@@ -909,19 +1030,19 @@ impl VaultDescriptor {
 
     /// এই copy টা আসল বলে ধরা যাবে কিনা। MAC মিললে আসল।
     /// MAC ছাড়া শুধু সত্যিকারের পুরনো descriptor: generation
-    /// 1 এর বেশি নয়, verifier থাকলে মিলতে হবে, আর একই
-    /// drive এর MAC-মেলা copy কোথাও থাকলে MAC-ছাড়া copy
-    /// কখনোই আসল নয়। নইলে আসল descriptor এর MAC কেটে
-    /// Used flag উল্টে/ generation কমিয়ে legacy সাজিয়ে
-    /// খরচ হওয়া code বা পুরনো passphrase ফেরানো যেত, অন্তত
-    /// আসল copy channel/snapshot এ থাকা অবস্থায়।
+    /// 0 আর verifier নেই, আর একই drive এর MAC-মেলা copy
+    /// কোথাও থাকলে MAC-ছাড়া copy কখনোই আসল নয়।
+    /// Generation বা verifier থাকা মানেই descriptor টা MAC
+    /// যুগের, তখন MAC কেটে ফেলা copy legacy সাজিয়ে খরচ
+    /// হওয়া code বা পুরনো passphrase ফেরাতে পারবে না,
+    /// আসল copy channel এ না থাকলেও নয়।
     pub fn is_authentic_among(&self, dmk: &MasterKey, candidates: &[VaultDescriptor]) -> bool {
         if self.verify_metadata(dmk) {
             return true;
         }
         self.mac.is_none()
-            && self.generation <= 1
-            && (self.verify_dmk(dmk) || self.verifier.is_none())
+            && self.generation == 0
+            && self.verifier.is_none()
             && !candidates
                 .iter()
                 .any(|c| c.drive_id == self.drive_id && c.verify_metadata(dmk))
@@ -1006,6 +1127,14 @@ impl VaultDescriptor {
             Some(_) => return Err(state_err("descriptor নষ্ট")),
         };
         if off != data.len() {
+            return Err(state_err("descriptor নষ্ট"));
+        }
+        // MAC কেটে ফেলা downgrade: generation বা verifier
+        // থাকলে descriptor টা MAC যুগের, MAC ছাড়া সেটা
+        // legacy নয়। শুধু generation 0 + verifier-ছাড়া
+        // আসল পুরনো আকারটাই MAC ছাড়া চলবে, unlock এর
+        // পর seal হয়ে upgrade হবে।
+        if mac.is_none() && (generation > 0 || verifier.is_some()) {
             return Err(state_err("descriptor নষ্ট"));
         }
         Ok(Self {
@@ -1547,8 +1676,12 @@ pub struct Engine<T: ChannelTransport> {
 
 fn random_id() -> [u8; 16] {
     let mut id = [0u8; 16];
-    getrandom::fill(&mut id).expect("OS random source unavailable");
-    id
+    for _ in 0..4 {
+        if getrandom::fill(&mut id).is_ok() {
+            return id;
+        }
+    }
+    panic!("OS random source unavailable after retries");
 }
 
 pub fn now_unix() -> i64 {
@@ -1558,9 +1691,31 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Channel sync এর প্রস্তুত scan: engine lock ছেড়ে শুধু
+/// transport lock ধরে scan চালানো যায়। Session পরিচয়
+/// (DMK/channel/drive) ধরা থাকে, finish এ মিলিয়ে দেখা হয়।
+pub struct ChannelSync<T> {
+    channel_id: i64,
+    transport: Arc<Mutex<T>>,
+    dmk: MasterKey,
+    drive_id: Option<DriveId>,
+}
+
+impl<T: ChannelTransport> ChannelSync<T> {
+    pub fn scan(&self) -> Result<Vec<ScannedMessage>> {
+        self.transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_channel(self.channel_id)
+    }
+}
+
 /// Upload এর প্রস্তুত ধাপ: engine lock ছেড়ে শুধু transport
 /// lock ধরে part পাঠানো যায়, বড় part এর সময় UI/mount
 /// আটকায় না। ফলাফল commit_upload দিয়ে ফেরত আসে।
+/// Session পরিচয় (DMK/channel/drive) ধরা থাকে: পাঠানোর
+/// মাঝে অন্য drive/channel খুললে পুরনো part এর ঠিকানা
+/// নতুন drive এর একই নম্বরের job এ বসবে না, commit বাতিল।
 pub struct PreparedUpload {
     pub job_id: u64,
     pub part_index: u32,
@@ -1568,6 +1723,30 @@ pub struct PreparedUpload {
     pub opaque_name: String,
     pub path: PathBuf,
     pub caption: String,
+    dmk: MasterKey,
+    drive_id: Option<DriveId>,
+}
+
+/// Spool file এর hash যাচাই engine lock এর বাইরে: part
+/// শত শত MB হতে পারে, lock ধরে hash করলে UI/mount
+/// আটকে থাকত। যাচাই শেষে finish_prepare আবার lock এর
+/// ভিতরে পরিচয়/অনুমতি মিলিয়ে Upload ধাপ দেয়।
+pub struct SpoolCheck {
+    upload: PreparedUpload,
+    expected_hash: [u8; 32],
+    expected_len: u64,
+    quota_bytes: u64,
+}
+
+impl SpoolCheck {
+    /// Spool file টা manifest এর hash আর মাপের সাথে মেলে
+    /// কিনা। Lock ছাড়া ডাকার জন্যই আলাদা ধাপ।
+    pub fn verify(&self) -> bool {
+        match hash_file(&self.upload.path) {
+            Ok((hash, len)) => hash == self.expected_hash && len == self.expected_len,
+            Err(_) => false,
+        }
+    }
 }
 
 pub enum QueueStep {
@@ -1575,6 +1754,8 @@ pub enum QueueStep {
     Idle,
     /// এক ধাপ এগিয়েছে, আবার ডাকলে পরেরটা।
     Progressed,
+    /// Spool hash lock এর বাইরে যাচাই করে finish_prepare।
+    CheckSpool(Box<SpoolCheck>),
     /// এই part টা পাঠাতে হবে, তারপর commit।
     Upload(PreparedUpload),
 }
@@ -1652,8 +1833,8 @@ impl<T: ChannelTransport> Engine<T> {
     /// Test এর জন্য দুর্বল KDF আর ছোট part, আসল app এ default।
     pub fn with_test_params(mut self) -> Self {
         self.kdf = KdfParams {
-            memory_kib: 8 * 1024,
-            iterations: 1,
+            memory_kib: 19 * 1024,
+            iterations: 2,
             parallelism: 1,
         };
         self.part_size = 64 * 1024;
@@ -1695,6 +1876,20 @@ impl<T: ChannelTransport> Engine<T> {
             return Err(EngineError::Locked("drive locked বা setup শেষ হয়নি".into()));
         }
         Ok(self.dmk.as_ref().unwrap())
+    }
+
+    /// Lock এর বাইরে চলা কাজ (upload commit, spool hash)
+    /// এখনো এই session এরই কিনা: channel আর drive একই
+    /// থাকতে হবে, আর unlock থাকলে DMK ও একই। Lock হয়ে
+    /// থাকলে (DMK নেই) একই drive এর হিসাব তবু বসতে পারে,
+    /// finalize unlock এর পর হবে; অন্য drive খুলে থাকলে
+    /// পুরনো ফলাফল বাতিল।
+    fn upload_identity_matches(&self, prepared: &PreparedUpload) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(|c| c.id == prepared.channel_id)
+            && self.descriptor.as_ref().map(|d| d.drive_id) == prepared.drive_id
+            && self.dmk.as_ref().is_none_or(|dmk| dmk.0 == prepared.dmk.0)
     }
 
     // ---- Login ধাপ ----
@@ -2140,10 +2335,45 @@ impl<T: ChannelTransport> Engine<T> {
     /// তালিকা। অন্য device এর revoke/block এখানেই কার্যকর হয়,
     /// নিজের device আটকালে drive lock হয়ে যাবে।
     pub fn sync_from_channel(&mut self) -> Result<bool> {
-        if self.dmk.is_none() || self.channel.is_none() {
+        let scan = self.begin_channel_sync()?;
+        let messages = scan.scan()?;
+        self.finish_channel_sync(&scan, messages)
+    }
+
+    /// Sync এর network অংশ (channel scan) engine lock এর
+    /// বাইরে চালানোর জন্য প্রস্তুত ধাপ। Scan চলার সময়
+    /// UI/mount আটকাবে না; ফলাফল finish এ বসে, তখন
+    /// session বদলে গিয়ে থাকলে (lock/অন্য vault) পুরনো
+    /// scan এর ফল বাতিল হয়।
+    pub fn begin_channel_sync(&self) -> Result<ChannelSync<T>> {
+        let (Some(dmk), Some(channel)) = (self.dmk.clone(), self.channel.clone()) else {
             return Err(state_err("আগে unlock করতে হবে"));
+        };
+        Ok(ChannelSync {
+            channel_id: channel.id,
+            transport: self.transport.clone(),
+            dmk,
+            drive_id: self.descriptor.as_ref().map(|d| d.drive_id),
+        })
+    }
+
+    pub fn finish_channel_sync(
+        &mut self,
+        scan: &ChannelSync<T>,
+        messages: Vec<ScannedMessage>,
+    ) -> Result<bool> {
+        // Scan এর মাঝে lock হয়ে বা অন্য channel/vault
+        // খুললে এই ফলাফল আর এই session এর নয়।
+        let same_session = self.dmk.as_ref().is_some_and(|dmk| dmk.0 == scan.dmk.0)
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.id == scan.channel_id)
+            && self.descriptor.as_ref().map(|d| d.drive_id) == scan.drive_id;
+        if !same_session {
+            return Err(state_err("sync এর মাঝে session বদলে গেছে"));
         }
-        self.load_index_from_channel()?;
+        self.load_index_from_messages(messages)?;
         match self.devices.devices.get(&self.device_id) {
             Some(d) if d.state == DeviceState::Blocked => {
                 self.lock();
@@ -3346,11 +3576,11 @@ impl<T: ChannelTransport> Engine<T> {
         if self.state != SetupState::ShowingRecoveryCodes {
             return Err(state_err("recovery code দেখানোর ধাপে নেই"));
         }
-        let typed = normalize_code(typed);
+        let typed = zeroize::Zeroizing::new(normalize_code(typed));
         if !self
             .pending_codes
             .iter()
-            .any(|c| normalize_code(c) == typed)
+            .any(|c| normalize_code(c) == *typed)
         {
             return Err(state_err("লেখা code মেলেনি, আবার দেখে লিখুন"));
         }
@@ -3730,7 +3960,7 @@ impl<T: ChannelTransport> Engine<T> {
         // আটকানো যাবে না। পুরনো copy দিয়ে খরচ হওয়া code
         // ফিরবেও না: খোলা DMK দিয়ে নতুন candidate এর MAC
         // যাচাই হয়, আসল নতুন থাকলে code টা ওখানেই শেষ কথা।
-        let normalized = normalize_code(code);
+        let normalized = zeroize::Zeroizing::new(normalize_code(code));
         let candidates = self.descriptor_candidate_list();
         let mut chosen: Option<(VaultDescriptor, MasterKey, usize)> = None;
         let mut failure: Option<EngineError> = None;
@@ -3797,10 +4027,15 @@ impl<T: ChannelTransport> Engine<T> {
         {
             // নতুন তালিকায় code টা খরচ হলে Used, তালিকা
             // বদলে code টাই না থাকলে Used নয়, অচল code।
+            // মিল index ধরে নয়, মোড়ক ধরে: তালিকা নতুন
+            // করে সাজানো হলে একই index এ অন্য code থাকতে
+            // পারে, তার Used চিহ্ন এই code এর নয়।
+            let matched_wrapped = &original.recovery.entries[redeemed_index].wrapped;
             let used = newer
                 .recovery
                 .entries
-                .get(redeemed_index)
+                .iter()
+                .find(|e| &e.wrapped == matched_wrapped)
                 .is_some_and(|e| e.used);
             return Err(if used {
                 td_core::Error::RecoveryCodeUsed.into()
@@ -4289,13 +4524,20 @@ impl<T: ChannelTransport> Engine<T> {
             .channel
             .clone()
             .ok_or_else(|| state_err("channel নেই"))?;
+        if self.dmk.is_none() {
+            return Err(state_err("locked"));
+        }
+        let messages = self.transport().scan_channel(channel.id)?;
+        self.load_index_from_messages(messages)
+    }
+
+    fn load_index_from_messages(&mut self, messages: Vec<ScannedMessage>) -> Result<()> {
         let dmk = self
             .dmk
             .as_ref()
             .ok_or_else(|| state_err("locked"))?
             .clone();
         let drive_id = self.descriptor.as_ref().map(|d| d.drive_id);
-        let messages = self.transport().scan_channel(channel.id)?;
         self.index_incomplete = false;
         self.journal_gap_only = false;
         self.journal_repair_delete_ids.clear();
@@ -6566,26 +6808,24 @@ impl<T: ChannelTransport> Engine<T> {
             )?;
             // Spool file নষ্ট/বদলানো হলে সেটা channel এ তুলে
             // file টা চিরদিনের জন্য নষ্ট করা যাবে না: hash আর
-            // মাপ manifest এর সাথে মিললেই upload।
-            match hash_file(&path) {
-                Ok((hash, len)) if hash == meta.blake3 && len == meta.ciphertext_len => {}
-                _ => {
-                    self.queue.mark_failed(
-                        job_id,
-                        now,
-                        "spool file হারিয়ে গেছে বা নষ্ট, file টা আবার যোগ করতে হবে".into(),
-                    );
-                    return Ok(QueueStep::Progressed);
-                }
-            }
-            return Ok(QueueStep::Upload(PreparedUpload {
-                job_id,
-                part_index,
-                channel_id: channel.id,
-                opaque_name: opaque,
-                path,
-                caption,
-            }));
+            // মাপ manifest এর সাথে মিললেই upload। Hash টা
+            // engine lock এর বাইরে হবে (SpoolCheck), নইলে
+            // বড় part এর পুরো পড়া জুড়ে UI/mount আটকাত।
+            return Ok(QueueStep::CheckSpool(Box::new(SpoolCheck {
+                upload: PreparedUpload {
+                    job_id,
+                    part_index,
+                    channel_id: channel.id,
+                    opaque_name: opaque,
+                    path,
+                    caption,
+                    dmk: self.dmk.clone().unwrap(),
+                    drive_id: self.descriptor.as_ref().map(|d| d.drive_id),
+                },
+                expected_hash: meta.blake3,
+                expected_len: meta.ciphertext_len,
+                quota_bytes,
+            })));
         }
         // সব part ওঠা অথচ job Done নয় (retry এর পরের অবস্থা):
         // Done করে finalize, নইলে এই ধাপ অনন্ত ঘুরত।
@@ -6597,15 +6837,88 @@ impl<T: ChannelTransport> Engine<T> {
         Ok(QueueStep::Progressed)
     }
 
+    /// Lock এর বাইরে spool hash যাচাইয়ের পরের ধাপ: মাঝখানে
+    /// session/drive বদল, lock, pause, cancel বা অনুমতি
+    /// বদল হয়ে থাকলে পুরনো প্রস্তুতি দিয়ে upload নয়।
+    pub fn finish_prepare(
+        &mut self,
+        check: SpoolCheck,
+        verified: bool,
+        now: i64,
+    ) -> Result<QueueStep> {
+        let prepared = check.upload;
+        if !self.upload_identity_matches(&prepared) {
+            // অন্য drive এর কাজ বাকি থাকতে পারে, আবার ডাকলে
+            // সেটা প্রস্তুত হবে। পুরনো job এ হাত নয়।
+            return Ok(QueueStep::Progressed);
+        }
+        if !self.is_unlocked() || self.queue.paused_all || self.queue.metered_pause {
+            return Ok(QueueStep::Idle);
+        }
+        let job_id = prepared.job_id;
+        let still_same_part = self.pending.get(&job_id).is_some_and(|pending| {
+            pending.parts.iter().any(|part| {
+                part.meta.index == prepared.part_index
+                    && part.path == prepared.path
+                    && part.caption == prepared.caption
+            })
+        }) && self.queue.job(job_id).is_some_and(|job| {
+            job.state == td_core::queue::JobState::Active
+                && !job.parts_done.contains(&prepared.part_index)
+        });
+        if !still_same_part {
+            return Ok(QueueStep::Progressed);
+        }
+        if !verified {
+            self.queue.mark_failed(
+                job_id,
+                now,
+                "spool file হারিয়ে গেছে বা নষ্ট, file টা আবার যোগ করতে হবে".into(),
+            );
+            return Ok(QueueStep::Progressed);
+        }
+        // Hash চলার মাঝে অনুমতি বদলাতে পারে: prepare এর
+        // যাচাইগুলো আবার, quota সহ।
+        self.authorize_self(DeviceAction::Upload, None, now)?;
+        let (entry_folder, old_folder) = {
+            let pending = self.pending.get(&job_id).unwrap();
+            (
+                pending.entry.folder,
+                self.index.files.get(&pending.entry.id).map(|f| f.folder),
+            )
+        };
+        self.authorize_self(DeviceAction::Upload, Some(&entry_folder), now)?;
+        self.check_folder_usable(&entry_folder)?;
+        if let Some(old_folder) = old_folder {
+            if old_folder != entry_folder {
+                self.authorize_self(DeviceAction::Upload, Some(&old_folder), now)?;
+                self.check_folder_usable(&old_folder)?;
+            }
+        }
+        self.authorize_self_transfer(
+            DeviceAction::Upload,
+            Some(&entry_folder),
+            now,
+            check.quota_bytes,
+        )?;
+        Ok(QueueStep::Upload(prepared))
+    }
+
     /// পাঠানো part এর ফলাফল বসানো। মাঝখানে lock/pause/cancel
     /// হয়ে থাকলেও হিসাব নষ্ট হয় না: ঠিকানা pending এ থাকে,
-    /// finalize unlock অবস্থাতেই হয়।
+    /// finalize unlock অবস্থাতেই হয়। কিন্তু অন্য drive/channel
+    /// খুলে থাকলে পুরনো part এর ঠিকানা বা error নতুন drive
+    /// এর একই নম্বরের job এ বসবে না, commit বাতিল; part টা
+    /// পুরনো channel এ orphan পড়ে থাকবে।
     pub fn commit_upload(
         &mut self,
         prepared: &PreparedUpload,
         result: Result<i64>,
         now: i64,
     ) -> Result<bool> {
+        if !self.upload_identity_matches(prepared) {
+            return Ok(self.queue.has_unfinished_work());
+        }
         let job_id = prepared.job_id;
         let part_index = prepared.part_index;
         if !self.pending.contains_key(&job_id) || self.queue.job(job_id).is_none() {
@@ -6646,9 +6959,18 @@ impl<T: ChannelTransport> Engine<T> {
     /// আসল app এর worker prepare/commit আলাদা করে চালায়,
     /// যাতে part পাঠানোর সময় engine lock ধরা না থাকে।
     pub fn run_queue_step(&mut self, now: i64) -> Result<bool> {
-        match self.prepare_queue_step(now)? {
+        let step = match self.prepare_queue_step(now)? {
+            QueueStep::CheckSpool(check) => {
+                let verified = check.verify();
+                self.finish_prepare(*check, verified, now)?
+            }
+            step => step,
+        };
+        match step {
             QueueStep::Idle => Ok(false),
             QueueStep::Progressed => Ok(true),
+            // finish_prepare CheckSpool ফেরত দেয় না।
+            QueueStep::CheckSpool(_) => Ok(true),
             QueueStep::Upload(prepared) => {
                 let result = self.transport().upload_part_file(
                     prepared.channel_id,
@@ -7697,6 +8019,19 @@ impl<T: ChannelTransport> Engine<T> {
         let path = self
             .cache_path(&id, entry.revision)
             .ok_or_else(|| state_err("cache folder বসানো নেই"))?;
+        // Cache path এ symlink বসানো থাকলে সেটা আমাদের file
+        // নয়: hash মিললেও অন্য জায়গার file কে cache ধরা
+        // যাবে না, symlink সরিয়ে আসলটা নামবে।
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&path);
+            self.verified_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+        }
         if path.exists() {
             // আগে যাচাই করা file হুবহু একই থাকলে (stat চিহ্ন
             // আর hash দুটোই মিললে) আবার পুরো hash নয়: mount
@@ -7767,16 +8102,44 @@ impl<T: ChannelTransport> Engine<T> {
             std::fs::create_dir_all(parent)?;
         }
         // অস্থায়ী file এ নামিয়ে তারপর rename: মাঝপথে বন্ধ হলে
-        // আধা cache file আসল বলে চলবে না।
-        let tmp = path.with_extension(format!("part-{}", hex(&random_id()[..4])));
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
-            self.download_to_writer(id, &mut file, now)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
+        // আধা cache file আসল বলে চলবে না। Tmp নাম বড় random
+        // আর তৈরি create_new দিয়ে: আগে থেকে বসানো symlink বা
+        // file থাকলে সেটা অনুসরণ করে অন্য file এ plaintext
+        // লেখা হবে না, নতুন নামে আবার চেষ্টা হবে। Random না
+        // পেলে অনুমানযোগ্য নামে ফেরা নয় (fail-closed)।
+        let mut tmp = None;
+        let mut tmp_file = None;
+        for _ in 0..16 {
+            let mut suffix = [0u8; 12];
+            if getrandom::fill(&mut suffix).is_err() {
+                return Err(state_err("cache এর অস্থায়ী file এর নাম বানানো যায়নি"));
+            }
+            let candidate = path.with_extension(format!("part-{}", hex(&suffix)));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => {
+                    tmp = Some(candidate);
+                    tmp_file = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (Some(tmp), Some(mut file)) = (tmp, tmp_file) else {
+            return Err(state_err("cache এর অস্থায়ী file বানানো যায়নি"));
+        };
+        let result = self
+            .download_to_writer(id, &mut file, now)
+            .and_then(|_| file.sync_all().map_err(EngineError::from));
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&tmp, &path).map_err(EngineError::from));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -8675,12 +9038,9 @@ impl<T: ChannelTransport> Engine<T> {
             "devices.txt",
             "pending.bin",
         ] {
-            match std::fs::read(dir.join(name)) {
-                Ok(bytes) => commit.push_str(&format!(
-                    "{name}={}\n",
-                    hex(blake3::hash(&bytes).as_bytes())
-                )),
-                Err(_) => commit.push_str(&format!("{name}=-\n")),
+            match hash_file_hex(&dir.join(name)) {
+                Some(hash) => commit.push_str(&format!("{name}={hash}\n")),
+                None => commit.push_str(&format!("{name}=-\n")),
             }
         }
         write_atomic(&dir.join("state-commit.txt"), commit.as_bytes())?;
@@ -8701,9 +9061,7 @@ impl<T: ChannelTransport> Engine<T> {
                 if name.contains('/') || name.contains('\\') {
                     continue;
                 }
-                let actual = std::fs::read(dir.join(name))
-                    .map(|bytes| hex(blake3::hash(&bytes).as_bytes()))
-                    .unwrap_or_else(|_| "-".to_string());
+                let actual = hash_file_hex(&dir.join(name)).unwrap_or_else(|| "-".to_string());
                 if actual != expected {
                     mismatched.push(name.to_string());
                 }
@@ -8716,7 +9074,12 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         self.settings = Settings::load(&dir.join("settings.txt"));
-        if let Ok(bytes) = std::fs::read(dir.join("queue.bin")) {
+        // সীমার বেশি queue.bin পড়াই হবে না: নষ্ট/বসানো বিশাল
+        // file memory তে তুলে startup আটকানো যাবে না, queue
+        // খালি থেকে pending/channel দিয়ে হিসাব ফিরবে।
+        if let Some(bytes) =
+            read_capped(&dir.join("queue.bin"), td_core::queue::MAX_QUEUE_FILE_BYTES)
+        {
             if let Some(queue) = UploadQueue::decode(&bytes) {
                 self.queue = queue;
             }
@@ -9239,17 +9602,28 @@ mod tests {
         // MAC flag 0 আকারটা wire এ কখনো আসল নয়।
         let mut flag_zero = current.clone();
         flag_zero.mac = None;
-        // Encode নিজে flag 0 বসায় না, পুরনো আকারে ফেরে আর
-        // পড়া যায়; হাতে বসানো flag 0 wire এ আসল নয়।
-        assert!(VaultDescriptor::decode(&flag_zero.encode()).is_ok());
+        // MAC কেটে ফেলা copy: generation/verifier থাকায়
+        // এটা legacy নয়, decode এই বাতিল। হাতে বসানো
+        // flag 0 wire এও আসল নয়।
+        assert!(VaultDescriptor::decode(&flag_zero.encode()).is_err());
         let mut flag_zero_bytes = flag_zero.encode();
         flag_zero_bytes.push(0);
         assert!(VaultDescriptor::decode(&flag_zero_bytes).is_err());
+        // Generation 0 তে নামিয়ে verifier রেখে দিলেও নয়,
+        // generation 1 রেখে verifier সরালেও নয়: দুটোর
+        // একটা থাকলেই MAC বাধ্যতামূলক।
+        let mut downgraded = current.clone();
+        downgraded.mac = None;
+        downgraded.generation = 0;
+        assert!(VaultDescriptor::decode(&downgraded.encode()).is_err());
+        downgraded.generation = 1;
+        downgraded.verifier = None;
+        assert!(VaultDescriptor::decode(&downgraded.encode()).is_err());
         // আসল descriptor এর MAC কেটে ফেলা copy নতুন message
-        // এ: dedup আসলটাকে ফেলে দিলে unlock আটকাত।
+        // এ: decode বাতিল বলে dedup আসলটাকে ফেলতে পারে না।
         let encoded = current.encode();
         let truncated = &encoded[..encoded.len() - (1 + 24 + 4 + 48)];
-        assert!(VaultDescriptor::decode(truncated).is_ok());
+        assert!(VaultDescriptor::decode(truncated).is_err());
         fresh
             .transport()
             .post_record(channel.id, "descriptor", truncated)
@@ -9267,6 +9641,12 @@ mod tests {
             .transport()
             .post_record(channel.id, "descriptor", &legacy_bytes)
             .unwrap();
+
+        // MAC-কাটা copy একা থাকলেও আসল নয় (in-memory
+        // candidate হলেও একই নিয়ম)।
+        let dmk = fresh.dmk.clone().unwrap();
+        assert!(!tampered.is_authentic_among(&dmk, std::slice::from_ref(&tampered)));
+        assert!(!flag_zero.is_authentic_among(&dmk, std::slice::from_ref(&flag_zero)));
 
         let mut fresh2 = fresh_engine(transport, channel);
         fresh2.unlock("river lantern mango bridge cloud").unwrap();
@@ -11257,6 +11637,153 @@ mod tests {
         engine.lock();
         assert!(!path.exists(), "lock এর পর plaintext cache থাকবে না");
         assert!(!tmp.exists(), "lock এর পর cache tmp ও থাকবে না");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_does_not_follow_planted_tmp_symlink() {
+        let dir = std::env::temp_dir().join(format!("td-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        // আগের predictable tmp নামগুলোতে symlink বসানো:
+        // নতুন random নাম + create_new এগুলো ছোঁবে না।
+        for n in 0..4 {
+            let planted = dir.join(format!("state.txt.tmp-{}-{n}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        }
+        let target = dir.join("state.txt");
+        write_atomic(&target, b"new state").unwrap();
+        write_atomic_private(&target, b"secret state").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret state");
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_sync_scan_outside_lock_rejects_stale_session() {
+        let (mut engine, _codes) = setup_engine();
+        // স্বাভাবিক পথ: begin, lock ছাড়া scan, finish।
+        let scan = engine.begin_channel_sync().unwrap();
+        let messages = scan.scan().unwrap();
+        assert!(engine.finish_channel_sync(&scan, messages).unwrap());
+        // Scan এর মাঝে lock হলে পুরনো ফলাফল বসবে না।
+        let scan = engine.begin_channel_sync().unwrap();
+        let messages = scan.scan().unwrap();
+        engine.lock();
+        assert!(engine.finish_channel_sync(&scan, messages).is_err());
+        assert!(!engine.is_unlocked());
+    }
+
+    #[test]
+    fn commit_upload_rejects_stale_drive_identity() {
+        let (mut engine, _codes) = setup_engine();
+        let job = engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello stale", 100)
+            .unwrap();
+        // Prepare ধাপ: spool hash lock এর বাইরে যাচাইয়ের
+        // জন্য আলাদা ধাপে আসে, তারপর Upload।
+        let prepared = match engine.prepare_queue_step(100).unwrap() {
+            QueueStep::CheckSpool(check) => {
+                assert!(check.verify());
+                match engine.finish_prepare(*check, true, 100).unwrap() {
+                    QueueStep::Upload(prepared) => prepared,
+                    _ => panic!("spool যাচাইয়ের পর Upload ধাপ আসবে"),
+                }
+            }
+            _ => panic!("prepare এ spool যাচাইয়ের ধাপ আসবে"),
+        };
+        assert_eq!(prepared.job_id, job);
+        // পাঠানোর মাঝে অন্য drive/channel খুলেছে: queue তে
+        // একই নম্বরের job থাকলেও পুরনো part এর ঠিকানা বা
+        // error সেখানে বসবে না।
+        engine.channel = Some(ChannelRef {
+            id: prepared.channel_id + 1,
+            title: "Other".into(),
+        });
+        if let Some(descriptor) = &mut engine.descriptor {
+            descriptor.drive_id = [9; 16];
+        }
+        engine.dmk = Some(MasterKey([7; 32]));
+        let _ = engine.commit_upload(&prepared, Ok(4242), 101).unwrap();
+        assert!(
+            engine.pending[&job].addresses.is_empty(),
+            "অন্য drive এ পুরনো ঠিকানা বসবে না"
+        );
+        assert_ne!(
+            engine.queue.job(job).unwrap().state,
+            td_core::queue::JobState::Done
+        );
+        assert!(engine.index.files.is_empty(), "finalize ও হবে না");
+        let _ = engine
+            .commit_upload(
+                &prepared,
+                Err(EngineError::Transport("পুরনো error".into())),
+                102,
+            )
+            .unwrap();
+        assert_eq!(engine.queue.job(job).unwrap().last_error, None);
+        assert_eq!(engine.queue.job(job).unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn commit_upload_after_lock_same_drive_still_records() {
+        let (mut engine, _codes) = setup_engine();
+        let job = engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello lock", 100)
+            .unwrap();
+        let prepared = match engine.prepare_queue_step(100).unwrap() {
+            QueueStep::CheckSpool(check) => {
+                let verified = check.verify();
+                match engine.finish_prepare(*check, verified, 100).unwrap() {
+                    QueueStep::Upload(prepared) => prepared,
+                    _ => panic!("Upload ধাপ আসবে"),
+                }
+            }
+            _ => panic!("spool যাচাইয়ের ধাপ আসবে"),
+        };
+        // একই drive lock হয়ে গেলে ঠিকানা pending এ থাকে,
+        // finalize unlock এর পর হবে।
+        engine.lock();
+        let _ = engine.commit_upload(&prepared, Ok(4242), 101).unwrap();
+        assert_eq!(engine.pending[&job].addresses.len(), 1);
+        assert!(engine.index.files.is_empty(), "lock অবস্থায় finalize নয়");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_download_does_not_follow_planted_symlink() {
+        let (mut engine, _codes) = setup_engine();
+        let dir =
+            std::env::temp_dir().join(format!("td-cache-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        engine.cache_dir = Some(dir.clone());
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello cache", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let path = engine.download_to_cache(file_id, 200).unwrap();
+        // Cache path এ symlink বসিয়ে আবার ডাকলে victim file
+        // এ plaintext যাবে না, আসল cache ই ফিরবে।
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let path = engine.download_to_cache(file_id, 201).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello cache");
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

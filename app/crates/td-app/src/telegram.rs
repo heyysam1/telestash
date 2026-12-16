@@ -14,7 +14,10 @@
 //! SqliteSession এ থাকে; Windows এ app পরিষ্কারভাবে বন্ধ হলে
 //! session.sqlite (+WAL) DPAPI দিয়ে মোড়ানো থাকে, খোলার সময়
 //! আবার খোলে। চলমান অবস্থায় আর crash এর পর plaintext file
-//! থাকে, সেটা সীমা: user profile এর ACL ই তখন ভরসা (H5)।
+//! থাকে; তখন state folder আর session file গুলোতে protected
+//! DACL (শুধু SYSTEM আর owner) বসানো থাকে, যাতে অন্য local
+//! user পড়তে না পারে। একই user এর process তবু পারবে, DPAPI
+//! current-user scope ও সেটাই; সেটা সীমা।
 //!
 //! অনিশ্চিত, আসল account দিয়ে ছোট পরীক্ষা ছাড়া বলা যাবে না:
 //! channel বানানো raw TL function দিয়ে করা হয়েছে, grammers এর
@@ -688,6 +691,109 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// একটা file/folder এ protected DACL: শুধু SYSTEM আর চলমান user,
+/// উত্তরাধিকার বন্ধ। Folder হলে ACE উত্তরাধিকারযোগ্য, যাতে
+/// পরে তৈরি WAL/SHM ও একই আটকানো ACL পায়।
+#[cfg(windows)]
+fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sid = crate::engine::current_user_sid_string()
+        .ok_or_else(|| TelegramError::Config("session folder এর অধিকার আটকানো যায়নি".into()))?;
+    let sddl_text = if inheritable {
+        format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})\0")
+    } else {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})\0")
+    };
+    let sddl: Vec<u16> = sddl_text.encode_utf16().collect();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(TelegramError::Config(
+                "session folder এর অধিকার আটকানো যায়নি".into(),
+            ));
+        }
+        let mut present: i32 = 0;
+        let mut defaulted: i32 = 0;
+        let mut dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        let status = if ok != 0 && present != 0 && !dacl.is_null() {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        } else {
+            u32::MAX
+        };
+        LocalFree(descriptor as _);
+        if status != 0 {
+            return Err(TelegramError::Config(format!(
+                "session folder এর অধিকার আটকানো যায়নি (error {status})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Session এর parent আমাদের নিজের state folder কিনা।
+/// ব্যবহারকারীর বেছে দেওয়া অন্য folder (home, Documents,
+/// shared জায়গা) এর অধিকার বদলানো নয়: Windows ACL আর
+/// Unix 0700 দুটোই শুধু নিজের folder এই বসবে।
+fn is_own_state_folder(parent: &std::path::Path) -> bool {
+    matches!(
+        parent.file_name().and_then(|n| n.to_str()),
+        Some(".telegram-drive") | Some("TeleStash")
+    )
+}
+
+/// Session plaintext থাকা অবস্থায় (চলমান/crash) অন্য local
+/// user যেন পড়তে না পারে: state folder এ inheritable
+/// protected DACL, session/WAL/SHM file এও সরাসরি। Folder
+/// টা আমাদের state folder হলেই আটকানো হয়, ব্যবহারকারীর
+/// বেছে দেওয়া অন্য folder এর ACL বদলানো নয়।
+#[cfg(windows)]
+fn restrict_session_acl(session_path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = session_path.parent() {
+        if is_own_state_folder(parent) && parent.is_dir() {
+            restrict_acl_windows(parent, true)?;
+        }
+    }
+    for suffix in ["", "-wal", "-shm", ".dpapi"] {
+        let path = if suffix.is_empty() {
+            session_path.to_path_buf()
+        } else {
+            session_sidecar_path(session_path, suffix)
+        };
+        if path.exists() {
+            restrict_acl_windows(&path, false)?;
+        }
+    }
+    Ok(())
+}
+
 impl TelegramAdapter {
     /// Session খুলে Telegram এর সাথে যোগাযোগের গঠন তৈরি।
     /// এটা login নয়, শুধু connection এর প্রস্তুতি, আসল request
@@ -698,8 +804,13 @@ impl TelegramAdapter {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| TelegramError::Config(format!("session folder বানানো যায়নি: {e}")))?;
+                // 0700 শুধু নিজের state folder এ: parent
+                // ব্যবহারকারীর বেছে দেওয়া অন্য folder হলে
+                // (home/Documents/shared) তার অধিকার বদলে
+                // অন্যদের বের করে দেওয়া নয়। Session file
+                // নিজে নিচে 0600 পায়।
                 #[cfg(unix)]
-                {
+                if is_own_state_folder(parent) {
                     use std::os::unix::fs::PermissionsExt;
                     let _ =
                         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
@@ -708,11 +819,19 @@ impl TelegramAdapter {
         }
         #[cfg(windows)]
         unwrap_session_file(&config.session_path)?;
+        // Plaintext session অন্য local user এর নাগালের বাইরে
+        // রাখা, খোলার আগেই (crash এর পর পড়ে থাকা file সহ)
+        // আর খোলার পরেও (নতুন তৈরি file/WAL সহ)। আটকাতে
+        // না পারলে session খোলা নয়, fail-closed।
+        #[cfg(windows)]
+        restrict_session_acl(&config.session_path)?;
         let session = Arc::new(
             SqliteSession::open(&config.session_path)
                 .await
                 .map_err(|e| TelegramError::Config(format!("session খোলা যায়নি: {e}")))?,
         );
+        #[cfg(windows)]
+        restrict_session_acl(&config.session_path)?;
         // Proxy: socks5 হলে grammers সরাসরি নেয়। http হলে
         // grammers বোঝে না, তাই স্থানীয় SOCKS5 tunnel বসিয়ে
         // সেটা HTTP CONNECT দিয়ে upstream proxy তে পাঠায়।
@@ -777,10 +896,25 @@ impl TelegramAdapter {
         self.pool_task.abort();
         // Task আটকে থাকলে shutdown অনির্দিষ্টকাল ঝুলবে না:
         // 10 second পর ছেড়ে দেওয়া, process এমনিতেই বন্ধ হচ্ছে।
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.pool_task).await;
+        let pool_stopped =
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.pool_task)
+                .await
+                .is_ok();
         if let Some(task) = &mut self.proxy_task {
             task.abort();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        }
+        if !pool_stopped {
+            // Pool task এখনো জীবন্ত মানে sqlite handle খোলা,
+            // session এ লেখা চলতে পারে। এই অবস্থায় wrap
+            // করলে অর্ধেক/বদলাতে থাকা জোড়া মোড়ানো হতো আর
+            // plaintext মুছে গেলে session ই হারাত। Wrap/delete
+            // নয়: plaintext যেমন আছে থাকে (ACL আটকানো),
+            // পরের connect এ আবার খুলবে, error ফেরে যাতে
+            // caller জানে মোড়ানো হয়নি।
+            return Err(TelegramError::Config(
+                "session এখনো বন্ধ হয়নি, মোড়ানো ছাড়াই রাখা হলো".into(),
+            ));
         }
         #[cfg(windows)]
         wrap_session_file(&self.config.session_path)?;
@@ -2144,6 +2278,23 @@ mod tests {
         let mut truncated = bundle.clone();
         truncated.pop();
         assert!(decode_session_bundle(&truncated).is_none());
+    }
+
+    #[test]
+    fn own_state_folder_only_for_permission_tightening() {
+        // 0700/ACL শুধু নিজের state folder এ, ব্যবহারকারীর
+        // অন্য folder এ নয়।
+        assert!(is_own_state_folder(std::path::Path::new(
+            "/home/u/.telegram-drive"
+        )));
+        assert!(is_own_state_folder(std::path::Path::new(
+            "/home/u/AppData/Local/TeleStash"
+        )));
+        assert!(!is_own_state_folder(std::path::Path::new("/home/u")));
+        assert!(!is_own_state_folder(std::path::Path::new(
+            "/home/u/Documents"
+        )));
+        assert!(!is_own_state_folder(std::path::Path::new("/tmp/shared")));
     }
 
     #[test]

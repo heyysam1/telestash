@@ -453,44 +453,59 @@ impl<T: ChannelTransport> MountBackend<T> {
             Err(e) => return Err(e),
         };
         std::fs::create_dir_all(&self.staging_dir).map_err(|_| VfsError::Io)?;
-        // create_new: নাম সংঘর্ষে অন্য staged file কেটে
-        // ফেলা নয়, নতুন নামে আবার চেষ্টা।
-        let mut staging_path = self.staging_dir.join(format!("stage-{}", hex_random()));
+        // create_new private অধিকারে (Unix 0600, Windows
+        // protected DACL): staged plaintext অন্য local user
+        // পড়তে পারবে না। নাম সংঘর্ষে অন্য staged file কেটে
+        // ফেলা নয়, নতুন নামে আবার চেষ্টা। সব চেষ্টায় সংঘর্ষ
+        // হলে এগোনো নয়: শেষ নামটা অন্য কারো file/symlink
+        // হতে পারে, তাতে copy করলে সেটাই নষ্ট হতো।
+        // Random না পেলেও অনুমানযোগ্য নাম নয় (fail-closed)।
+        // Handle খোলা থাকে: cache copy ওই handle দিয়েই,
+        // path আবার খুলে নয়। Path দিয়ে fs::copy করলে
+        // মাঝের ফাঁকে symlink বদল বা source এর permission
+        // dest এ বসে private অধিকার নষ্ট হতে পারত।
+        let mut staging = None;
         for _ in 0..16 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging_path)
-            {
+            let candidate = self
+                .staging_dir
+                .join(format!("stage-{}", hex_random().ok_or(VfsError::Io)?));
+            match crate::engine::create_private_file(&candidate) {
                 Ok(file) => {
-                    drop(file);
+                    staging = Some((candidate, file));
                     break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    staging_path = self.staging_dir.join(format!("stage-{}", hex_random()));
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Err(VfsError::Io),
             }
         }
-        let expected_len = match existing {
-            Some(id) => {
+        let (staging_path, mut staging_file) = staging.ok_or(VfsError::Io)?;
+        let staged_len = match existing {
+            Some(id) => (|| -> Result<u64, VfsError> {
                 let cache = engine
                     .download_to_cache(id, now_unix())
                     .map_err(|_| VfsError::Io)?;
                 let cache_len = std::fs::metadata(&cache).map(|m| m.len()).ok();
-                let copied = std::fs::copy(&cache, &staging_path);
+                let copied = std::fs::File::open(&cache)
+                    .and_then(|mut src| io::copy(&mut src, &mut staging_file));
                 // সীমার চেয়ে বড় file cache এ পড়ে থাকবে না।
                 engine.release_cache_file(&cache);
                 match (copied, cache_len) {
-                    (Ok(copied), Some(len)) if copied == len => len,
-                    _ => {
-                        // আংশিক plaintext staging পড়ে থাকবে না।
-                        let _ = std::fs::remove_file(&staging_path);
-                        return Err(VfsError::Io);
-                    }
+                    (Ok(copied), Some(len)) if copied == len => Ok(len),
+                    _ => Err(VfsError::Io),
                 }
+            })(),
+            None => Ok(0),
+        };
+        // Handle বন্ধ তবেই পরের write path দিয়ে খুলতে পারবে
+        // (Windows এ share mode 0 ছিল)।
+        drop(staging_file);
+        let expected_len = match staged_len {
+            Ok(len) => len,
+            Err(e) => {
+                // আংশিক plaintext staging পড়ে থাকবে না।
+                let _ = std::fs::remove_file(&staging_path);
+                return Err(e);
             }
-            None => 0,
         };
         let ino = match existing {
             Some(id) => self.ino_for(&id),
@@ -514,17 +529,14 @@ impl<T: ChannelTransport> MountBackend<T> {
     }
 }
 
-fn hex_random() -> String {
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            ^ (std::process::id() as u64).rotate_left(32);
-        bytes = seed.to_le_bytes();
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// Staging নামের random অংশ। OS random না পেলে None:
+/// সময়/pid দিয়ে অনুমানযোগ্য নাম বানিয়ে staged plaintext
+/// এর জায়গা আগে থেকে দখল/ symlink বসানোর সুযোগ দেওয়া
+/// যাবে না, কাজটাই ব্যর্থ হবে (fail-closed)।
+fn hex_random() -> Option<String> {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
@@ -1904,6 +1916,18 @@ mod tests {
         backend.create("/Docs", true).unwrap();
         backend.create("/Docs/note.txt", false).unwrap();
         backend.write("/Docs/note.txt", 0, b"hello mount").unwrap();
+        // Staged plaintext private অধিকারে জন্মায় (0600),
+        // cache copy তে permission বদলায় না।
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let staged = backend.staged.get(&staged_key("/Docs/note.txt")).unwrap();
+            let mode = std::fs::metadata(&staged.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(backend.read("/Docs/note.txt", 6, 5).unwrap(), b"mount");
         backend.flush("/Docs/note.txt").unwrap();
         // Flush এর পর upload শেষ না হলেও file mount এ থাকবে:

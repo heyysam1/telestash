@@ -922,6 +922,90 @@ pub fn uninstall_plan() -> UninstallPlan {
     }
 }
 
+/// Uninstall এ state/cache মোছা original user হিসেবে app
+/// নিজে করে, elevated uninstaller নয়। Elevated প্রক্রিয়া
+/// user এর folder মুছতে গেলে junction বদলে দেওয়ার race
+/// (check এর পর swap) দিয়ে admin অধিকারে অন্য folder
+/// মোছানো যেত। User হিসেবে চললে race জিতলেও মোছা যাবে
+/// শুধু যা ওই user নিজেই মুছতে পারে।
+///
+/// এখানে path বাইরে থেকে আসে না: caller profile থেকে
+/// `.telegram-drive` বানায়, আর এই function নাম আর marker
+/// file যাচাই করে তবেই মোছে। Symlink/junction কখনো
+/// অনুসরণ হয় না, link টাই সরে, target অক্ষত থাকে।
+pub fn uninstall_delete_state(state_dir: &std::path::Path, cache_only: bool) -> Result<(), String> {
+    if state_dir.file_name().and_then(|n| n.to_str()) != Some(".telegram-drive") {
+        return Err("state folder এর নাম মেলেনি, মোছা হয়নি".into());
+    }
+    let meta =
+        std::fs::symlink_metadata(state_dir).map_err(|e| format!("state folder পড়া যায়নি: {e}"))?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err("state folder আসল folder নয়, মোছা হয়নি".into());
+    }
+    let has_marker = ["settings.txt", "channel.txt", "device-id.txt"]
+        .iter()
+        .any(|name| state_dir.join(name).is_file());
+    if !has_marker {
+        return Err("state folder এ Tele Stash এর চিহ্ন নেই, মোছা হয়নি".into());
+    }
+    let target = if cache_only {
+        state_dir.join("cache")
+    } else {
+        state_dir.to_path_buf()
+    };
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if is_link_or_reparse(&meta) => {
+            return Err("মোছার folder টা link, মোছা হয়নি".into());
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err("মোছার জায়গাটা folder নয়, মোছা হয়নি".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("মোছার folder পড়া যায়নি: {e}")),
+    }
+    remove_tree_no_follow(&target).map_err(|e| format!("মোছা শেষ হয়নি: {e}"))
+}
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursive delete, link/reparse point এ নামে না।
+fn remove_tree_no_follow(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        // Junction RemoveDir দিয়ে, symlink file DeleteFile
+        // দিয়ে সরে; একটা ব্যর্থ হলে অন্যটা। Read-only file
+        // Windows এ মোছা যায় না, attribute তুলে আবার চেষ্টা।
+        let removed = std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path));
+        if removed.is_err() && !is_link_or_reparse(&meta) {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+            return std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path));
+        }
+        return removed;
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        remove_tree_no_follow(&entry.path())?;
+    }
+    std::fs::remove_dir(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,5 +1407,45 @@ mod tests {
         assert!(plan.remove_program_files);
         assert!(plan.ask_before_clearing_cache);
         assert!(!plan.touch_channel_data, "channel এর data ছোঁয়া যাবে না");
+    }
+
+    #[test]
+    fn uninstall_delete_only_own_marked_state_and_never_follows_links() {
+        let base =
+            std::env::temp_dir().join(format!("td-uninstall-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = base.join(".telegram-drive");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(state.join("cache")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(state.join("settings.txt"), "x").unwrap();
+        std::fs::write(state.join("cache").join("f.bin"), "x").unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, state.join("cache").join("link")).unwrap();
+
+        // ভুল নামের folder কখনো মোছা নয়।
+        assert!(uninstall_delete_state(&outside, false).is_err());
+        assert!(outside.join("keep.txt").exists());
+
+        // Cache মোছা: link এর target অক্ষত।
+        uninstall_delete_state(&state, true).unwrap();
+        assert!(!state.join("cache").exists());
+        assert!(outside.join("keep.txt").exists(), "link target ছোঁয়া হয়নি");
+        assert!(
+            state.join("settings.txt").exists(),
+            "cache-only তে state থাকে"
+        );
+
+        // পুরো state মোছা।
+        uninstall_delete_state(&state, false).unwrap();
+        assert!(!state.exists());
+        assert!(outside.join("keep.txt").exists());
+
+        // Marker ছাড়া একই নামের folder মোছা নয়।
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(uninstall_delete_state(&state, false).is_err());
+        assert!(state.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
