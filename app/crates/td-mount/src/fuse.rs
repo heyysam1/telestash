@@ -2,10 +2,9 @@
 //!
 //! Linux: kernel এর FUSE, /dev/fuse দিয়ে, fusermount3 থাকলে
 //! সাধারণ user mount করতে পারে, না থাকলে root/CAP_SYS_ADMIN।
-//! Mac: macFUSE এর FSKit backend (macOS 26+, kernel extension
-//! লাগে না), তার আগের macOS এ macFUSE kernel extension পথ,
-//! যেটা Apple Silicon এ Reduced Security চায়। বিস্তারিত
-//! CROSS-PLATFORM.md তে।
+//! Mac: macFUSE এর FSKit backend, তাই macOS 26 বা পরের
+//! version লাগবে; তার আগের macOS সমর্থিত নয়। Kernel
+//! extension বা Apple Silicon এ Reduced Security লাগে না।
 //!
 //! এখানে শুধু অনুবাদ: kernel এর ডাক মূল app এর
 //! [`DriveBackend`] এর path-ভিত্তিক ডাকে বদলে দেওয়া, যাতে
@@ -160,19 +159,41 @@ fn parent_path(path: &str) -> String {
 /// FUSE মুখ। Windows এ একই backend pipe দিয়ে T: drive এ যায়,
 /// Mac/Linux এ সরাসরি folder mount এ। Lock থাকলে আসল file এর
 /// বদলে notice file, Windows app-off রূপের মতোই।
+/// ino map এর একটা entry। Kernel lookup count আর খোলা handle
+/// দুটোই শূন্য হলেই entry সরে: forget এলেও open file এর
+/// flush/release ওই ino দিয়েই আসে, আগেই সরালে সম্পাদনা
+/// queue তে যেত না।
+struct PathEntry {
+    path: String,
+    lookups: u64,
+    opens: u64,
+}
+
+/// Readdir এ দেখা কিন্তু kernel কখনো lookup করেনি এমন entry
+/// forget ও পায় না, তাই map এর ঊর্ধ্বসীমা: পেরোলে কারো
+/// ধরে না রাখা entry ঝরে যায়।
+const MAX_PATH_ENTRIES: usize = 8192;
+
 pub struct BackendFs<B: DriveBackend + Send> {
     backend: Mutex<B>,
     /// ino থেকে path। Backend এর ino id অনুযায়ী স্থির, staged
     /// নতুন file এর ino flush এর পর বদলাতে পারে বলে path ই
     /// আসল পরিচয়, ino শুধু kernel এর জন্য।
-    paths: Mutex<HashMap<u64, String>>,
+    paths: Mutex<HashMap<u64, PathEntry>>,
 }
 
 impl<B: DriveBackend + Send> BackendFs<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend: Mutex::new(backend),
-            paths: Mutex::new(HashMap::from([(ROOT_INO, "/".to_string())])),
+            paths: Mutex::new(HashMap::from([(
+                ROOT_INO,
+                PathEntry {
+                    path: "/".to_string(),
+                    lookups: 0,
+                    opens: 0,
+                },
+            )])),
         }
     }
 
@@ -209,24 +230,83 @@ impl<B: DriveBackend + Send> BackendFs<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&ino)
-            .cloned()
+            .map(|entry| entry.path.clone())
             .ok_or(VfsError::NotFound)
     }
 
-    fn remember(&self, mut node: Node, path: &str) -> Node {
+    /// `counted` মানে kernel কে entry reply যাচ্ছে (lookup/
+    /// create/mkdir), তার lookup count বাড়বে আর forget এ
+    /// কমবে। Readdir এর entry counted নয়।
+    fn remember(&self, mut node: Node, path: &str, counted: bool) -> Node {
         if node.ino == 0 {
             node.ino = NOTICE_INO;
         }
         if node.ino != ROOT_INO && node.ino != NOTICE_INO {
-            self.paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(node.ino, path.to_string());
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            if !paths.contains_key(&node.ino) && paths.len() >= MAX_PATH_ENTRIES {
+                paths.retain(|ino, entry| *ino == ROOT_INO || entry.lookups > 0 || entry.opens > 0);
+            }
+            let entry = paths.entry(node.ino).or_insert_with(|| PathEntry {
+                path: path.to_string(),
+                lookups: 0,
+                opens: 0,
+            });
+            entry.path = path.to_string();
+            if counted {
+                entry.lookups += 1;
+            }
         }
         node
     }
 
+    /// Kernel ino ছেড়ে দিয়েছে। Lookup count কমে, খোলা handle
+    /// না থাকলে entry সরে, নইলে stale ino পুরনো path এ
+    /// পড়া/লেখা চালিয়ে যেত আর map বাড়তেই থাকত।
+    fn forget_ino(&self, ino: u64, nlookup: u64) {
+        if ino == ROOT_INO || ino == NOTICE_INO {
+            return;
+        }
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = paths.get_mut(&ino) {
+            entry.lookups = entry.lookups.saturating_sub(nlookup);
+            if entry.lookups == 0 && entry.opens == 0 {
+                paths.remove(&ino);
+            }
+        }
+    }
+
+    fn open_ino(&self, ino: u64) {
+        if ino == ROOT_INO || ino == NOTICE_INO {
+            return;
+        }
+        if let Some(entry) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&ino)
+        {
+            entry.opens += 1;
+        }
+    }
+
+    fn release_ino(&self, ino: u64) {
+        if ino == ROOT_INO || ino == NOTICE_INO {
+            return;
+        }
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = paths.get_mut(&ino) {
+            entry.opens = entry.opens.saturating_sub(1);
+            if entry.lookups == 0 && entry.opens == 0 {
+                paths.remove(&ino);
+            }
+        }
+    }
+
     fn lookup_ino(&self, parent: u64, name: &str) -> Result<Node, VfsError> {
+        self.lookup_ino_counted(parent, name, true)
+    }
+
+    fn lookup_ino_counted(&self, parent: u64, name: &str, counted: bool) -> Result<Node, VfsError> {
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
             return Err(VfsError::NotFound);
@@ -238,7 +318,7 @@ impl<B: DriveBackend + Send> BackendFs<B> {
             _ => join_path(&parent, name),
         };
         let node = self.with(|b| b.lookup(&path))?;
-        Ok(self.remember(node, &path))
+        Ok(self.remember(node, &path, counted))
     }
 
     fn getattr_ino(&self, ino: u64) -> Result<Node, VfsError> {
@@ -272,7 +352,7 @@ impl<B: DriveBackend + Send> BackendFs<B> {
             })
             .map(|node| {
                 let child = join_path(&path, &node.name);
-                self.remember(node, &child)
+                self.remember(node, &child, false)
             })
             .collect())
     }
@@ -284,7 +364,13 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         }
         let path = join_path(&self.path_of(parent)?, name);
         let node = self.with(|b| b.create(&path, directory))?;
-        Ok(self.remember(node, &path))
+        let node = self.remember(node, &path, true);
+        if !directory {
+            // Create মানেই খোলা handle ও: forget আগে এলেও
+            // release পর্যন্ত entry থাকবে।
+            self.open_ino(node.ino);
+        }
+        Ok(node)
     }
 
     fn remove_ino(&self, parent: u64, name: &str, directory: bool) -> Result<(), VfsError> {
@@ -293,7 +379,7 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         self.paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, p| p != &path);
+            .retain(|_, entry| entry.path != path);
         Ok(())
     }
 
@@ -321,17 +407,17 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         let dest_prefix = format!("{to}/");
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         if from != to {
-            paths.retain(|_, path| {
-                let in_source = *path == from || path.starts_with(&prefix);
-                let in_dest = *path == to || path.starts_with(&dest_prefix);
+            paths.retain(|_, entry| {
+                let in_source = entry.path == from || entry.path.starts_with(&prefix);
+                let in_dest = entry.path == to || entry.path.starts_with(&dest_prefix);
                 in_source || !in_dest
             });
         }
-        for path in paths.values_mut() {
-            if *path == from {
-                *path = to.clone();
-            } else if let Some(rest) = path.strip_prefix(&prefix) {
-                *path = format!("{to}/{rest}");
+        for entry in paths.values_mut() {
+            if entry.path == from {
+                entry.path = to.clone();
+            } else if let Some(rest) = entry.path.strip_prefix(&prefix).map(str::to_string) {
+                entry.path = format!("{to}/{rest}");
             }
         }
         Ok(())
@@ -494,9 +580,16 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
         }
     }
 
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        self.forget_ino(u64::from(ino), nlookup);
+    }
+
     fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         match self.getattr_ino(u64::from(ino)) {
-            Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
+            Ok(_) => {
+                self.open_ino(u64::from(ino));
+                reply.opened(FileHandle(0), FopenFlags::empty())
+            }
             Err(e) => reply.error(errno(e)),
         }
     }
@@ -529,7 +622,9 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
     ) {
         // Flush ছাড়া বন্ধ হওয়া পথেও সম্পাদনা queue তে যাবে।
         // Flush নিজে idempotent, dirty না থাকলে কিছু হয় না।
-        match self.flush_ino(u64::from(ino)) {
+        let result = self.flush_ino(u64::from(ino));
+        self.release_ino(u64::from(ino));
+        match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(e)),
         }
@@ -630,7 +725,7 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
         // entry না থাকলে (শুধু child জানা থাকলে) root বলে
         // ভুল parent দেখাত, ".." ভুল folder এ যেত।
         let parent_ino = self
-            .lookup_ino(ino, "..")
+            .lookup_ino_counted(ino, "..", false)
             .map(|node| node.ino)
             .unwrap_or(ROOT_INO);
         let mut all = vec![
@@ -878,6 +973,35 @@ mod backend_tests {
             fs.lookup_ino(ROOT_INO, "secret.txt"),
             Err(VfsError::NotFound)
         );
+    }
+
+    #[test]
+    fn forget_removes_inode_but_not_while_open() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        // Create = lookup + open। Forget এলেও open থাকায়
+        // entry থাকে, flush/release চলবে।
+        fs.forget_ino(file.ino, 1);
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"hello");
+        fs.flush_ino(file.ino).unwrap();
+        // Release এর পর lookup ও নেই, entry সরে: stale ino
+        // দিয়ে আর পড়া যাবে না।
+        fs.release_ino(file.ino);
+        assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
+        assert_eq!(fs.getattr_ino(file.ino), Err(VfsError::NotFound));
+        // আংশিক forget এ entry থাকে, পুরোটা গেলে সরে।
+        let again = fs.lookup_ino(ROOT_INO, "note.txt").unwrap();
+        assert_eq!(again.ino, file.ino);
+        let _ = fs.lookup_ino(ROOT_INO, "note.txt").unwrap();
+        fs.forget_ino(file.ino, 1);
+        assert!(fs.read_ino(file.ino, 0, 5).is_ok());
+        fs.forget_ino(file.ino, 1);
+        assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
+        // Root forget এ সরে না।
+        fs.forget_ino(ROOT_INO, 99);
+        assert!(fs.readdir_ino(ROOT_INO).is_ok());
     }
 
     #[test]

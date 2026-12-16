@@ -29,10 +29,10 @@ use winfsp::{FspError, Result, U16CStr};
 use winfsp_sys::FspFileSystemOperationProcessIdF;
 
 use crate::ipc::{
-    normalize_path, pipe_name_for_sid, pipe_sid_from_name, AppOffBackend, AppState, DriveBackend,
-    IpcClient, PIPE_NAME_PREFIX,
+    normalize_path, owner_pipe_candidates, pipe_sid_from_name, AppOffBackend, AppState,
+    DriveBackend, IpcClient, PIPE_NAME_PREFIX,
 };
-use crate::{wildcard_match, CallerCache, Node, NodeKind, VfsError};
+use crate::{wildcard_match, CallerCache, CallerGate, Node, NodeKind, PendingCleanup, VfsError};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -51,21 +51,17 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// থাকে (F03, [`CallerCache`]), তাই PID আবার ব্যবহার হলেও
 /// পুরনো অনুমতি টেকে না, আবার প্রতি read/write chunk এ
 /// token খুলে SID বেরও করতে হয় না।
-fn process_user_sid(pid: u32) -> Option<String> {
+/// খোলা process handle থেকে SID: PID দিয়ে আবার খুললে
+/// মাঝে process মরে PID অন্য process পেয়ে যেতে পারত
+/// (TOCTOU), তখন exe একজনের আর SID আরেকজনের মিলত।
+fn process_handle_user_sid(process: *mut c_void) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
         let mut token: *mut c_void = std::ptr::null_mut();
         let token_ok = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-        CloseHandle(process);
         if token_ok == 0 || token.is_null() {
             if !token.is_null() {
                 CloseHandle(token);
@@ -112,23 +108,16 @@ fn process_user_sid(pid: u32) -> Option<String> {
 /// সংখ্যা)। PID এর সাথে জুড়ে process টার পরিচয়: PID আবার
 /// ব্যবহার হলে তৈরির সময় আলাদা হবেই। জানা না গেলে 0,
 /// তখন caller cache ব্যবহার হয় না, প্রতিবার পুরো যাচাই।
-fn process_creation_time(pid: u32) -> u64 {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+fn process_handle_creation_time(process: *mut c_void) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return 0;
-        }
         // windows-sys এর FILETIME এ Default নেই, zeroed ই পথ।
         let mut creation: FILETIME = std::mem::zeroed();
         let mut exit: FILETIME = std::mem::zeroed();
         let mut kernel: FILETIME = std::mem::zeroed();
         let mut user: FILETIME = std::mem::zeroed();
         let ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
-        CloseHandle(process);
         if ok == 0 {
             return 0;
         }
@@ -173,21 +162,18 @@ fn list_app_pipes() -> Vec<String> {
     names
 }
 
-fn connect_verified_pipe(preferred_sid: Option<&str>) -> io::Result<(File, String)> {
-    let mut candidates = list_app_pipes();
-    // আগে জানা owner এর pipe আগে: অন্য user এর app পরে চালু
-    // হলেও drive হাত বদলাবে না।
-    if let Some(sid) = preferred_sid {
-        if let Some(name) = pipe_name_for_sid(sid) {
-            candidates.sort_by_key(|c| c != &name);
-        }
-    }
+fn connect_verified_pipe(owner_sid: Option<&str>) -> io::Result<(File, String)> {
+    let names = list_app_pipes();
+    // Owner জানা থাকলে শুধু owner এর pipe (M2): আগে sort
+    // করে সবগুলো চেষ্টা হতো, owner এর app বন্ধ থাকলে
+    // অন্য user এর app drive দখল করে নিত।
+    let candidates = owner_pipe_candidates(&names, owner_sid);
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Tele Stash app pipe নেই");
     for name in candidates {
-        let Some(expected_sid) = pipe_sid_from_name(&name).map(str::to_string) else {
+        let Some(expected_sid) = pipe_sid_from_name(name).map(str::to_string) else {
             continue;
         };
-        match connect_one_pipe(&name, &expected_sid) {
+        match connect_one_pipe(name, &expected_sid) {
             Ok(pair) => return Ok(pair),
             Err(e) => last_err = e,
         }
@@ -236,12 +222,54 @@ fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, St
                 "pipe server যাচাই হয়নি",
             ));
         }
+        // PID reuse race: pipe বানানো process মরে তার PID
+        // আসল app পেলে শুধু PID মিলিয়ে যাচাই পাস হতো,
+        // অথচ pipe অন্যের। দুই বাঁধন: handle খোলার পর
+        // pipe এর server PID আবার একই কিনা, আর process
+        // শুরুর সময় pipe তৈরির পরে কিনা (আসল app pipe
+        // বানায় নিজে শুরুর পরে, তাই তার creation pipe এর
+        // আগেই থাকবে; reuse হওয়া process pipe এর পরে
+        // শুরু)। GetFileTime pipe এ ব্যর্থ হলে দ্বিতীয়
+        // বাঁধন ছাড়াই এগোনো, ভুল করে আসল app আটকানো নয়।
+        let mut pid_again: u32 = 0;
+        if GetNamedPipeServerProcessId(handle, &mut pid_again) == 0 || pid_again != pid {
+            CloseHandle(process);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server যাচাই হয়নি",
+            ));
+        }
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::Storage::FileSystem::GetFileTime;
+            let mut pipe_creation: FILETIME = std::mem::zeroed();
+            let mut pipe_access: FILETIME = std::mem::zeroed();
+            let mut pipe_write: FILETIME = std::mem::zeroed();
+            if GetFileTime(
+                handle,
+                &mut pipe_creation,
+                &mut pipe_access,
+                &mut pipe_write,
+            ) != 0
+            {
+                let pipe_created = ((pipe_creation.dwHighDateTime as u64) << 32)
+                    | pipe_creation.dwLowDateTime as u64;
+                let process_created = process_handle_creation_time(process);
+                if pipe_created != 0 && process_created > pipe_created {
+                    CloseHandle(process);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "pipe server যাচাই হয়নি",
+                    ));
+                }
+            }
+        }
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         let ok =
             QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(process);
         if ok == 0 {
+            CloseHandle(process);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "pipe server যাচাই হয়নি",
@@ -254,12 +282,18 @@ fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, St
         let matches =
             expected.is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(&server_exe));
         if !matches {
+            CloseHandle(process);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "pipe server Tele Stash app নয়",
             ));
         }
-        let Some(owner_sid) = process_user_sid(pid) else {
+        // একই খোলা handle থেকে SID: PID আবার খুললে
+        // মাঝের ফাঁকে PID reuse হয়ে অন্য process এর SID
+        // মিলিয়ে ফেলা যেত।
+        let owner_sid = process_handle_user_sid(process);
+        CloseHandle(process);
+        let Some(owner_sid) = owner_sid else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "pipe server এর user যাচাই হয়নি",
@@ -302,19 +336,25 @@ pub struct WinFs {
     backend: Mutex<Backend>,
     last_connect_try: Mutex<Option<std::time::Instant>>,
     last_state_try: Mutex<Option<std::time::Instant>>,
-    /// Cleanup এ remove ব্যর্থ হলে এখানে জমে, পরের ডাকে
-    /// আবার চেষ্টা হয়। Cleanup এর error ফেরত দেওয়ার পথ
-    /// WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয় (M7)।
-    pending_deletes: Mutex<Vec<(String, bool)>>,
-    /// Cleanup এ flush ব্যর্থ হলে এখানে জমে, পরের ডাকে
-    /// আবার চেষ্টা হয়। Handle বন্ধই লেখা শেষের সংকেত,
-    /// app FlushFileBuffers না ডাকলে cleanup ছাড়া staged
+    /// Cleanup এ remove/flush ব্যর্থ হলে এখানে জমে, পরের
+    /// অনুমোদিত ডাকে আবার চেষ্টা হয়। Cleanup এর error ফেরত
+    /// দেওয়ার পথ WinFsp এ নেই, তাই চুপচাপ ফেলে দেওয়া নয়
+    /// (M7)। Handle বন্ধই লেখা শেষের সংকেত, app
+    /// FlushFileBuffers না ডাকলে cleanup ছাড়া staged
     /// সম্পাদনা queue তে যাওয়ার আর কোনো মুহূর্ত নেই।
-    pending_flushes: Mutex<Vec<String>>,
+    /// শুধু owner caller এর cleanup ই এখানে জমে: অন্য user
+    /// এর delete/flush জমলে পরের owner ডাকে সেটা owner এর
+    /// অনুমতিতে চলত।
+    pending_cleanup: Mutex<PendingCleanup>,
     /// যাচাই করা app process এর owner user SID। একবার জানা
     /// হলে drive শুধু ওই user আর SYSTEM এর, অন্য interactive
     /// user এর নয়। App বন্ধ হলেও থাকে।
     owner_sid: Mutex<Option<String>>,
+    /// প্রথম owner দাবি স্থায়ীভাবে লেখার পথ (service এর
+    /// admin/SYSTEM-only registry)। লেখা ব্যর্থ হলে দাবি
+    /// গ্রহণ নয়, fail-closed: নইলে service restart এই
+    /// আবার অন্য user দাবি করতে পারত।
+    owner_persist: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     sd_cache: Mutex<Option<(String, Vec<u8>)>>,
     /// Caller যাচাইয়ের হিসাব (F03): প্রতি chunk এ token/SID
     /// যাচাই নয়, (pid, তৈরির সময়) ধরে সিদ্ধান্ত মনে থাকে।
@@ -371,13 +411,24 @@ impl Default for WinFs {
 
 impl WinFs {
     pub fn new() -> Self {
+        Self::new_with_owner(None, None)
+    }
+
+    pub fn new_with_owner(
+        owner_sid: Option<String>,
+        owner_persist: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    ) -> Self {
         Self {
             backend: Mutex::new(Backend::Off(AppOffBackend { locked: false })),
             last_connect_try: Mutex::new(None),
             last_state_try: Mutex::new(None),
-            pending_deletes: Mutex::new(Vec::new()),
-            pending_flushes: Mutex::new(Vec::new()),
-            owner_sid: Mutex::new(None),
+            pending_cleanup: Mutex::new(PendingCleanup::new()),
+            // Stored SID আকার যাচাই করে: নষ্ট মান owner ধরে
+            // সবাইকে আটকে রাখা নয়, অজানা থেকে নতুন দাবি।
+            owner_sid: Mutex::new(
+                owner_sid.filter(|sid| crate::ipc::pipe_name_for_sid(sid).is_some()),
+            ),
+            owner_persist,
             sd_cache: Mutex::new(None),
             caller_cache: Mutex::new(CallerCache::new()),
         }
@@ -405,13 +456,39 @@ impl WinFs {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                if let Ok((file, owner_sid)) = connect_verified_pipe(preferred.as_deref()) {
-                    *self.owner_sid.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner_sid);
-                    if let Ok(client) = IpcClient::connect(file) {
-                        *backend = match client.state {
-                            AppState::Ready => Backend::App(client),
-                            AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
-                        };
+                if let Ok((file, claimed_sid)) = connect_verified_pipe(preferred.as_deref()) {
+                    // Owner দাবি (M2): জানা owner এর বাইরে
+                    // কেউ নয় (filter আগেই করেছে), অজানা
+                    // থাকলে প্রথম যাচাই হওয়া app ই owner,
+                    // কিন্তু স্থায়ীভাবে লেখা সফল হলেই। লেখা
+                    // ব্যর্থ হলে backend বসে না, app-off
+                    // notice থাকে, পরের চেষ্টায় আবার হবে।
+                    let claim_ok = match &preferred {
+                        Some(owner) => owner == &claimed_sid,
+                        None => self
+                            .owner_persist
+                            .as_ref()
+                            .map(|persist| persist(&claimed_sid))
+                            .unwrap_or(true),
+                    };
+                    if claim_ok {
+                        {
+                            let mut owner =
+                                self.owner_sid.lock().unwrap_or_else(|e| e.into_inner());
+                            if owner.as_deref().is_some_and(|old| old != claimed_sid) {
+                                self.pending_cleanup
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                            }
+                            *owner = Some(claimed_sid);
+                        }
+                        if let Ok(client) = IpcClient::connect(file) {
+                            *backend = match client.state {
+                                AppState::Ready => Backend::App(client),
+                                AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
+                            };
+                        }
                     }
                 }
             }
@@ -448,26 +525,16 @@ impl WinFs {
     /// Backend এর নিজের Io error এ backend বদলায় না।
     /// জমে থাকা delete আবার চেষ্টা। সফল হলে তালিকা থেকে
     /// সরে, ব্যর্থ হলে থাকে।
-    fn retry_pending_deletes(&self, backend: &mut Backend) {
+    fn retry_pending_cleanup(&self, backend: &mut Backend) {
         let mut pending = self
-            .pending_deletes
+            .pending_cleanup
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if pending.is_empty() || backend.is_off() {
             return;
         }
-        pending.retain(|(path, directory)| backend.as_mut().remove(path, *directory).is_err());
-    }
-
-    fn retry_pending_flushes(&self, backend: &mut Backend) {
-        let mut pending = self
-            .pending_flushes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() || backend.is_off() {
-            return;
-        }
-        pending.retain(|path| backend.as_mut().flush(path).is_err());
+        pending.retry_deletes(|path, directory| backend.as_mut().remove(path, directory).is_ok());
+        pending.retry_flushes(|path| backend.as_mut().flush(path).is_ok());
     }
 
     fn security_descriptor(&self) -> Vec<u8> {
@@ -498,39 +565,68 @@ impl WinFs {
     /// যাচাই হবে। যাচাই ব্যর্থ হলে (SID পাওয়া যায়নি)
     /// সিদ্ধান্ত মনে থাকে না, পরের ডাকে আবার চেষ্টা হয়।
     fn caller_allowed(&self) -> bool {
+        self.caller_gate().may_act()
+    }
+
+    fn caller_gate(&self) -> CallerGate {
         let owner = self
             .owner_sid
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(owner) = owner else {
-            return true;
+            return CallerGate::Allowed;
         };
         let pid = unsafe { FspFileSystemOperationProcessIdF() };
         if pid == 4 {
-            return true;
+            return CallerGate::Allowed;
         }
         if pid == 0 {
-            return false;
+            return CallerGate::UnknownPid;
         }
-        let created = process_creation_time(pid);
+        // একই খোলা handle থেকে creation time আর SID:
+        // আলাদা করে PID খুললে মাঝে PID reuse হয়ে পুরনো
+        // creation time এর নামে নতুন process এর অনুমতি
+        // cache হয়ে যেত।
+        let process = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            return CallerGate::Denied;
+        }
+        let created = process_handle_creation_time(process);
         if let Some(allowed) = self
             .caller_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&owner, pid, created)
         {
-            return allowed;
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
+            return if allowed {
+                CallerGate::Allowed
+            } else {
+                CallerGate::Denied
+            };
         }
-        let Some(sid) = process_user_sid(pid) else {
-            return false;
+        let sid = process_handle_user_sid(process);
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(process) };
+        let Some(sid) = sid else {
+            return CallerGate::Denied;
         };
         let allowed = sid == owner || sid == "S-1-5-18";
         self.caller_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(&owner, pid, created, allowed);
-        allowed
+        if allowed {
+            CallerGate::Allowed
+        } else {
+            CallerGate::Denied
+        }
     }
 
     fn read_op<T>(
@@ -541,8 +637,7 @@ impl WinFs {
         if !backend.is_off() && !self.caller_allowed() {
             return Err(VfsError::ReadOnly);
         }
-        self.retry_pending_deletes(&mut backend);
-        self.retry_pending_flushes(&mut backend);
+        self.retry_pending_cleanup(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
             *backend = Backend::Off(AppOffBackend { locked: false });
@@ -559,8 +654,7 @@ impl WinFs {
         if !backend.is_off() && !self.caller_allowed() {
             return Err(VfsError::ReadOnly);
         }
-        self.retry_pending_deletes(&mut backend);
-        self.retry_pending_flushes(&mut backend);
+        self.retry_pending_cleanup(&mut backend);
         let result = op(backend.as_mut());
         if result.is_err() && backend.disconnected() {
             *backend = Backend::Off(AppOffBackend { locked: false });
@@ -716,6 +810,13 @@ impl FileSystemContext for WinFs {
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        // অন্য user এর cleanup জমা হবে না: জমলে পরের owner
+        // ডাকের retry তে ওই delete/flush owner এর অনুমতিতে
+        // চলত। Owner এর নিজের cleanup app বন্ধ থাকলেও জমে,
+        // app ফিরলে retry হবে।
+        if !self.caller_gate().may_enqueue_cleanup() {
+            return;
+        }
         let pending = *context
             .delete_pending
             .lock()
@@ -730,10 +831,10 @@ impl FileSystemContext for WinFs {
                 .write_op(|backend| backend.remove(&path, context.directory))
                 .is_err()
             {
-                self.pending_deletes
+                self.pending_cleanup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((path, context.directory));
+                    .enqueue_delete(path, context.directory);
             }
         } else if !context.directory {
             // Handle বন্ধ: লেখা শেষ। FlushFileBuffers ডাকা
@@ -743,13 +844,10 @@ impl FileSystemContext for WinFs {
             // ডাকে আবার চেষ্টার জন্য জমা থাকে।
             let path = context.path();
             if self.write_op(|backend| backend.flush(&path)).is_err() {
-                let mut pending = self
-                    .pending_flushes
+                self.pending_cleanup
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !pending.contains(&path) {
-                    pending.push(path);
-                }
+                    .unwrap_or_else(|e| e.into_inner())
+                    .enqueue_flush(path);
             }
         }
     }
@@ -884,6 +982,15 @@ impl FileSystemContext for WinFs {
         if delete_file && context.path() == "/" {
             return Err(fsp_error(VfsError::InvalidName));
         }
+        // File হোক folder হোক, delete বসানো বা তোলা দুটোই
+        // শুধু owner caller এর: আগে file এর ক্ষেত্রে caller
+        // যাচাই ছিল না, অন্য user delete_pending বসালে
+        // cleanup ব্যর্থ হয়ে জমত আর owner এর পরের ডাকে
+        // retry তে file মুছে যেত।
+        let backend_off = self.ensure_backend().is_off();
+        if !self.caller_allowed() {
+            return Err(fsp_error(VfsError::ReadOnly));
+        }
         if delete_file {
             // আগেই যাচাই: folder খালি না হলে Explorer কে এখনই
             // জানাতে হবে, cleanup এ চুপচাপ ব্যর্থ নয়।
@@ -895,7 +1002,7 @@ impl FileSystemContext for WinFs {
                     return Err(fsp_error(VfsError::DirectoryNotEmpty));
                 }
             }
-            if self.ensure_backend().is_off() {
+            if backend_off {
                 return Err(fsp_error(VfsError::ReadOnly));
             }
         }
@@ -949,7 +1056,7 @@ impl FileSystemContext for WinFs {
         buffer: &[u8],
         offset: u64,
         write_to_eof: bool,
-        _constrained_io: bool,
+        constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> Result<u32> {
         let offset = if write_to_eof {
@@ -960,8 +1067,17 @@ impl FileSystemContext for WinFs {
         } else {
             offset
         };
+        // Constrained (paging) write EOF পেরিয়ে file
+        // বাড়াবে না: backend নিজের lock এ তখনকার মাপ ধরে
+        // কেটে লেখে, বাড়তি অংশের জন্য ছোট written ফেরে।
         let written = self
-            .write_op(|backend| backend.write(&context.path(), offset, buffer))
+            .write_op(|backend| {
+                if constrained_io {
+                    backend.write_constrained(&context.path(), offset, buffer)
+                } else {
+                    backend.write(&context.path(), offset, buffer)
+                }
+            })
             .map_err(fsp_error)?;
         let node = self
             .read_op(|backend| backend.lookup(&context.path()))
@@ -989,6 +1105,14 @@ impl FileSystemContext for WinFs {
 /// রাখলেই drive থাকে, drop করলে সরে যায়। Service এর কাজ এই
 /// host টা সবসময় ধরে রাখা।
 pub fn mount_drive(mount_point: &str) -> Result<winfsp::host::FileSystemHost<WinFs>> {
+    mount_drive_with_owner(mount_point, None, None)
+}
+
+pub fn mount_drive_with_owner(
+    mount_point: &str,
+    owner_sid: Option<String>,
+    owner_persist: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+) -> Result<winfsp::host::FileSystemHost<WinFs>> {
     let _init = winfsp::winfsp_init()?;
     let mut params = winfsp::host::VolumeParams::new();
     params.filesystem_name("TeleStash");
@@ -1001,7 +1125,8 @@ pub fn mount_drive(mount_point: &str) -> Result<winfsp::host::FileSystemHost<Win
     params.persistent_acls(false);
     params.case_sensitive_search(false);
     params.case_preserved_names(true);
-    let mut host = winfsp::host::FileSystemHost::new(params, WinFs::new())?;
+    let mut host =
+        winfsp::host::FileSystemHost::new(params, WinFs::new_with_owner(owner_sid, owner_persist))?;
     host.mount(mount_point)?;
     host.start()?;
     Ok(host)

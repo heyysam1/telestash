@@ -5,7 +5,7 @@
 //! প্রতিটা file ডাক এই protocol এ মূল app কে পাঠায়, উত্তর নিয়ে
 //! Explorer কে দেয়। মূল app না চললে pipe এ কেউ থাকে না, service
 //! তখন [`AppOffBackend`] দেখায়: ভিতরে একটাই লেখা file, app বন্ধ
-//! আছে বলে। File আছে বলে ভান করা হয় না (PLAN.md র শর্ত)।
+//! আছে বলে। File আছে বলে ভান করা হয় না।
 //!
 //! বহন: Windows named pipe `\\.\pipe\telegram-drive-app-<owner SID>`,
 //! মূল app server, service client। Protocol নিজে বহন-নিরপেক্ষ,
@@ -22,7 +22,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::{Node, NodeKind, VfsError, ROOT_INO};
+use crate::{constrained_write_len, Node, NodeKind, VfsError, ROOT_INO};
 
 /// Named pipe এর নামের শুরু। পুরো নামে app owner user এর SID
 /// থাকে: একই PC তে অন্য user এর app একই pipe দখল করে drive
@@ -42,12 +42,27 @@ pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
     valid.then(|| format!("{PIPE_NAME_PREFIX}{sid}"))
 }
 
+/// কোন pipe গুলোতে service জুড়তে পারবে (M2): owner জানা
+/// থাকলে শুধু owner এর pipe, অন্য user এর app চললেও
+/// drive হাত বদলাবে না, owner এর app বন্ধ থাকলে app-off
+/// notice ই থাকবে। Owner অজানা থাকলে সব প্রার্থী, প্রথম
+/// যাচাই হওয়া app ই owner হবে আর সেটা স্থায়ীভাবে
+/// লিখে রাখা হবে।
+pub fn owner_pipe_candidates<'a>(names: &'a [String], owner: Option<&str>) -> Vec<&'a String> {
+    match owner.and_then(pipe_name_for_sid) {
+        Some(owner_pipe) => names.iter().filter(|name| **name == owner_pipe).collect(),
+        None => names.iter().collect(),
+    }
+}
+
 /// Pipe এর পুরো পথ থেকে owner SID অংশটা, আকার ঠিক থাকলে।
 pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
     let sid = name.strip_prefix(PIPE_NAME_PREFIX)?;
     pipe_name_for_sid(sid).map(|_| sid)
 }
-pub const PROTOCOL_VERSION: u16 = 1;
+// v2: Write request এ constrained (paging) flag। পুরনো
+// service/app জুটি handshake এই আটকাবে, ভুল বোঝাবুঝি নয়।
+pub const PROTOCOL_VERSION: u16 = 2;
 /// এক frame এর সর্বোচ্চ মাপ। Read/write টুকরো এর চেয়ে ছোট রাখতে
 /// হবে, বড় file অনেক ডাকে আসবে।
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -81,6 +96,9 @@ pub enum Request {
         path: String,
         offset: u64,
         data: Vec<u8>,
+        /// WinFsp constrained (paging) write: EOF এর বাইরে
+        /// file বাড়ানো যাবে না, বাড়তি অংশ কেটে যাবে।
+        constrained: bool,
     },
     Create {
         path: String,
@@ -220,10 +238,16 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
             out.extend_from_slice(&offset.to_le_bytes());
             out.extend_from_slice(&size.to_le_bytes());
         }
-        Request::Write { path, offset, data } => {
+        Request::Write {
+            path,
+            offset,
+            data,
+            constrained,
+        } => {
             out.push(5);
             put_str(&mut out, path);
             out.extend_from_slice(&offset.to_le_bytes());
+            out.push(*constrained as u8);
             put_bytes(&mut out, data);
         }
         Request::Create { path, directory } => {
@@ -272,6 +296,7 @@ pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
         5 => Request::Write {
             path: r.string()?,
             offset: r.u64()?,
+            constrained: r.bool()?,
             data: r.bytes()?,
         },
         6 => Request::Create {
@@ -441,6 +466,18 @@ pub trait DriveBackend {
     fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError>;
     fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
+    /// Constrained (paging) write: EOF পেরিয়ে file বাড়বে না।
+    /// Default এ lookup এর মাপ ধরে কেটে সাধারণ write; আসল
+    /// backend (MountBackend/IPC) নিজের lock এর ভিতরে একই
+    /// ধাপে মাপ ধরে কাটে, মাঝে truncate ঢুকতে পারে না।
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        let size = self.lookup(path)?.size;
+        let len = constrained_write_len(offset, data.len(), size, true);
+        if len == 0 {
+            return Ok(0);
+        }
+        self.write(path, offset, &data[..len])
+    }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError>;
     fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError>;
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
@@ -477,6 +514,11 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .write(path, offset, data)
+    }
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_constrained(path, offset, data)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.lock()
@@ -586,6 +628,42 @@ impl<T: Read + Write> IpcClient<T> {
     }
 }
 
+impl<T: Read + Write> IpcClient<T> {
+    fn write_inner(
+        &mut self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        constrained: bool,
+    ) -> Result<u32, VfsError> {
+        // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা নয়।
+        let mut written = 0u32;
+        for chunk in data.chunks(MAX_FRAME / 2) {
+            let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
+            match self.call(&Request::Write {
+                path: path.into(),
+                offset: chunk_offset,
+                data: chunk.to_vec(),
+                constrained,
+            })? {
+                // পাঠানোর বেশি লিখেছে বললে সেটা ভুয়া উত্তর,
+                // মোট লেখা buffer ছাড়িয়ে যাবে না।
+                Response::Written(n) if (n as usize) <= chunk.len() => {
+                    written += n;
+                    if (n as usize) < chunk.len() {
+                        break;
+                    }
+                }
+                _ => {
+                    self.disconnected = true;
+                    return Err(VfsError::Io);
+                }
+            }
+        }
+        Ok(written)
+    }
+}
+
 impl<T: Read + Write> DriveBackend for IpcClient<T> {
     fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
         match self.call(&Request::Lookup { path: path.into() })? {
@@ -617,30 +695,10 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
         }
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা নয়।
-        let mut written = 0u32;
-        for chunk in data.chunks(MAX_FRAME / 2) {
-            let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
-            match self.call(&Request::Write {
-                path: path.into(),
-                offset: chunk_offset,
-                data: chunk.to_vec(),
-            })? {
-                // পাঠানোর বেশি লিখেছে বললে সেটা ভুয়া উত্তর,
-                // মোট লেখা buffer ছাড়িয়ে যাবে না।
-                Response::Written(n) if (n as usize) <= chunk.len() => {
-                    written += n;
-                    if (n as usize) < chunk.len() {
-                        break;
-                    }
-                }
-                _ => {
-                    self.disconnected = true;
-                    return Err(VfsError::Io);
-                }
-            }
-        }
-        Ok(written)
+        self.write_inner(path, offset, data, false)
+    }
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, offset, data, true)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         match self.call(&Request::Create {
@@ -779,6 +837,17 @@ impl DriveBackend for AppOffBackend {
     fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
+    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+        // Notice file/root বন্ধ করা সফল, আসল file এর flush
+        // ব্যর্থই হবে: সফল বললে handle বন্ধের pending-flush
+        // জমত না, app ফিরলেও সম্পাদনা queue তে যেত না।
+        let path = normalize_path(path);
+        if path == "/" || path == format!("/{}", self.file_name()) {
+            Ok(())
+        } else {
+            Err(VfsError::ReadOnly)
+        }
+    }
     fn state(&mut self) -> AppState {
         AppState::Locked
     }
@@ -824,6 +893,7 @@ mod tests {
                 path: "/a".into(),
                 offset: 0,
                 data: vec![1, 2, 3],
+                constrained: true,
             },
             Request::Create {
                 path: "/D".into(),
@@ -877,6 +947,28 @@ mod tests {
     }
 
     #[test]
+    fn known_owner_filters_other_users_pipes() {
+        let mine = pipe_name_for_sid("S-1-5-21-1001").unwrap();
+        let other = pipe_name_for_sid("S-1-5-21-1002").unwrap();
+        let names = vec![other.clone(), mine.clone()];
+        // Owner জানা: শুধু owner এরটা, অন্যেরটা আগে থাকলেও নয়।
+        assert_eq!(
+            owner_pipe_candidates(&names, Some("S-1-5-21-1001")),
+            vec![&mine]
+        );
+        // Owner এর pipe না থাকলে খালি, অন্যেরটায় fallback নয়।
+        assert!(
+            owner_pipe_candidates(std::slice::from_ref(&other), Some("S-1-5-21-1001")).is_empty()
+        );
+        // Owner অজানা: সব প্রার্থী।
+        assert_eq!(owner_pipe_candidates(&names, None).len(), 2);
+        // নষ্ট owner মান: আকার যাচাইয়ে বাতিল হয়ে অজানা ধরা
+        // হয় না, pipe নামই বানানো যায় না বলে সব প্রার্থী
+        // আসে, তাই caller কে stored SID আগে যাচাই করতে হয়।
+        assert!(pipe_name_for_sid("not-a-sid").is_none());
+    }
+
+    #[test]
     fn pipe_name_carries_owner_sid() {
         let name = pipe_name_for_sid("S-1-5-21-111-222-333-1001").unwrap();
         assert_eq!(pipe_sid_from_name(&name), Some("S-1-5-21-111-222-333-1001"));
@@ -895,6 +987,12 @@ mod tests {
         assert!(String::from_utf8(text).unwrap().contains("app চালু করুন"));
         assert_eq!(off.create("/x.txt", false), Err(VfsError::ReadOnly));
         assert_eq!(off.lookup("/nope.txt"), Err(VfsError::NotFound));
+        // App বন্ধ অবস্থায় আসল file এর flush সফল ভান নয়,
+        // notice file বন্ধ করা ঠিক আছে।
+        assert_eq!(off.flush("/note.txt"), Err(VfsError::ReadOnly));
+        assert_eq!(off.flush(&format!("/{}", entries[0].name)), Ok(()));
+        let mut locked = AppOffBackend { locked: true };
+        assert_eq!(locked.flush("/note.txt"), Err(VfsError::ReadOnly));
     }
 
     #[cfg(unix)]
@@ -1062,8 +1160,17 @@ mod tests {
                             Err(e) => Response::Error(e),
                         }
                     }
-                    Request::Write { path, offset, data } => {
-                        match backend.write(path, *offset, data) {
+                    Request::Write {
+                        path,
+                        offset,
+                        data,
+                        constrained,
+                    } => {
+                        match if *constrained {
+                            backend.write_constrained(path, *offset, data)
+                        } else {
+                            backend.write(path, *offset, data)
+                        } {
                             Ok(n) => Response::Written(n),
                             Err(e) => Response::Error(e),
                         }
@@ -1099,6 +1206,21 @@ mod tests {
 
         client.create("/Docs", true).unwrap();
         client.create("/Docs/note.txt", false).unwrap();
+        client.write("/Docs/note.txt", 0, b"hello").unwrap();
+        // Constrained (paging) write EOF পেরোলে কেটে যায়:
+        // offset 3 এ 10 byte দিলে 2 byte, file বাড়ে না।
+        assert_eq!(
+            client
+                .write_constrained("/Docs/note.txt", 3, b"0123456789")
+                .unwrap(),
+            2
+        );
+        assert_eq!(client.read("/Docs/note.txt", 0, 100).unwrap(), b"hel01");
+        assert_eq!(
+            client.write_constrained("/Docs/note.txt", 5, b"x").unwrap(),
+            0
+        );
+        assert_eq!(client.lookup("/Docs/note.txt").unwrap().size, 5);
         client.write("/Docs/note.txt", 0, b"hello").unwrap();
         assert_eq!(client.read("/Docs/note.txt", 0, 100).unwrap(), b"hello");
         let entries = client.readdir("/Docs").unwrap();
