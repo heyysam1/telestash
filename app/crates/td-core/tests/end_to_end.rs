@@ -173,7 +173,7 @@ impl Client {
         self.index
             .apply_journal(&env)
             .expect("local journal apply must succeed");
-        let blob = seal_journal_batch(&self.dmk, &[env]);
+        let blob = seal_journal_batch(&self.dmk, &DRIVE_ID, &[env]);
         channel.post_blob(blob);
     }
 
@@ -385,8 +385,8 @@ fn full_journey_setup_upload_wipe_recover_download() {
     let snapshot = choose_latest_valid_snapshot(&snapshot_blobs, &dmk).expect("snapshot");
     let mut index = snapshot.index;
     let mut later_records = Vec::new();
-    for blob in channel.blobs_with_magic(b"TDJRNL02") {
-        for env in open_journal_batch(&dmk, &blob).unwrap() {
+    for blob in channel.blobs_with_magic(b"TDJRNL03") {
+        for env in open_journal_batch(&dmk, &DRIVE_ID, &blob).unwrap() {
             if !index.journal_applied(&env.device_id, env.sequence) {
                 later_records.push(env);
             }
