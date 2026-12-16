@@ -583,11 +583,11 @@ begin
     { Per-user HKCU icon/autostart cleanup as the original
       user: the elevated uninstaller's HKCU may be a
       different admin's hive, and runasoriginaluser is not
-      valid in [UninstallRun]. ShellExecAsOriginalUser is.
+      valid in [UninstallRun]. ExecAsOriginalUser is.
       Runs after service stop/delete succeeded and before
       the HKLM key and files go, so an abort above leaves
       icon/autostart/service untouched. }
-    ShellExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
+    ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
       '--uninstall-cleanup=' + Letter, '', SW_HIDE,
       ewWaitUntilTerminated, ResultCode);
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
