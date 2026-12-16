@@ -116,7 +116,8 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; and a plain value entry here would overwrite on upgrade.)
 ; Uninstall deletes the whole key in CurUninstallStepChanged.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: users-modify; Flags: uninsdeletekey
-; Drive owner SID lives here (service writes it on first claim).
+; Drive owner SID lives here (installer pins the installing
+; user at setup; the service first-claim is only a fallback).
 ; No users-modify grant on purpose: default ACL means only
 ; SYSTEM/Administrators can change the owner, so another
 ; signed-in user cannot take over the drive by rewriting it.
@@ -264,6 +265,65 @@ begin
   end;
   if not Valid then
     RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
+end;
+
+{ A SID string is S- followed by digits and single dashes:
+  the same shape the service validates before trusting it. }
+function ValidSidString(const S: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if (Length(S) < 8) or (Length(S) > 184) then
+    Exit;
+  if Copy(S, 1, 4) <> 'S-1-' then
+    Exit;
+  if (S[Length(S)] = '-') or (Pos('--', S) > 0) then
+    Exit;
+  for I := 5 to Length(S) do
+    if not ((S[I] >= '0') and (S[I] <= '9') or (S[I] = '-')) then
+      Exit;
+  Result := True;
+end;
+
+{ Pin the drive owner to the user who ran Setup, before the
+  service starts: otherwise the first local user to run the
+  app claims ownership permanently and the real owner is
+  locked out on a shared PC. The app runs as the original
+  user and writes its own SID to a fresh file in Setup's
+  temp folder; this elevated script validates and stores
+  it. An existing valid owner is preserved on upgrade. If
+  pinning fails (for example Setup was elevated with a
+  different admin and the original user cannot write to
+  this temp folder), the service first-claim fallback
+  remains, exactly as before. }
+procedure PinDriveOwner;
+var
+  Existing: String;
+  SidFile: String;
+  Sid: AnsiString;
+  ResultCode: Integer;
+begin
+  if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStashService',
+      'OwnerSid', Existing) and ValidSidString(Trim(Existing)) then
+    Exit;
+  SidFile := ExpandConstant('{tmp}\owner-sid.txt');
+  DeleteFile(SidFile);
+  if ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
+      '--write-user-sid="' + SidFile + '"', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) and
+      LoadStringFromFile(SidFile, Sid) and
+      ValidSidString(Trim(String(Sid))) then
+  begin
+    if RegWriteStringValue(HKLM, 'SOFTWARE\TeleStashService',
+        'OwnerSid', Trim(String(Sid))) then
+      Log('Drive owner pinned to the installing user.')
+    else
+      Log('Drive owner pin failed: registry write refused.');
+  end
+  else
+    Log('Drive owner pin skipped; service first-claim remains.');
+  DeleteFile(SidFile);
 end;
 
 { ExecAndCaptureOutput (Inno Setup 6.4+) fills a TExecOutput
@@ -523,6 +583,7 @@ begin
       code reads DriveLetter: fill in defaults on a fresh
       install, preserve the user's values on upgrade. }
     EnsureDriveStateDefaults;
+    PinDriveOwner;
     InstallWinFsp;
     InstallService;
     { Icon/label: the app sets them in the user's HKCU when
