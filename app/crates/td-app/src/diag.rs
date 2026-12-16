@@ -134,6 +134,15 @@ pub fn sanitize(detail: &str) -> String {
     };
     let words: Vec<&str> = out.split_whitespace().collect();
     let mut result: Vec<String> = Vec::new();
+    // "password: hunter2", "passphrase river lantern ...",
+    // "username sami" জাতীয় label এর পরের মান নিজে থেকে
+    // token/extension নয় বলে আগের নিয়মে বেরিয়ে যেত।
+    // Label দেখলে পরের শব্দগুলো বাদ; passphrase/code এ
+    // বাকি সব, অন্য label এ একটা মান।
+    let mut secret_words_left = 0usize;
+    // ফাঁকওয়ালা path: "C:\\Users\\Sami\\My Documents\\x"
+    // এ slash ওয়ালা শব্দের পরের অংশগুলোও path এরই অংশ।
+    let mut path_words_left = 0usize;
     let mut i = 0;
     while i < words.len() {
         // ফাঁক দিয়ে লেখা phone/code: পরপর সংখ্যার দল মিলে
@@ -157,6 +166,107 @@ pub fn sanitize(detail: &str) -> String {
             }
         }
         let word = words[i];
+        let label = word
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | ':' | '=' | '!'))
+            .to_lowercase();
+        if secret_words_left > 0 {
+            // "password = hunter2" এ মাঝের চিহ্ন মান নয়:
+            // সেটা গুনলে আসল মান বেরিয়ে যেত।
+            if matches!(word, "=" | ":") {
+                result.push(word.to_string());
+                i += 1;
+                continue;
+            }
+            // Label এর পর extension ওয়ালা শব্দ এলে সেটা
+            // নামও হতে পারে ("password file.txt"): label
+            // শব্দটাও বাদ, নইলে নামের অংশ বেরিয়ে যেত।
+            if word.contains('.') {
+                if let Some(prev) = result.iter_mut().rev().find(|w| *w != "[redacted]") {
+                    *prev = "[redacted]".into();
+                }
+            }
+            result.push("[redacted]".into());
+            secret_words_left -= 1;
+            i += 1;
+            continue;
+        }
+        // ফাঁকওয়ালা path এর লেজ: stop-word (error/failed)
+        // folder এর নামও হতে পারে, সেখানে থামলে বাকি
+        // path বেরিয়ে যেত। শুধু একদম শেষ শব্দ হলে সেটা
+        // বাক্যের শেষ ধরে রাখা হয়।
+        if path_words_left > 0
+            && !(i + 1 == words.len()
+                && matches!(
+                    label.as_str(),
+                    "failed" | "failure" | "error" | "now" | "then" | "again" | "opened" | "closed"
+                ))
+        {
+            result.push("[redacted]".into());
+            path_words_left -= 1;
+            i += 1;
+            continue;
+        }
+        path_words_left = 0;
+        // "secret file.txt" জাতীয় নামে secret শুধু নামের
+        // শব্দ, label নয়: colon/equal ছাড়া ওই শব্দগুলো
+        // label ধরলে extension এর backtrack ভেঙে নামের
+        // আগের অংশ বেরিয়ে যেত। Passphrase/bearer জাতীয়
+        // শব্দ নামে আসে না, সেগুলো এমনিতেই label।
+        let labelled = word.ends_with(':') || word.ends_with('=');
+        match label.as_str() {
+            "passphrase" | "bearer" => {
+                secret_words_left = usize::MAX / 2;
+            }
+            "password" | "passwd" | "pwd" | "secret" | "token" | "api-key" | "api_key"
+            | "apikey" | "authorization" | "code" | "otp" | "pin"
+                if labelled =>
+            {
+                secret_words_left = usize::MAX / 2;
+            }
+            // Colon/equal ছাড়াও "password hunter2",
+            // "token abc123", "api_key abc123" label: পরের
+            // একটা মান বাদ। Secret/code জাতীয় শব্দ নামে
+            // আসে বলে সেগুলো এখানে নয়।
+            "password" | "passwd" | "pwd" | "token" | "api-key" | "api_key" | "apikey"
+            | "authorization" => {
+                secret_words_left = 1;
+            }
+            "username" | "user" | "phone" | "email" | "mail" => {
+                secret_words_left = 1;
+            }
+            _ => {}
+        }
+        // key=value আর key:value আকারে লেগে থাকা মানও
+        // বাদ ("password:hunter2", "username:sami")।
+        if let Some((key, _)) = word.split_once(['=', ':']) {
+            let key = key
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .to_lowercase();
+            if matches!(
+                key.as_str(),
+                "passphrase"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "secret"
+                    | "token"
+                    | "api-key"
+                    | "api_key"
+                    | "apikey"
+                    | "authorization"
+                    | "code"
+                    | "otp"
+                    | "pin"
+                    | "username"
+                    | "user"
+                    | "phone"
+                    | "email"
+            ) {
+                result.push("[redacted]".into());
+                i += 1;
+                continue;
+            }
+        }
         let digits = word.chars().filter(|c| is_digit(*c)).count();
         let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         let has_extension = trimmed.rsplit_once('.').is_some_and(|(name, ext)| {
@@ -321,6 +431,9 @@ pub fn sanitize(detail: &str) -> String {
                     idx -= 1;
                     back += 1;
                 }
+            }
+            if word.contains('/') || word.contains('\\') {
+                path_words_left = 32;
             }
             result.push("[redacted]".into());
         } else {
@@ -635,6 +748,49 @@ mod tests {
         assert!(!sanitize("code 123-45 failed").contains("123"));
         assert!(!sanitize("code ১২৩৪৫ failed").contains("১২৩৪৫"));
         assert!(sanitize("error 4040 failed").contains("4040"));
+        // Label এর পরের মান, key=value, ফাঁকওয়ালা path।
+        assert!(!sanitize("password: hunter2 failed").contains("hunter2"));
+        assert!(!sanitize("passphrase river lantern mango").contains("river"));
+        assert!(!sanitize("username sami failed").contains("sami"));
+        assert!(!sanitize("token=abc123 failed").contains("abc123"));
+        let cleaned = sanitize(r"open C:\Users\Sami\My Documents\secret failed");
+        assert!(!cleaned.contains("Documents"), "{cleaned}");
+        assert!(!cleaned.contains("secret"), "{cleaned}");
+        assert!(cleaned.contains("failed"), "{cleaned}");
+        // Label এর সব আকার: ফাঁক, সমান চিহ্ন, লেগে থাকা
+        // colon, api_key। একটাও মান বেরোবে না।
+        for text in [
+            "password hunter2 failed",
+            "password = hunter2 failed",
+            "password:hunter2 failed",
+            "token:abc123 failed",
+            "username:sami failed",
+            "api_key = abc123 failed",
+            "api_key abc123 failed",
+        ] {
+            let cleaned = sanitize(text);
+            assert!(!cleaned.contains("hunter2"), "{text} -> {cleaned}");
+            assert!(!cleaned.contains("abc123"), "{text} -> {cleaned}");
+            assert!(!cleaned.contains("sami"), "{text} -> {cleaned}");
+        }
+        // Path এর লেজে stop-word folder নাম হলেও বাকিটা
+        // বেরোবে না, লম্বা ফাঁকওয়ালা path ও নয়।
+        let cleaned = sanitize(r"open C:\Users\Sami\error folder\secret failed");
+        assert!(!cleaned.contains("folder"), "{cleaned}");
+        assert!(!cleaned.contains("secret"), "{cleaned}");
+        let cleaned =
+            sanitize(r"open C:\a\one two three four five six seven eight nine ten secret");
+        assert!(!cleaned.contains("ten"), "{cleaned}");
+        assert!(!cleaned.contains("secret"), "{cleaned}");
+    }
+
+    #[test]
+    fn add_admin_error_carries_no_username() {
+        // add_admin error এ username বসে না (telegram.rs), তাই
+        // log/report এ যাওয়া রূপেও কোনো নাম থাকে না।
+        let cleaned = sanitize("submit-error add-admin-post: ওই username পাওয়া যায়নি");
+        assert!(cleaned.contains("add-admin-post"), "{cleaned}");
+        assert!(cleaned.contains("username"), "{cleaned}");
     }
 
     #[test]

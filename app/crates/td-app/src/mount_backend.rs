@@ -21,9 +21,9 @@ use td_mount::ipc::{
     decode_request, encode_response, read_frame, write_frame, AppState, DriveBackend, Request,
     Response, MAX_FRAME, PROTOCOL_VERSION,
 };
-use td_mount::{Node, NodeKind, VfsError, ROOT_INO};
+use td_mount::{constrained_write_len, Node, NodeKind, VfsError, ROOT_INO};
 
-use crate::engine::{now_unix, sync_dir, ChannelTransport, Engine, EngineError};
+use crate::engine::{now_unix, sync_dir, CacheDownloadStep, ChannelTransport, Engine, EngineError};
 
 struct StagedFile {
     /// Staging file এর path, লেখা এখানেই জমে।
@@ -68,6 +68,10 @@ pub struct MountBackend<T: ChannelTransport> {
     /// পুরো index scan (O(n)) নয়। Index বদলালে journal
     /// counter/length বদলায়, তখন cache আবার বানানো হয়।
     child_cache: RefCell<Option<ChildCache>>,
+    /// Flush এ upload queue তে job গেলে মূল app কে জানানো,
+    /// যাতে upload worker তখনই ওঠে। না থাকলে job টা
+    /// পরের মিনিটের tick পর্যন্ত বসে থাকত।
+    on_flush_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn components(path: &str) -> Vec<String> {
@@ -133,7 +137,16 @@ impl<T: ChannelTransport> MountBackend<T> {
             ino_map: RefCell::new(HashMap::new()),
             next_ino: Cell::new(ROOT_INO + 1),
             child_cache: RefCell::new(None),
+            on_flush_enqueued: None,
         }
+    }
+
+    /// Flush queue তে job দিলে ডাকা হবে এমন callback বসানো
+    /// (মূল app এর upload worker জাগানো)। Callback backend
+    /// lock ধরা অবস্থায় চলে, তাই ওটা শুধু worker spawn
+    /// করবে, backend/engine lock এর জন্য অপেক্ষা নয়।
+    pub fn set_flush_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.on_flush_enqueued = Some(wake);
     }
 
     fn lock_engine(engine: &Arc<Mutex<Engine<T>>>) -> std::sync::MutexGuard<'_, Engine<T>> {
@@ -204,8 +217,11 @@ impl<T: ChannelTransport> MountBackend<T> {
     fn lock_ready_engine(
         engine: &Arc<Mutex<Engine<T>>>,
     ) -> Result<std::sync::MutexGuard<'_, Engine<T>>, VfsError> {
-        let engine = Self::lock_engine(engine);
+        let mut engine = Self::lock_engine(engine);
         if engine.is_unlocked() {
+            // FUSE পথও activity: শুধু Windows pipe handle এ
+            // stamp হলে Mac/Linux এ সক্রিয় ব্যবহারেও lock হতো।
+            engine.mount_activity_unix = now_unix();
             Ok(engine)
         } else {
             Err(VfsError::ReadOnly)
@@ -225,10 +241,54 @@ impl<T: ChannelTransport> MountBackend<T> {
         Self::lock_engine(&self.engine).mount_activity_unix = now_unix();
     }
 
-    /// Queue তে যাওয়া staged file এর হিসাব মেলানো: index এ
-    /// ঢুকে গেলে staged রূপ সরে যাবে (আসল file ই দেখা যাবে),
-    /// job ব্যর্থ/বাতিল হয়ে file না এলে staged আবার dirty,
-    /// পরের flush এ আবার queue তে যাবে, সম্পাদনা হারাবে না।
+    /// Cache download/hash যাচাই engine lock ছেড়ে: বড় file
+    /// নামার সময় UI আর অন্য engine কাজ আটকাবে না। Finish
+    /// এ lock/অনুমতি আবার যাচাই হয়, মাঝখানে lock হলে
+    /// plaintext cache বসে না।
+    fn download_cache(&self, id: FileId) -> Result<PathBuf, VfsError> {
+        let step = {
+            let mut engine = Self::lock_ready_engine(&self.engine)?;
+            engine
+                .prepare_cache_download(id, now_unix())
+                .map_err(|e| map_engine_error(&e))?
+        };
+        match step {
+            CacheDownloadStep::Ready(path) => Ok(path),
+            CacheDownloadStep::Work(work) => {
+                let (work, outcome) = work.execute();
+                let step = {
+                    let mut engine = Self::lock_engine(&self.engine);
+                    engine
+                        .finish_cache_download(work, outcome, now_unix())
+                        .map_err(|e| map_engine_error(&e))?
+                };
+                match step {
+                    CacheDownloadStep::Ready(path) => Ok(path),
+                    // Verify ব্যর্থের পর download ধাপটাই শেষ।
+                    CacheDownloadStep::Work(work) => {
+                        let (work, outcome) = work.execute();
+                        let mut engine = Self::lock_engine(&self.engine);
+                        match engine
+                            .finish_cache_download(work, outcome, now_unix())
+                            .map_err(|e| map_engine_error(&e))?
+                        {
+                            CacheDownloadStep::Ready(path) => Ok(path),
+                            CacheDownloadStep::Work(_) => Err(VfsError::Io),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queue তে যাওয়া staged file এর হিসাব মেলানো: finalize
+    /// হয়ে গেলে staged রূপ সরে যাবে (আসল file ই দেখা যাবে),
+    /// job ব্যর্থ/বাতিল হলে staged আবার dirty, পরের flush এ
+    /// আবার queue তে যাবে, সম্পাদনা হারাবে না। শুধু index এ
+    /// file_id থাকাই finalize নয়: replace (atomic save সহ)
+    /// এ গন্তব্যের id আগেই index এ থাকে, ওই দেখে staged
+    /// সরালে finalize এর আগেই নতুন content মুছে পুরনোটা
+    /// দেখাত, upload ব্যর্থ হলে সম্পাদনা ফেরার পথও থাকত না।
     /// Dirty staged (queue এর পর আবার লেখা) এখানে ছোঁয়া হয়
     /// না, flush নিজে সেটা সামলায়।
     fn prune_queued(&mut self) {
@@ -239,12 +299,27 @@ impl<T: ChannelTransport> MountBackend<T> {
         // একই নামে নতুন file বানালে finalize এ সংঘর্ষ হতো।
         // থাকলে নিচের হিসাব job বাতিল করে dirty করে দেয়,
         // read/write/flush পরিষ্কার error দেয়।
+        // Retain এ ফেলে দেওয়া entry র staging file ও মুছতে
+        // হবে: file টা বাইরে থেকে কাটা/বদলানো হলেও তাতে
+        // plaintext থেকে যেতে পারে, map থেকে সরলেই সেটা
+        // orphan হয়ে disk এ পড়ে থাকত (lock এর clear_staged
+        // ও map এর বাইরেরটা শুধু stage-* নামে খুঁজে পেত,
+        // কিন্তু তার আগ পর্যন্ত plaintext উন্মুক্ত)।
+        let mut dropped: Vec<PathBuf> = Vec::new();
         self.staged.retain(|_, staged| {
-            staged.dirty
+            let keep = staged.dirty
                 || staged.queued.is_some()
                 || std::fs::metadata(&staged.path).map(|m| m.len()).ok()
-                    == Some(staged.expected_len)
+                    == Some(staged.expected_len);
+            if !keep {
+                dropped.push(staged.path.clone());
+            }
+            keep
         });
+        for path in dropped {
+            let _ = std::fs::remove_file(&path);
+        }
+        sync_dir(&self.staging_dir);
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -263,9 +338,20 @@ impl<T: ChannelTransport> MountBackend<T> {
             if staged.dirty {
                 continue;
             }
-            if engine.index.files.contains_key(&file_id) {
+            let job_state = engine.queue.job(job_id).map(|j| j.state);
+            let pending = engine.pending_file_id(job_id).is_some();
+            // Finalize সত্যিই শেষ: সব part উঠে job Done,
+            // pending সরেছে (finalize ই সরায়; বাতিল হলে job
+            // Cancelled, ব্যর্থ হলে Failed আর pending থাকে),
+            // আর file index এ আছে। এর আগে staged সরানো নয়,
+            // replace এ index এর পুরনো রূপ দেখা যেত।
+            let finalized = !pending
+                && job_state == Some(td_core::queue::JobState::Done)
+                && engine.index.files.contains_key(&file_id);
+            if finalized {
                 if let Some(staged) = self.staged.remove(&key) {
                     let _ = std::fs::remove_file(&staged.path);
+                    sync_dir(&self.staging_dir);
                 }
             } else if !staged.path.exists() && engine.cancel_upload(job_id) {
                 // Queued staged এর staging file বাইরে থেকে
@@ -274,20 +360,19 @@ impl<T: ChannelTransport> MountBackend<T> {
                 // finalize এ সংঘর্ষ করত), staged dirty থাকে
                 // যাতে নামটা আটকে থাকে আর error পরিষ্কার হয়।
                 // বাতিল না হলে (finalize বাকি) queued ই থাকে,
-                // file index এ এলে ওপরের শাখা সরিয়ে দেবে।
+                // finalize শেষ হলে ওপরের শাখা সরিয়ে দেবে।
                 if let Some(staged) = self.staged.get_mut(&key) {
                     staged.queued = None;
                     staged.dirty = true;
                 }
-            } else if engine.pending_file_id(job_id).is_none()
-                || engine
-                    .queue
-                    .job(job_id)
-                    .is_some_and(|j| j.state == td_core::queue::JobState::Failed)
-            {
-                // Job শেষ অথচ file index এ নেই: pending সরিয়ে
-                // staged আবার dirty, নইলে file টা চিরদিন
-                // "উঠছে" বলে দেখাত কিন্তু কখনো উঠত না।
+            } else if job_state == Some(td_core::queue::JobState::Failed) || !pending {
+                // Job ব্যর্থ/বাতিল/নেই, কিংবা Done অথচ
+                // finalize বসেনি (index এ file নেই): pending
+                // সরিয়ে staged আবার dirty, নইলে file টা
+                // চিরদিন "উঠছে" বলে দেখাত কিন্তু কখনো উঠত
+                // না, replace হলে নতুন content ও হারাত। Done
+                // আর pending থাকলে finalize বাকি, queued ই
+                // থাকে।
                 engine.cancel_upload(job_id);
                 if let Some(staged) = self.staged.get_mut(&key) {
                     staged.queued = None;
@@ -408,6 +493,56 @@ impl<T: ChannelTransport> MountBackend<T> {
         }
     }
 
+    /// আসল লেখা, সাধারণ আর constrained (paging) দুটোই।
+    fn write_inner(
+        &mut self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        constrained: bool,
+    ) -> Result<u32, VfsError> {
+        self.ensure_ready()?;
+        self.prune_queued();
+        self.stage(path)?;
+        // Guard ধরে লেখা: ensure_ready র পর lock হয়ে গেলে
+        // staged plaintext এ লেখা চলবে না, লেখার মাঝেও lock
+        // ঢুকতে পারবে না।
+        let _engine = Self::lock_ready_engine(&self.engine)?;
+        let staged = self.staged.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
+        // Constrained (paging) write: এই lock এর ভিতরেই
+        // তখনকার মাপ ধরে কাটা, EOF পেরিয়ে file বাড়বে না।
+        // কাটা অংশ শূন্য হলে dirty ও নয়, flush এ অকারণ
+        // upload যাবে না।
+        let data =
+            &data[..constrained_write_len(offset, data.len(), staged.expected_len, constrained)];
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged.path)
+            .map_err(|_| VfsError::Io)?;
+        // আংশিক লেখা ব্যর্থ হলেও dirty: নইলে flush সফল বলে
+        // অর্ধেক বদল চুপচাপ হারাত।
+        staged.dirty = true;
+        let result = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(data));
+        match result {
+            Ok(()) => {
+                staged.expected_len = staged
+                    .expected_len
+                    .max(offset.saturating_add(data.len() as u64));
+                staged.write_failed = false;
+                Ok(data.len() as u32)
+            }
+            Err(_) => {
+                staged.write_failed = true;
+                Err(VfsError::Io)
+            }
+        }
+    }
+
     /// লেখার জন্য staging file তৈরি। আগের file হলে cache থেকে
     /// কপি আসে, যাতে মাঝখানে লিখলেও বাকি byte ঠিক থাকে।
     fn stage(&mut self, path: &str) -> Result<(), VfsError> {
@@ -434,23 +569,39 @@ impl<T: ChannelTransport> MountBackend<T> {
             if staged.dirty {
                 return Err(VfsError::Io);
             }
-            self.staged.remove(&staged_key(path));
+            // আবার stage করার আগে পুরনো staging file ও
+            // মোছা: map থেকে সরিয়ে file রেখে দিলে কাটা/
+            // বদলানো plaintext orphan হয়ে থাকত।
+            if let Some(old) = self.staged.remove(&staged_key(path)) {
+                let _ = std::fs::remove_file(&old.path);
+                // মোছা টেকসই: dir sync না হলে power loss এ
+                // plaintext entry ফিরে আসতে পারত।
+                sync_dir(&self.staging_dir);
+            }
         }
         let (parent, name) = parent_and_name(path)?;
         validate_name(&name).map_err(|_| VfsError::InvalidName)?;
         // Lock যাচাই এই guard এর ভিতরেই: ensure_ready র পর
         // lock হয়ে গেলে নতুন staged plaintext বানানো নয়।
-        let mut engine = Self::lock_ready_engine(&self.engine)?;
-        let folder = match self.resolve(&engine, &parent)? {
-            Resolved::Folder(id) => id,
-            Resolved::File(_) => return Err(VfsError::NotDirectory),
-        };
-        Self::authorize(&engine, DeviceAction::Modify, &folder)?;
-        let existing = match self.resolve(&engine, path) {
-            Ok(Resolved::File(id)) => Some(id),
-            Ok(Resolved::Folder(_)) => return Err(VfsError::IsDirectory),
-            Err(VfsError::NotFound) => None,
-            Err(e) => return Err(e),
+        // Resolve/অনুমতি engine lock এ, কিন্তু download আর
+        // copy lock ছেড়ে: বড় file stage করার সময় UI
+        // আটকাবে না। Insert এর আগে আবার যাচাই হয়, মাঝখানে
+        // lock/বদল হলে staging plaintext মুছে error।
+        let (folder, existing, existing_revision) = {
+            let engine = Self::lock_ready_engine(&self.engine)?;
+            let folder = match self.resolve(&engine, &parent)? {
+                Resolved::Folder(id) => id,
+                Resolved::File(_) => return Err(VfsError::NotDirectory),
+            };
+            Self::authorize(&engine, DeviceAction::Modify, &folder)?;
+            let existing = match self.resolve(&engine, path) {
+                Ok(Resolved::File(id)) => Some(id),
+                Ok(Resolved::Folder(_)) => return Err(VfsError::IsDirectory),
+                Err(VfsError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+            let revision = existing.and_then(|id| engine.index.files.get(&id).map(|f| f.revision));
+            (folder, existing, revision)
         };
         std::fs::create_dir_all(&self.staging_dir).map_err(|_| VfsError::Io)?;
         // create_new private অধিকারে (Unix 0600, Windows
@@ -481,14 +632,12 @@ impl<T: ChannelTransport> MountBackend<T> {
         let (staging_path, mut staging_file) = staging.ok_or(VfsError::Io)?;
         let staged_len = match existing {
             Some(id) => (|| -> Result<u64, VfsError> {
-                let cache = engine
-                    .download_to_cache(id, now_unix())
-                    .map_err(|_| VfsError::Io)?;
+                let cache = self.download_cache(id)?;
                 let cache_len = std::fs::metadata(&cache).map(|m| m.len()).ok();
                 let copied = std::fs::File::open(&cache)
                     .and_then(|mut src| io::copy(&mut src, &mut staging_file));
                 // সীমার চেয়ে বড় file cache এ পড়ে থাকবে না।
-                engine.release_cache_file(&cache);
+                Self::lock_engine(&self.engine).release_cache_file(&cache);
                 match (copied, cache_len) {
                     (Ok(copied), Some(len)) if copied == len => Ok(len),
                     _ => Err(VfsError::Io),
@@ -496,17 +645,59 @@ impl<T: ChannelTransport> MountBackend<T> {
             })(),
             None => Ok(0),
         };
+        // Data আগে fsync, তারপর dir sync: উল্টো হলে power
+        // loss এ entry থাকলেও data কাটা থাকতে পারত।
+        let sync_result = staging_file.sync_all();
         // Handle বন্ধ তবেই পরের write path দিয়ে খুলতে পারবে
         // (Windows এ share mode 0 ছিল)।
         drop(staging_file);
-        let expected_len = match staged_len {
-            Ok(len) => len,
-            Err(e) => {
-                // আংশিক plaintext staging পড়ে থাকবে না।
+        // নতুন staging entry টেকসই করা: power loss এ entry
+        // হারালে staged সম্পাদনার ভিত্তিটাই থাকত না।
+        sync_dir(&self.staging_dir);
+        let expected_len =
+            match staged_len.and_then(|len| sync_result.map(|()| len).map_err(|_| VfsError::Io)) {
+                Ok(len) => len,
+                Err(e) => {
+                    // আংশিক plaintext staging পড়ে থাকবে না।
+                    let _ = std::fs::remove_file(&staging_path);
+                    // মোছা টেকসই: dir sync না হলে power loss এ
+                    // plaintext entry ফিরে আসতে পারত।
+                    sync_dir(&self.staging_dir);
+                    return Err(e);
+                }
+            };
+        // Insert এর আগে শেষ যাচাই: মাঝখানে lock হলে বা
+        // আসল file বদলে/সরে গেলে এই staging রূপটা ভুল
+        // ভিত্তির ওপর দাঁড়াত, মুছে error।
+        {
+            let engine = match Self::lock_ready_engine(&self.engine) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staging_path);
+                    // মোছা টেকসই: dir sync না হলে power loss এ
+                    // plaintext entry ফিরে আসতে পারত।
+                    sync_dir(&self.staging_dir);
+                    return Err(e);
+                }
+            };
+            let still_valid = Self::authorize(&engine, DeviceAction::Modify, &folder).is_ok()
+                && match existing {
+                    Some(id) => engine.index.files.get(&id).is_some_and(|f| {
+                        !f.trashed
+                            && f.folder == folder
+                            && f.name == name
+                            && Some(f.revision) == existing_revision
+                    }),
+                    None => true,
+                };
+            if !still_valid {
                 let _ = std::fs::remove_file(&staging_path);
-                return Err(e);
+                // মোছা টেকসই: dir sync না হলে power loss এ
+                // plaintext entry ফিরে আসতে পারত।
+                sync_dir(&self.staging_dir);
+                return Err(VfsError::Io);
             }
-        };
+        }
         let ino = match existing {
             Some(id) => self.ino_for(&id),
             None => self.fresh_ino(),
@@ -654,54 +845,40 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             return read_range(&staged.path, offset, size);
         }
-        let mut engine = Self::lock_engine(&self.engine);
-        let id = match self.resolve(&engine, path)? {
-            Resolved::File(id) => id,
-            Resolved::Folder(_) => return Err(VfsError::IsDirectory),
+        // Resolve/অনুমতি lock এ, download lock ছেড়ে, পড়ার
+        // আগে আবার যাচাই: বড় file নামার সময় UI আটকাবে
+        // না, মাঝখানে lock হলে plaintext ফেরত যাবে না।
+        let (id, folder) = {
+            let engine = Self::lock_ready_engine(&self.engine)?;
+            let id = match self.resolve(&engine, path)? {
+                Resolved::File(id) => id,
+                Resolved::Folder(_) => return Err(VfsError::IsDirectory),
+            };
+            let folder = engine
+                .index
+                .files
+                .get(&id)
+                .map(|file| file.folder)
+                .ok_or(VfsError::NotFound)?;
+            Self::authorize(&engine, DeviceAction::View, &folder)?;
+            (id, folder)
         };
-        if let Some(file) = engine.index.files.get(&id) {
-            Self::authorize(&engine, DeviceAction::View, &file.folder)?;
+        let cache = self.download_cache(id)?;
+        {
+            let engine = Self::lock_ready_engine(&self.engine)?;
+            Self::authorize(&engine, DeviceAction::Download, &folder)?;
         }
-        let cache = engine
-            .download_to_cache(id, now_unix())
-            .map_err(|_| VfsError::Io)?;
         let data = read_range(&cache, offset, size);
-        engine.release_cache_file(&cache);
+        Self::lock_engine(&self.engine).release_cache_file(&cache);
         data
     }
 
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        self.ensure_ready()?;
-        self.prune_queued();
-        self.stage(path)?;
-        // Guard ধরে লেখা: ensure_ready র পর lock হয়ে গেলে
-        // staged plaintext এ লেখা চলবে না, লেখার মাঝেও lock
-        // ঢুকতে পারবে না।
-        let _engine = Self::lock_ready_engine(&self.engine)?;
-        let staged = self.staged.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staged.path)
-            .map_err(|_| VfsError::Io)?;
-        // আংশিক লেখা ব্যর্থ হলেও dirty: নইলে flush সফল বলে
-        // অর্ধেক বদল চুপচাপ হারাত।
-        staged.dirty = true;
-        let result = file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| file.write_all(data));
-        match result {
-            Ok(()) => {
-                staged.expected_len = staged
-                    .expected_len
-                    .max(offset.saturating_add(data.len() as u64));
-                staged.write_failed = false;
-                Ok(data.len() as u32)
-            }
-            Err(_) => {
-                staged.write_failed = true;
-                Err(VfsError::Io)
-            }
-        }
+        self.write_inner(path, offset, data, false)
+    }
+
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, offset, data, true)
     }
 
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
@@ -814,6 +991,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             if let Some(staged) = self.staged.remove(&staged_key(path)) {
                 let _ = std::fs::remove_file(&staged.path);
+                // মোছা টেকসই: dir sync না হলে power loss এ
+                // plaintext entry ফিরে আসতে পারত।
+                sync_dir(&self.staging_dir);
             }
             return Ok(());
         }
@@ -995,19 +1175,30 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     staged.dirty = true;
                 }
             }
-            if replace {
-                if let Ok(Resolved::File(id)) = destination {
-                    // Atomic save: আগেরটা trash এ, নতুনটা তার
-                    // জায়গায় flush হয়ে উঠবে।
-                    engine
-                        .trash_file(id, now_unix())
-                        .map_err(|e| map_engine_error(&e))?;
+            // Atomic save: temp file টা গন্তব্য file এরই নতুন
+            // version, আলাদা file নয়। আগেরটা trash করে
+            // নতুন id বানালে পুরনো version history গন্তব্য
+            // থেকে বিচ্ছিন্ন হয়ে যেত (trash এর ভিতরে আলাদা
+            // file), আর flush এর আগেই lock/crash হলে আসল
+            // file টা trash এ চলে গিয়ে নামটা হারাত। তাই
+            // গন্তব্যের id টাই staged এর existing হয়, flush
+            // এ replace upload হয়ে version ইতিহাস একই file
+            // এই থাকে, flush না হলে আসলটা অক্ষত থাকে।
+            let replaced_existing = if replace {
+                match destination {
+                    Ok(Resolved::File(id)) => Some(id),
+                    _ => None,
                 }
-            }
+            } else {
+                None
+            };
             // Guard ধরে staged সরানো: মাঝপথে lock ঢুকবে না।
             if destination_staged {
                 if let Some(old) = self.staged.remove(&staged_key(to)) {
                     let _ = std::fs::remove_file(&old.path);
+                    // মোছা টেকসই: dir sync না হলে power loss এ
+                    // plaintext entry ফিরে আসতে পারত।
+                    sync_dir(&self.staging_dir);
                 }
             }
             let mut staged = self
@@ -1016,6 +1207,13 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 .ok_or(VfsError::NotFound)?;
             staged.folder = folder;
             staged.name = to_name;
+            if replaced_existing.is_some() {
+                staged.existing = replaced_existing;
+                // Replace টা flush এ যেতেই হবে: queued বাতিলে
+                // dirty হয়েই থাকে, তবু clean থাকলে flush
+                // কিছু না করে পুরনো content ই রেখে দিত।
+                staged.dirty = true;
+            }
             self.staged.insert(staged_key(to), staged);
             return Ok(());
         }
@@ -1203,6 +1401,9 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
         if let Some(old) = self.staged.remove(&staged_key(to)) {
             let _ = std::fs::remove_file(&old.path);
+            // মোছা টেকসই: dir sync না হলে power loss এ
+            // plaintext entry ফিরে আসতে পারত।
+            sync_dir(&self.staging_dir);
         }
         // Staged key নতুন path এ: file নিজে, আর folder হলে
         // তার ভিতরের সব staged file এর path prefix।
@@ -1273,38 +1474,59 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             staged.name.clone(),
             staged.queued,
         );
-        let mut engine = Self::lock_ready_engine(&self.engine)?;
-        Self::authorize(&engine, DeviceAction::Upload, &folder)?;
-        // Queue তে যাওয়ার পর আবার লেখা হয়েছে: আগের job বাতিল
-        // করে নতুন content queue তে যাবে। বাতিল না হলে (সব part
-        // উঠে finalize বাকি) index এ file এলে সেটার replace
-        // হিসেবে যাবে, নইলে এই flush ব্যর্থ, staged dirty থাকে।
-        if let Some((job_id, file_id)) = queued {
-            if !engine.cancel_upload(job_id) {
-                if engine.index.files.contains_key(&file_id) {
-                    existing = Some(file_id);
-                } else {
-                    return Err(VfsError::Io);
+        // Hash আর encrypt engine lock ছেড়ে: বড় file flush
+        // এ UI/mount আটকাবে না। Prepare/check/finish lock
+        // এ, finish এ lock/অনুমতি/গন্তব্য আবার যাচাই হয়।
+        let result = (|| -> Result<u64, EngineError> {
+            let prepared = {
+                let mut engine = Self::lock_ready_engine(&self.engine)
+                    .map_err(|_| EngineError::Locked("locked".into()))?;
+                Self::authorize(&engine, DeviceAction::Upload, &folder)
+                    .map_err(|_| EngineError::Locked("locked".into()))?;
+                // Queue তে যাওয়ার পর আবার লেখা হয়েছে: আগের
+                // job বাতিল করে নতুন content queue তে যাবে।
+                // বাতিল না হলে (সব part উঠে finalize বাকি)
+                // index এ file এলে সেটার replace হিসেবে
+                // যাবে, নইলে এই flush ব্যর্থ, staged dirty
+                // থাকে।
+                if let Some((job_id, file_id)) = queued {
+                    if !engine.cancel_upload(job_id) {
+                        if engine.index.files.contains_key(&file_id) {
+                            existing = Some(file_id);
+                        } else {
+                            return Err(EngineError::State("finalize বাকি".into()));
+                        }
+                    }
                 }
+                match existing {
+                    Some(id) => {
+                        engine.prepare_enqueue_replace_upload_file(id, &staging_path, now_unix())?
+                    }
+                    None => engine.prepare_enqueue_upload_file_as(
+                        folder,
+                        &staging_path,
+                        &name,
+                        now_unix(),
+                    )?,
+                }
+            };
+            let known = prepared.hash_source()?;
+            {
+                let engine = Self::lock_engine(&self.engine);
+                engine.check_prepared_enqueue(&prepared, known, now_unix())?;
             }
-        }
-        let result = match existing {
-            Some(id) => engine.enqueue_replace_upload_file(id, &staging_path, now_unix()),
-            None => {
-                // নাম staged হিসাব থেকে, rename হয়ে থাকলে
-                // সেটাই ঠিক নাম। Staging file আসল নামে কপি
-                // করা হয় না, একই নামের অন্য file মুছে যেত।
-                engine.enqueue_upload_file_as(folder, &staging_path, &name, now_unix())
-            }
-        };
+            let spool = prepared.execute()?;
+            let mut engine = Self::lock_engine(&self.engine);
+            engine.finish_enqueue(spool, now_unix())
+        })();
         match result {
             Ok(job_id) => {
                 // Staged রূপটা থেকে যাবে যতক্ষণ file index এ না
                 // ঢোকে: upload শেষ হওয়ার আগেই সরিয়ে দিলে file
                 // mount থেকে উধাও দেখাত, flush এর পরের lookup ও
                 // ব্যর্থ হতো। Prune সেটা পরে সরায়।
-                let file_id = existing.or_else(|| engine.pending_file_id(job_id));
-                drop(engine);
+                let file_id =
+                    existing.or_else(|| Self::lock_engine(&self.engine).pending_file_id(job_id));
                 match file_id {
                     Some(file_id) => {
                         if let Some(staged) = self.staged.get_mut(&staged_key(path)) {
@@ -1318,17 +1540,27 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     None => {
                         if let Some(staged) = self.staged.remove(&staged_key(path)) {
                             let _ = std::fs::remove_file(&staged.path);
+                            // মোছা টেকসই: dir sync না হলে power loss এ
+                            // plaintext entry ফিরে আসতে পারত।
+                            sync_dir(&self.staging_dir);
                         }
                     }
+                }
+                // Job queue তে গেছে: upload worker এখনই
+                // জাগুক, মিনিটের tick এর অপেক্ষা নয়।
+                if let Some(wake) = &self.on_flush_enqueued {
+                    wake();
                 }
                 Ok(())
             }
             // Replace এ content হুবহু আগেরটাই হলে ওঠার কিছু
             // নেই, সেটা সফলই, staged ফেলা নিরাপদ।
             Err(EngineError::Unchanged(_)) => {
-                drop(engine);
                 if let Some(staged) = self.staged.remove(&staged_key(path)) {
                     let _ = std::fs::remove_file(&staged.path);
+                    // মোছা টেকসই: dir sync না হলে power loss এ
+                    // plaintext entry ফিরে আসতে পারত।
+                    sync_dir(&self.staging_dir);
                 }
                 Ok(())
             }
@@ -1445,9 +1677,16 @@ fn handle<T: ChannelTransport>(backend: &mut MountBackend<T>, req: &Request) -> 
             Request::Read { path, offset, size } => {
                 Response::Data(backend.read(path, *offset, *size)?)
             }
-            Request::Write { path, offset, data } => {
-                Response::Written(backend.write(path, *offset, data)?)
-            }
+            Request::Write {
+                path,
+                offset,
+                data,
+                constrained,
+            } => Response::Written(if *constrained {
+                backend.write_constrained(path, *offset, data)?
+            } else {
+                backend.write(path, *offset, data)?
+            }),
             Request::Create { path, directory } => {
                 Response::Node(backend.create(path, *directory)?)
             }
@@ -1499,13 +1738,15 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
             // Pipe নামে এই user এর SID: অন্য user এর app এর
             // pipe আলাদা, service নামের SID এর সাথে server
             // process এর আসল SID মিলিয়ে তবেই জুড়বে।
-            let Some(pipe_name) =
-                current_user_sid().and_then(|sid| td_mount::ipc::pipe_name_for_sid(&sid))
-            else {
+            let Some(sid) = current_user_sid() else {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             };
-            match accept_pipe(first, &pipe_name) {
+            let Some(pipe_name) = td_mount::ipc::pipe_name_for_sid(&sid) else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            };
+            match accept_pipe(first, &pipe_name, &sid) {
                 Ok(mut stream) => {
                     first = false;
                     let backend = backend.clone();
@@ -1574,7 +1815,7 @@ fn current_user_sid() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn accept_pipe(first: bool, pipe_name: &str) -> io::Result<std::fs::File> {
+fn accept_pipe(first: bool, pipe_name: &str, owner_sid: &str) -> io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
@@ -1591,8 +1832,18 @@ fn accept_pipe(first: bool, pipe_name: &str) -> io::Result<std::fs::File> {
 
     let name: Vec<u16> = format!("{pipe_name}\0").encode_utf16().collect();
     // D:P = protected DACL, SY = LocalSystem (service),
-    // OW = owner (এই user)। দুজনকেই full access।
-    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)\0".encode_utf16().collect();
+    // আর চলমান user এর নিজের SID। OW নয়: elevated
+    // অবস্থায় pipe বানালে owner Administrators হয়ে আসল
+    // user বাদ পড়ত, আবার admin group অকারণে ঢুকত।
+    if !owner_sid.starts_with("S-") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pipe owner SID পাওয়া যায়নি",
+        ));
+    }
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner_sid})\0")
+        .encode_utf16()
+        .collect();
     unsafe {
         let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
         let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1780,9 +2031,10 @@ pub fn mount_folder<T: ChannelTransport + Send + 'static>(
         #[cfg(target_os = "macos")]
         {
             format!(
-                "Tele Stash folder mount হয়নি: {e}। macFUSE install করে \
-                 System Settings > General > Login Items & Extensions > \
-                 File System Extensions এ macFUSE চালু করে আবার চেষ্টা করুন।"
+                "Tele Stash folder mount হয়নি: {e}। macOS 26 বা পরের \
+                 version এ macFUSE install করে System Settings > General > \
+                 Login Items & Extensions > File System Extensions এ \
+                 macFUSE চালু করে আবার চেষ্টা করুন।"
             )
         }
         #[cfg(not(target_os = "macos"))]
@@ -1808,6 +2060,33 @@ mod tests {
         channels: Vec<ChannelRef>,
         next_message: i64,
         messages: Vec<(i64, i64, String, Vec<u8>)>,
+        /// Download আটকে রাখার gate: বড় transfer এর সময়
+        /// engine lock মুক্ত থাকে কিনা পরীক্ষায়।
+        download_gate: Option<std::sync::Arc<DownloadGate>>,
+        fail_uploads: bool,
+    }
+
+    #[derive(Default)]
+    struct DownloadGate {
+        started: std::sync::atomic::AtomicBool,
+        released: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl DownloadGate {
+        fn wait(&self) {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (lock, cvar) = &self.released;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        fn release(&self) {
+            let (lock, cvar) = &self.released;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
     }
 
     impl FakeTransport {
@@ -1850,6 +2129,9 @@ mod tests {
             bytes: &[u8],
             caption: &str,
         ) -> Result<i64> {
+            if self.fail_uploads {
+                return Err(EngineError::Transport("network নেই".into()));
+            }
             Ok(self.post(channel_id, caption.to_string(), bytes.to_vec()))
         }
         fn download_part(&mut self, channel_id: i64, message_id: i64) -> Result<Vec<u8>> {
@@ -1858,6 +2140,29 @@ mod tests {
                 .find(|(c, id, _, _)| *c == channel_id && *id == message_id)
                 .map(|(_, _, _, bytes)| bytes.clone())
                 .ok_or_else(|| EngineError::Transport("message নেই".into()))
+        }
+        fn upload_part_file(
+            &mut self,
+            channel_id: i64,
+            name: &str,
+            path: &std::path::Path,
+            caption: &str,
+        ) -> Result<i64> {
+            let bytes = std::fs::read(path)?;
+            self.upload_part(channel_id, name, &bytes, caption)
+        }
+        fn download_part_to_writer(
+            &mut self,
+            channel_id: i64,
+            message_id: i64,
+            writer: &mut dyn std::io::Write,
+        ) -> Result<u64> {
+            if let Some(gate) = &self.download_gate {
+                gate.wait();
+            }
+            let bytes = self.download_part(channel_id, message_id)?;
+            writer.write_all(&bytes)?;
+            Ok(bytes.len() as u64)
         }
         fn post_record(&mut self, channel_id: i64, kind: &str, bytes: &[u8]) -> Result<i64> {
             Ok(self.post(
@@ -1873,6 +2178,7 @@ mod tests {
                 .filter(|(c, _, _, _)| *c == channel_id)
                 .map(|(_, id, caption, bytes)| ScannedMessage {
                     message_id: *id,
+                    date_unix: 0,
                     caption: caption.clone(),
                     document: if caption.starts_with(RECORD_CAPTION_PREFIX) {
                         Some(bytes.clone())
@@ -1963,17 +2269,47 @@ mod tests {
         assert_eq!(backend.readdir("/").unwrap().len(), 1);
 
         // Atomic save: temp file লিখে আসলটার ওপর rename
-        // replace, flush এ নতুন content উঠবে, পুরনোটা trash এ।
+        // replace, flush এ নতুন content একই file এর নতুন
+        // version হয়ে উঠবে, পুরনো version ইতিহাস একই
+        // file এই থাকবে, আসলটা trash এ যাবে না।
         backend.create("/doc.txt", false).unwrap();
         backend.write("/doc.txt", 0, b"old").unwrap();
         backend.flush("/doc.txt").unwrap();
         engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        let doc_id = engine
+            .lock()
+            .unwrap()
+            .index
+            .files
+            .values()
+            .find(|f| f.name == "doc.txt")
+            .unwrap()
+            .id;
         backend.create("/.doc.txt.tmp", false).unwrap();
         backend.write("/.doc.txt.tmp", 0, b"new content").unwrap();
         backend.rename("/.doc.txt.tmp", "/doc.txt", true).unwrap();
+        // Flush এর আগেই আসল file trash এ যায়নি।
+        assert!(!engine.lock().unwrap().index.files[&doc_id].trashed);
         backend.flush("/doc.txt").unwrap();
         engine.lock().unwrap().run_queue(now_unix()).unwrap();
         assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"new content");
+        {
+            let engine = engine.lock().unwrap();
+            let doc = &engine.index.files[&doc_id];
+            assert!(!doc.trashed);
+            assert_eq!(doc.revision, 2);
+            let versions = engine.versions.versions_of(&doc_id);
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions[0].manifest.total_plaintext_len, 3);
+            assert!(
+                !engine
+                    .index
+                    .files
+                    .values()
+                    .any(|f| f.name == "doc.txt" && f.trashed),
+                "atomic save এ পুরনো file trash এ গেছে"
+            );
+        }
         assert_eq!(backend.readdir("/").unwrap().len(), 2);
         // শুধু case বদল rename file trash করবে না।
         backend.rename("/doc.txt", "/DOC.txt", false).unwrap();
@@ -2100,6 +2436,186 @@ mod tests {
         assert_eq!(resp, Response::Error(VfsError::ReadOnly));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prune_queued_deletes_dropped_staged_plaintext() {
+        // Clean, queue তে নেই, অথচ staging file কাটা/বদলানো:
+        // prune entry ফেলে দিলে file টাও মুছতে হবে, নইলে
+        // plaintext orphan হয়ে disk এ থেকে যেত।
+        let dir = std::env::temp_dir().join(format!("td-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged_path = dir.join("stage-orphan");
+        std::fs::write(&staged_path, b"secret plaintext").unwrap();
+        let engine = Arc::new(Mutex::new(Engine::new(
+            FakeTransport::default(),
+            Settings::default(),
+        )));
+        let mut backend = MountBackend::new(engine, dir.clone());
+        backend.staged.insert(
+            staged_key("/note.txt"),
+            StagedFile {
+                path: staged_path.clone(),
+                folder: ROOT_FOLDER_ID,
+                name: "note.txt".into(),
+                existing: None,
+                dirty: false,
+                expected_len: 999,
+                write_failed: false,
+                queued: None,
+                ino: 42,
+            },
+        );
+        backend.prune_queued();
+        assert!(backend.staged.is_empty());
+        assert!(!staged_path.exists(), "staged plaintext orphan থেকে গেছে");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_staged_survives_until_finalize_and_recovers_on_failure() {
+        // Regression: atomic-save replace এ staged entry
+        // গন্তব্যের id নেয়, যেটা আগেই index এ আছে। Prune
+        // শুধু index দেখে staged সরালে flush এর পর, queue
+        // না চালিয়েই read এ পুরনো content ফিরত, আর upload
+        // ব্যর্থ হলে নতুন content ফেরার পথ থাকত না।
+        let dir = std::env::temp_dir().join(format!(
+            "td-atomic-replace-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let mut backend = MountBackend::new(engine.clone(), dir.join("staging"));
+
+        backend.create("/doc.txt", false).unwrap();
+        backend.write("/doc.txt", 0, b"old").unwrap();
+        backend.flush("/doc.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"old");
+
+        // Atomic save: temp লিখে replace rename, তারপর flush।
+        backend.create("/.doc.txt.tmp", false).unwrap();
+        backend.write("/.doc.txt.tmp", 0, b"new content").unwrap();
+        backend.rename("/.doc.txt.tmp", "/doc.txt", true).unwrap();
+        backend.flush("/doc.txt").unwrap();
+        // Queue না চালিয়ে read/lookup: staged নতুন content ই
+        // দেখা যাবে, index এর পুরনো রূপ নয়, staged ও থাকবে।
+        assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"new content");
+        assert_eq!(backend.lookup("/doc.txt").unwrap().size, 11);
+        assert!(backend.staged.contains_key(&staged_key("/doc.txt")));
+
+        // Upload বারবার ব্যর্থ হয়ে job Failed: staged dirty
+        // হয়ে ফিরবে, নতুন content তখনো পড়া যাবে।
+        engine.lock().unwrap().transport().fail_uploads = true;
+        let mut now = now_unix();
+        for _ in 0..16 {
+            now += 100_000;
+            engine.lock().unwrap().run_queue(now).unwrap();
+        }
+        assert!(engine
+            .lock()
+            .unwrap()
+            .queue
+            .jobs
+            .iter()
+            .any(|j| j.state == td_core::queue::JobState::Failed));
+        assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"new content");
+        assert!(backend
+            .staged
+            .get(&staged_key("/doc.txt"))
+            .is_some_and(|s| s.dirty && s.queued.is_none()));
+
+        // Network ফিরলে আবার flush এ উঠবে, একই file এর
+        // নতুন version হয়ে, staged তখন সরে যাবে।
+        engine.lock().unwrap().transport().fail_uploads = false;
+        backend.flush("/doc.txt").unwrap();
+        assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"new content");
+        engine.lock().unwrap().run_queue(now + 100_000).unwrap();
+        assert_eq!(backend.read("/doc.txt", 0, 100).unwrap(), b"new content");
+        assert!(!backend.staged.contains_key(&staged_key("/doc.txt")));
+        let engine = engine.lock().unwrap();
+        let doc = engine
+            .index
+            .files
+            .values()
+            .find(|f| f.name == "doc.txt")
+            .unwrap();
+        assert_eq!(doc.revision, 2);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_download_does_not_hold_engine_lock() {
+        // Download আটকে থাকা অবস্থায় engine lock মুক্ত:
+        // UI action চলবে, বড় transfer এ window আটকাবে না।
+        let dir = std::env::temp_dir().join(format!("td-dl-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let backend = Arc::new(Mutex::new(MountBackend::new(
+            engine.clone(),
+            dir.join("staging"),
+        )));
+        {
+            let mut backend = backend.lock().unwrap();
+            backend.create("/big.txt", false).unwrap();
+            backend.write("/big.txt", 0, b"big content here").unwrap();
+            backend.flush("/big.txt").unwrap();
+        }
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        engine.lock().unwrap().clear_cache().unwrap();
+        let gate = std::sync::Arc::new(DownloadGate::default());
+        engine.lock().unwrap().transport().download_gate = Some(gate.clone());
+        let reader_backend = backend.clone();
+        let reader =
+            std::thread::spawn(move || reader_backend.lock().unwrap().read("/big.txt", 0, 100));
+        // Download শুরু হওয়া পর্যন্ত অপেক্ষা, তারপর engine
+        // lock নেওয়া যাচ্ছে কিনা দেখা।
+        for _ in 0..3000 {
+            if gate.started.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let started = gate.started.load(std::sync::atomic::Ordering::SeqCst);
+        let lock_free = match engine.try_lock() {
+            Ok(mut engine) => {
+                engine.settings.dark = !engine.settings.dark;
+                true
+            }
+            Err(_) => false,
+        };
+        // Assert এর আগেই gate ছাড়া: ব্যর্থ হলেও reader
+        // thread আটকে থেকে পুরো suite ঝুলবে না।
+        gate.release();
+        let read = reader.join().unwrap();
+        assert!(started, "download gate এ পৌঁছায়নি");
+        assert!(lock_free, "download এর সময় engine lock ধরা আছে, UI আটকাবে");
+        assert_eq!(read.unwrap(), b"big content here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mount_view_and_staged_permissions_enforced() {
         let dir = std::env::temp_dir().join(format!("td-mount-perm-{}", std::process::id()));
@@ -2249,5 +2765,56 @@ mod tests {
             PathBuf::from("/tmp/TeleStash-sami")
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn flush_wakes_worker_and_constrained_write_keeps_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "td-mount-wake-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let mut backend = MountBackend::new(engine.clone(), dir.join("staging"));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        backend.set_flush_wake(Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        backend.create("/note.txt", false).unwrap();
+        backend.write("/note.txt", 0, b"hello").unwrap();
+        // Flush queue তে job দিলেই wake, tick এর অপেক্ষা নয়।
+        backend.flush("/note.txt").unwrap();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Dirty নয় এমন flush এ wake নয়, job ও নয়।
+        backend.flush("/note.txt").unwrap();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+
+        // Constrained (paging) write EOF পেরিয়ে file বাড়ায়
+        // না, বাড়তি অংশ কেটে ছোট written ফেরে।
+        assert_eq!(
+            backend
+                .write_constrained("/note.txt", 3, b"0123456789")
+                .unwrap(),
+            2
+        );
+        assert_eq!(backend.lookup("/note.txt").unwrap().size, 5);
+        assert_eq!(backend.read("/note.txt", 0, 100).unwrap(), b"hel01");
+        assert_eq!(backend.write_constrained("/note.txt", 5, b"x").unwrap(), 0);
+        assert_eq!(backend.lookup("/note.txt").unwrap().size, 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,8 +23,8 @@
 //! channel বানানো raw TL function দিয়ে করা হয়েছে, grammers এর
 //! সহজ function এ channel বানানো নেই। Admin অধিকার বসানোর
 //! builder আছে, কিন্তু post-only admin সত্যিই delete আটকায় কিনা
-//! আর flood আচরণ কেমন, তা পরীক্ষায় দেখতে হবে। BUILD.md তে
-//! তালিকা আছে।
+//! আর flood আচরণ কেমন, তা আসল account এর পরীক্ষায়
+//! দেখতে হবে।
 
 use std::io::Cursor;
 use std::num::NonZeroU32;
@@ -360,7 +360,11 @@ pub enum AdminPreset {
 }
 
 pub struct TelegramAdapter {
-    client: Client,
+    /// Shutdown এ wrap এর আগে ফেলা হয়: Client session এর
+    /// Arc ধরে রাখে, sqlite handle খোলা থাকলে Windows এ
+    /// plaintext session/WAL মোছা sharing violation এ
+    /// ব্যর্থ হতো, DPAPI মোড়ানো থাকলেও plaintext থেকে যেত।
+    client: Option<Client>,
     pool_task: JoinHandle<()>,
     /// HTTP proxy র জন্য বসানো স্থানীয় tunnel, থাকলে।
     proxy_task: Option<JoinHandle<()>>,
@@ -686,8 +690,16 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
         let _ = f.sync_all();
     }
     std::fs::remove_file(session_path)?;
-    let _ = std::fs::remove_file(session_sidecar_path(session_path, "-wal"));
-    let _ = std::fs::remove_file(session_sidecar_path(session_path, "-shm"));
+    // WAL এও auth key থাকতে পারে: মোছা ব্যর্থ হলে চুপচাপ
+    // সফল বলা নয়, error ফেরে যাতে caller জানে plaintext
+    // রয়ে গেছে। Wrapped copy authoritative, পরের connect
+    // এ unwrap আবার বসিয়ে দেবে।
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = session_sidecar_path(session_path, suffix);
+        if sidecar.exists() {
+            std::fs::remove_file(&sidecar)?;
+        }
+    }
     Ok(())
 }
 
@@ -870,7 +882,7 @@ impl TelegramAdapter {
         // update গুলো জমবে না।
         drop(pool.updates);
         Ok(Self {
-            client,
+            client: Some(client),
             pool_task,
             proxy_task,
             config,
@@ -878,10 +890,17 @@ impl TelegramAdapter {
         })
     }
 
+    fn client(&self) -> &Client {
+        self.client
+            .as_ref()
+            .expect("shutdown এর পর adapter আবার ব্যবহার নয়")
+    }
+
     /// Connection বন্ধ করা। Session file থেকে যায়, পরেরবার
     /// login ছাড়াই ঢোকা যাবে যদি session বৈধ থাকে।
-    pub async fn disconnect(self) {
-        self.client.disconnect();
+    pub async fn disconnect(mut self) {
+        self.client().disconnect();
+        drop(self.client.take());
         self.pool_task.abort();
         if let Some(task) = self.proxy_task {
             task.abort();
@@ -892,7 +911,7 @@ impl TelegramAdapter {
     /// অপেক্ষা (sqlite handle ছাড়বে), তারপর Windows এ
     /// session file DPAPI মোড়ানো (H5)।
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.client.disconnect();
+        self.client().disconnect();
         self.pool_task.abort();
         // Task আটকে থাকলে shutdown অনির্দিষ্টকাল ঝুলবে না:
         // 10 second পর ছেড়ে দেওয়া, process এমনিতেই বন্ধ হচ্ছে।
@@ -916,6 +935,14 @@ impl TelegramAdapter {
                 "session এখনো বন্ধ হয়নি, মোড়ানো ছাড়াই রাখা হলো".into(),
             ));
         }
+        // Wrap এর আগে Client ফেলা: ওটা session এর Arc ধরে
+        // রাখে, sqlite handle খোলা থাকলে Windows এ
+        // plaintext session/WAL delete sharing violation এ
+        // ব্যর্থ হয় (FILE_SHARE_DELETE নেই), .dpapi তৈরি
+        // হলেও plaintext auth key disk এ থেকে যেত। Pool
+        // task ওপরে await করে শেষ, তার session clone ও
+        // ছাড়া পেয়েছে।
+        drop(self.client.take());
         #[cfg(windows)]
         wrap_session_file(&self.config.session_path)?;
         Ok(())
@@ -924,13 +951,13 @@ impl TelegramAdapter {
     // ---- Login ধাপ ----
 
     pub async fn is_authorized(&self) -> Result<bool> {
-        Ok(self.client.is_authorized().await?)
+        Ok(self.client().is_authorized().await?)
     }
 
     /// ধাপ 1: phone নম্বরে code পাঠানো।
     pub async fn request_code(&self, phone: &str) -> Result<LoginState> {
         let token = self
-            .client
+            .client()
             .request_login_code(phone, &self.config.api_hash)
             .await?;
         Ok(LoginState::NeedsCode { token })
@@ -938,7 +965,7 @@ impl TelegramAdapter {
 
     /// ধাপ 2: code বসানো। 2FA থাকলে NeedsPassword ফিরবে।
     pub async fn submit_code(&self, token: &LoginToken, code: &str) -> Result<LoginState> {
-        match self.client.sign_in(token, code).await {
+        match self.client().sign_in(token, code).await {
             Ok(user) => Ok(Self::authorized(user)),
             Err(SignInError::PasswordRequired(token)) => {
                 let hint = token.hint().map(str::to_string);
@@ -952,14 +979,20 @@ impl TelegramAdapter {
         }
     }
 
-    /// ধাপ 3: 2FA password। Password byte আকারে যায়, ব্যবহারের
-    /// পর caller মুছে ফেলবে।
+    /// ধাপ 3: 2FA password। ধার করা &str, আলাদা Vec copy
+    /// নয়: plain Vec drop এ password memory তে থেকে যেত।
+    /// Caller এর Zeroizing copy ই একমাত্র আমাদের copy,
+    /// drop এই মুছে যায়।
     pub async fn submit_password(
         &self,
         token: PasswordToken,
-        password: Vec<u8>,
+        password: &str,
     ) -> Result<LoginState> {
-        match self.client.check_password(token, password).await {
+        match self
+            .client()
+            .check_password(token, password.as_bytes())
+            .await
+        {
             Ok(user) => Ok(Self::authorized(user)),
             Err(SignInError::InvalidPassword(token)) => {
                 let hint = token.hint().map(str::to_string);
@@ -977,7 +1010,7 @@ impl TelegramAdapter {
     }
 
     pub async fn sign_out(&self) -> Result<()> {
-        self.client.sign_out().await?;
+        self.client().sign_out().await?;
         Ok(())
     }
 
@@ -995,7 +1028,7 @@ impl TelegramAdapter {
             ));
         }
         let updates = self
-            .client
+            .client()
             .invoke(&tl::functions::channels::CreateChannel {
                 broadcast: true,
                 megagroup: false,
@@ -1017,7 +1050,7 @@ impl TelegramAdapter {
         // টাই নতুন। নাম না মিললে প্রথম broadcast নয়, error।
         for chat in chats {
             if let tl::enums::Chat::Channel(_) = &chat {
-                let channel = Channel::from_raw(&self.client, chat);
+                let channel = Channel::from_raw(self.client(), chat);
                 if channel.kind() == Some(ChannelKind::Broadcast) && channel.title() == title {
                     let info = self.channel_info(channel).await?;
                     if info.username.is_some() {
@@ -1037,10 +1070,10 @@ impl TelegramAdapter {
     pub async fn set_channel_photo(&self, channel: &ChannelInfo, photo_png: &[u8]) -> Result<()> {
         let mut stream = Cursor::new(photo_png);
         let uploaded = self
-            .client
+            .client()
             .upload_stream(&mut stream, photo_png.len(), "logo.png".to_string())
             .await?;
-        self.client
+        self.client()
             .invoke(&tl::functions::channels::EditPhoto {
                 channel: channel.peer.into(),
                 photo: tl::types::InputChatUploadedPhoto {
@@ -1058,7 +1091,7 @@ impl TelegramAdapter {
     /// Channel পুরোপুরি মোছা, raw TL channels.deleteChannel
     /// দিয়ে। শুধু cleanup এ, owner অধিকার লাগে।
     pub async fn delete_channel(&self, channel: &ChannelInfo) -> Result<()> {
-        self.client
+        self.client()
             .invoke(&tl::functions::channels::DeleteChannel {
                 channel: channel.peer.into(),
             })
@@ -1070,7 +1103,7 @@ impl TelegramAdapter {
     /// জন্য। Private কিনা username না থাকা দিয়ে বোঝা যায়,
     /// তবে সেটা নিশ্চিত প্রমাণ নয়, UI তে সেভাবেই দেখাতে হবে।
     pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
-        let mut dialogs = self.client.iter_dialogs();
+        let mut dialogs = self.client().iter_dialogs();
         let mut out = Vec::new();
         while let Some(dialog) = dialogs.next().await? {
             if let Peer::Channel(channel) = dialog.peer() {
@@ -1116,7 +1149,7 @@ impl TelegramAdapter {
     /// Channel এর admin তালিকা, creator সহ।
     pub async fn list_admins(&self, channel: &ChannelInfo) -> Result<Vec<AdminInfo>> {
         let mut iter = self
-            .client
+            .client()
             .iter_participants(channel.peer)
             .filter(tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins);
         let mut out = Vec::new();
@@ -1150,15 +1183,17 @@ impl TelegramAdapter {
         preset: AdminPreset,
     ) -> Result<()> {
         let peer = self
-            .client
+            .client()
             .resolve_username(username)
             .await?
-            .ok_or_else(|| TelegramError::Config(format!("{username} পাওয়া যায়নি")))?;
+            // Username error এ নয়: error diag log/report এ যায়,
+            // sanitizer খালি username ঢাকে না।
+            .ok_or_else(|| TelegramError::Config("ওই username পাওয়া যায়নি".into()))?;
         let user_ref = peer
             .to_ref()
             .await
             .map_err(|e| TelegramError::Config(e.to_string()))?
-            .ok_or_else(|| TelegramError::Config(format!("{username} এর reference নেই")))?;
+            .ok_or_else(|| TelegramError::Config("ওই username এর reference নেই".into()))?;
         self.set_admin(channel, user_ref, preset).await
     }
 
@@ -1168,7 +1203,7 @@ impl TelegramAdapter {
         user: PeerRef,
         preset: AdminPreset,
     ) -> Result<()> {
-        let builder = self.client.set_admin_rights(channel.peer, user);
+        let builder = self.client().set_admin_rights(channel.peer, user);
         match preset {
             AdminPreset::PostOnly => {
                 // শুধু post। Edit থাকলে caption এর recovery
@@ -1226,12 +1261,12 @@ impl TelegramAdapter {
             self.config.limits.upload_bytes_per_sec,
         );
         let uploaded = self
-            .client
+            .client()
             .upload_stream(&mut stream, part_bytes.len(), opaque_name.to_string())
             .await?;
         self.wait_message().await;
         let message = self
-            .client
+            .client()
             .send_message(
                 channel.peer,
                 InputMessage::new()
@@ -1243,6 +1278,7 @@ impl TelegramAdapter {
         Ok(MessageRef {
             channel_id: channel.bare_id,
             message_id: message.id() as i64,
+            date_unix: message.date().as_second(),
         })
     }
 
@@ -1267,12 +1303,12 @@ impl TelegramAdapter {
         let file = tokio::fs::File::open(path).await?;
         let mut stream = ThrottledReader::new(file, self.config.limits.upload_bytes_per_sec);
         let uploaded = self
-            .client
+            .client()
             .upload_stream(&mut stream, size as usize, opaque_name.to_string())
             .await?;
         self.wait_message().await;
         let message = self
-            .client
+            .client()
             .send_message(
                 channel.peer,
                 InputMessage::new()
@@ -1284,6 +1320,7 @@ impl TelegramAdapter {
         Ok(MessageRef {
             channel_id: channel.bare_id,
             message_id: message.id() as i64,
+            date_unix: message.date().as_second(),
         })
     }
 
@@ -1295,12 +1332,13 @@ impl TelegramAdapter {
         }
         self.wait_message().await;
         let message = self
-            .client
+            .client()
             .send_message(channel.peer, InputMessage::new().text(record).silent(true))
             .await?;
         Ok(MessageRef {
             channel_id: channel.bare_id,
             message_id: message.id() as i64,
+            date_unix: message.date().as_second(),
         })
     }
 
@@ -1313,7 +1351,7 @@ impl TelegramAdapter {
         writer: &mut W,
     ) -> Result<u64> {
         let messages = with_download_timeout(DOWNLOAD_IDLE_TIMEOUT, async {
-            self.client
+            self.client()
                 .get_messages_by_id(channel.peer, &[valid_message_id(message_id)?])
                 .await
                 .map_err(TelegramError::from)
@@ -1325,7 +1363,7 @@ impl TelegramAdapter {
             .flatten()
             .ok_or(TelegramError::MessageNotFound)?;
         let media = message.media().ok_or(TelegramError::NoDocument)?;
-        let mut download = self.client.iter_download(&media);
+        let mut download = self.client().iter_download(&media);
         let mut total = 0u64;
         while let Some(chunk) = with_download_timeout(DOWNLOAD_IDLE_TIMEOUT, async {
             download.next().await.map_err(TelegramError::from)
@@ -1361,7 +1399,7 @@ impl TelegramAdapter {
         const MAX_CAPTIONS: usize = 100_000;
         const MAX_CAPTION_BYTES: usize = 64 * 1024 * 1024;
         let cap = limit.map(|l| l.min(MAX_EXAMINED)).unwrap_or(MAX_EXAMINED);
-        let mut iter = self.client.iter_messages(channel.peer).limit(cap + 1);
+        let mut iter = self.client().iter_messages(channel.peer).limit(cap + 1);
         let mut out = Vec::new();
         let mut bytes = 0usize;
         let mut examined = 0usize;
@@ -1383,6 +1421,7 @@ impl TelegramAdapter {
                     MessageRef {
                         channel_id: channel.bare_id,
                         message_id: message.id() as i64,
+                        date_unix: message.date().as_second(),
                     },
                     text.to_string(),
                 ));
@@ -1407,7 +1446,7 @@ impl TelegramAdapter {
         // টুকরো করে পাঠাতে হয়, নইলে পুরোটাই ব্যর্থ হতো।
         let mut deleted = 0usize;
         for chunk in ids.chunks(100) {
-            deleted += self.client.delete_messages(channel.peer, chunk).await?;
+            deleted += self.client().delete_messages(channel.peer, chunk).await?;
         }
         Ok(deleted)
     }
@@ -1446,8 +1485,8 @@ impl TelegramAdapter {
 //
 // Engine sync trait ধরে চলে, adapter async। এই wrapper tokio
 // runtime এ block_on করে দুটো জোড়া দেয়। UI thread আটকে থাকতে
-// পারে লম্বা upload এ, সেটা পরে worker thread এ সরাতে হবে,
-// BUILD.md তে লেখা আছে।
+// পারে লম্বা upload এ; আসল app এ upload worker thread
+// দিয়েই চলে।
 
 use std::collections::HashMap;
 
@@ -1596,10 +1635,8 @@ impl ChannelTransport for GrammersTransport {
             .take()
             .ok_or_else(|| EngineError::Transport("2FA ধাপে নেই".into()))?;
         let state = map_err(
-            self.runtime.block_on(
-                self.adapter
-                    .submit_password(token, password.as_bytes().to_vec()),
-            ),
+            self.runtime
+                .block_on(self.adapter.submit_password(token, password)),
         )?;
         Ok(self.apply_state(state))
     }
@@ -1909,6 +1946,7 @@ impl ChannelTransport for GrammersTransport {
             }
             out.push(ScannedMessage {
                 message_id: message.message_id,
+                date_unix: message.date_unix,
                 caption,
                 document: documents.remove(&message.message_id).flatten(),
             });
@@ -1919,6 +1957,7 @@ impl ChannelTransport for GrammersTransport {
         if scan_truncated {
             out.push(ScannedMessage {
                 message_id: 0,
+                date_unix: 0,
                 caption: format!("{RECORD_CAPTION_PREFIX}truncated-scan"),
                 document: None,
             });
@@ -1926,6 +1965,7 @@ impl ChannelTransport for GrammersTransport {
         if descriptor_truncated {
             out.push(ScannedMessage {
                 message_id: 0,
+                date_unix: 0,
                 caption: format!("{RECORD_CAPTION_PREFIX}truncated-descriptor"),
                 document: None,
             });
@@ -1933,6 +1973,7 @@ impl ChannelTransport for GrammersTransport {
         if snapshot_truncated {
             out.push(ScannedMessage {
                 message_id: 0,
+                date_unix: 0,
                 caption: format!("{RECORD_CAPTION_PREFIX}truncated-snapshot"),
                 document: None,
             });
@@ -1943,7 +1984,7 @@ impl ChannelTransport for GrammersTransport {
     fn self_user_id(&mut self) -> std::result::Result<Option<i64>, EngineError> {
         let me = self
             .runtime
-            .block_on(self.adapter.client.get_me())
+            .block_on(self.adapter.client().get_me())
             .map_err(|e| EngineError::Transport(e.to_string()))?;
         Ok(Some(me.id().bare_id_unchecked()))
     }
@@ -2083,7 +2124,12 @@ async fn spawn_connect_bridge(upstream: ProxyParts) -> Result<(String, JoinHandl
         // একসাথে সীমিত connection: local flood এ FD শেষ
         // করে bridge মেরে ফেলা যাবে না। Accept error এ
         // loop মরে না, ছোট বিরতি দিয়ে আবার শোনে।
-        let permits = Arc::new(tokio::sync::Semaphore::new(32));
+        // Handshake আর প্রতিষ্ঠিত tunnel এর permit আলাদা:
+        // password না জানা local connection 32টা tunnel
+        // permit ধরে আসল grammers connection আটকাতে পারবে
+        // না। Handshake নিজেও সীমিত, timeout সহ।
+        let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
+        let tunnel_permits = Arc::new(tokio::sync::Semaphore::new(32));
         loop {
             let stream = match listener.accept().await {
                 Ok((stream, _)) => stream,
@@ -2092,15 +2138,15 @@ async fn spawn_connect_bridge(upstream: ProxyParts) -> Result<(String, JoinHandl
                     continue;
                 }
             };
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
+            let Ok(permit) = handshake_permits.clone().try_acquire_owned() else {
                 drop(stream);
                 continue;
             };
             let upstream = upstream.clone();
             let expected = expected.clone();
+            let tunnel_permits = tunnel_permits.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                let _ = bridge_one(stream, &upstream, &expected).await;
+                let _ = bridge_one(stream, &upstream, &expected, permit, tunnel_permits).await;
             });
         }
     });
@@ -2114,6 +2160,8 @@ async fn bridge_one(
     mut client: tokio::net::TcpStream,
     upstream: &ProxyParts,
     expected_password: &str,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    tunnel_permits: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
@@ -2125,6 +2173,11 @@ async fn bridge_one(
     let tunnel = match handshake {
         Ok(Ok(tunnel)) => tunnel,
         _ => return Ok(()),
+    };
+    drop(handshake_permit);
+    // Tunnel permit শুধু password যাচাই পেরোনোর পর।
+    let Ok(_tunnel_permit) = tunnel_permits.try_acquire_owned() else {
+        return Ok(());
     };
     let (mut client_read, mut client_write) = client.into_split();
     let (mut tunnel_read, mut tunnel_write) = tunnel.into_split();
@@ -2138,6 +2191,32 @@ async fn bridge_one(
     });
     let _ = tokio::join!(up, down);
     Ok(())
+}
+
+/// CONNECT উত্তর header ঠিক terminator পর্যন্ত, এক byte করে:
+/// বেশি পড়লেই সেটা tunnel এর data হারাত। CRLF ছাড়া শুধু LF
+/// দেওয়া proxy ও আছে, সেখানে CRLF খুঁজতে গেলে tunnel byte
+/// গিলে ফেলত। Terminator ছাড়া cap পেরোলে বা EOF এলে error,
+/// বাকি header কে tunnel data বলে চালানো নয়।
+async fn read_connect_response<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if reader.read(&mut byte).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        response.push(byte[0]);
+        if response.ends_with(b"\r\n\r\n") || response.ends_with(b"\n\n") {
+            return Ok(response);
+        }
+        if response.len() >= 8192 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
 }
 
 async fn bridge_setup(
@@ -2239,16 +2318,7 @@ async fn bridge_setup(
     request.push_str("\r\n");
     tunnel.write_all(request.as_bytes()).await?;
 
-    // Proxy র উত্তর header শেষ পর্যন্ত পড়া, বাড়তি byte থাকলে
-    // সেটা tunnel এর data, ফেলে দেওয়া যাবে না।
-    let mut response = Vec::new();
-    let mut byte = [0u8; 1];
-    while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
-        if tunnel.read(&mut byte).await? == 0 {
-            break;
-        }
-        response.push(byte[0]);
-    }
+    let response = read_connect_response(&mut tunnel).await?;
     let first_line = response.split(|b| *b == b'\n').next().unwrap_or(&[]);
     let status_ok = {
         let text = String::from_utf8_lossy(first_line);
@@ -2278,6 +2348,38 @@ mod tests {
         let mut truncated = bundle.clone();
         truncated.pop();
         assert!(decode_session_bundle(&truncated).is_none());
+    }
+
+    #[test]
+    fn shutdown_drops_client_before_session_wrap() {
+        // Client session Arc ধরে রাখে; shutdown এ wrap এর
+        // আগে ওটা না ফেললে Windows এ plaintext session/WAL
+        // delete sharing violation এ আটকায়। Connect নিজে
+        // network এ যায় না, pool task shutdown এ abort হয়।
+        let dir = std::env::temp_dir().join(format!("td-shutdown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = TelegramConfig {
+            api_id: 12345,
+            api_hash: "dummy".into(),
+            session_path: dir.join("session.sqlite"),
+            limits: RateLimits::default(),
+            proxy_url: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut adapter = runtime.block_on(TelegramAdapter::connect(config)).unwrap();
+        assert!(adapter.client.is_some());
+        runtime.block_on(adapter.shutdown()).unwrap();
+        assert!(
+            adapter.client.is_none(),
+            "wrap এর আগে client/session handle ছাড়তে হবে"
+        );
+        drop(adapter);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2328,6 +2430,43 @@ mod tests {
         assert!(plain.username.is_none());
         assert!(parse_proxy_url("proxy.example:3128").is_err());
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    #[test]
+    fn connect_response_stops_at_header_end() {
+        use tokio::io::AsyncReadExt as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Header আর tunnel data একই buffer এ: header এর পরের
+        // byte একটাও পড়া যাবে না, CRLF আর LF দুই রূপেই।
+        for header in [
+            &b"HTTP/1.1 200 OK\r\nProxy-Agent: x\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\n\n"[..],
+        ] {
+            let mut wire = header.to_vec();
+            wire.extend_from_slice(b"TUNNEL-DATA");
+            let (response, rest) = runtime.block_on(async {
+                let mut cursor = Cursor::new(wire);
+                let response = read_connect_response(&mut cursor).await.unwrap();
+                let mut rest = Vec::new();
+                cursor.read_to_end(&mut rest).await.unwrap();
+                (response, rest)
+            });
+            assert_eq!(response, header);
+            assert_eq!(rest, b"TUNNEL-DATA");
+        }
+        // Terminator ছাড়া EOF/cap: বাকিটা tunnel বলে চালানো নয়।
+        let eof = runtime.block_on(async {
+            let mut cursor = Cursor::new(b"HTTP/1.1 200 OK\r\n".to_vec());
+            read_connect_response(&mut cursor).await
+        });
+        assert!(eof.is_err());
+        let oversize = runtime.block_on(async {
+            let mut cursor = Cursor::new(vec![b'x'; 9000]);
+            read_connect_response(&mut cursor).await
+        });
+        assert!(oversize.is_err());
     }
 
     #[test]

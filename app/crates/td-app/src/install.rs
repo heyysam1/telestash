@@ -19,11 +19,10 @@
 //! থেকে সরানো। মাঝপথে ব্যর্থ হলে পুরনো letter ফিরিয়ে
 //! service আবার চালু করা হয়, পুরনো অবস্থা নষ্ট হয় না।
 
-/// Warning popup এর লেখা। বদলালে নিয়মটা মনে রাখতে হবে:
-/// শুধু কী হারাবেন আর নিশ্চিত কিনা।
-pub const REMOVE_DRIVE_WARNING: &str = "Remove Tele Stash from this PC?\n\nThe T: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?";
-
-/// Warning আসল drive letter দিয়ে।
+/// Warning popup এর লেখা, আসল drive letter দিয়ে: letter
+/// বদলানো থাকলে hardcoded T: ভুল drive এর কথা বলত।
+/// বদলালে নিয়মটা মনে রাখতে হবে: শুধু কী হারাবেন আর
+/// নিশ্চিত কিনা।
 pub fn remove_drive_warning(letter: char) -> String {
     format!(
         "Remove Tele Stash from this PC?\n\nThe {}: drive will disappear from File Explorer and the drive service will stop.\n\nAre you sure?",
@@ -58,18 +57,94 @@ pub fn parse_drive_letter_input(input: &str) -> Result<char, String> {
     }
 }
 
-/// reg query output থেকে value বের করা। Line এর আকার:
-/// `    DriveLetter    REG_SZ    X`
-fn parse_reg_default(output: &str) -> Option<String> {
-    for line in output.lines() {
-        if let Some(idx) = line.find("REG_SZ") {
-            let value = line[idx + "REG_SZ".len()..].trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
+/// `%VAR%` আকারের env var খুলে দেওয়া, Windows
+/// ExpandEnvironmentStrings এর মতো: অজানা নাম যেমন আছে
+/// তেমনই থাকে।
+fn expand_env_vars(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(expanded) => out.push_str(&expanded),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
             }
         }
     }
+    out.push_str(rest);
+    out
+}
+
+/// Registry value ধরনসহ: backup/restore এ ধরন আর কাঁচা
+/// মান দুটোই ফিরতে হবে। REG_EXPAND_SZ খুলে REG_SZ করে
+/// ফেরালে `%SystemRoot%\\...` জাতীয় মান আক্ষরিক লেখা হয়ে
+/// যেত, env বদলালে path ও ভুল হতো।
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegValue {
+    /// "REG_SZ" বা "REG_EXPAND_SZ"।
+    kind: &'static str,
+    /// যেমন আছে তেমন মান, env var খোলা ছাড়া।
+    raw: String,
+}
+
+impl RegValue {
+    /// পড়ার জন্য মান: REG_EXPAND_SZ হলে env var খুলে।
+    fn expanded(&self) -> String {
+        if self.kind == "REG_EXPAND_SZ" {
+            expand_env_vars(&self.raw)
+        } else {
+            self.raw.clone()
+        }
+    }
+}
+
+/// reg query output থেকে value বের করা। Line এর আকার:
+/// `    DriveLetter    REG_SZ    X`
+/// REG_EXPAND_SZ ও চলবে: শুধু REG_SZ খুঁজলে ওই ধরনের মান
+/// (যেমন icon path `%SystemRoot%\\...`) পড়াই হতো না,
+/// backup ছাড়াই overwritten হয়ে হারাত।
+fn parse_reg_value(output: &str) -> Option<RegValue> {
+    for line in output.lines() {
+        // নাম, ধরন, তারপর value (value তে ফাঁক থাকতে পারে)।
+        let mut parts = line.trim_start().splitn(2, char::is_whitespace);
+        let _name = parts.next();
+        let Some(rest) = parts.next() else { continue };
+        let mut parts = rest.trim_start().splitn(2, char::is_whitespace);
+        let Some(kind) = parts.next() else { continue };
+        let kind = match kind {
+            "REG_SZ" => "REG_SZ",
+            "REG_EXPAND_SZ" => "REG_EXPAND_SZ",
+            _ => continue,
+        };
+        let Some(value) = parts.next() else { continue };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        return Some(RegValue {
+            kind,
+            raw: value.to_string(),
+        });
+    }
     None
+}
+
+fn parse_reg_default(output: &str) -> Option<String> {
+    parse_reg_value(output).map(|value| value.expanded())
 }
 
 pub const SERVICE_NAME: &str = "TeleStashService";
@@ -212,12 +287,14 @@ pub trait DriveIconControl {
 /// তে app নিজে (installer elevated বলে HKCU ছোঁয় না)।
 pub struct SystemDriveIconControl;
 
-fn reg_value(key: &str, name: Option<&str>) -> Option<String> {
+/// ধরনসহ মান, backup/restore এর জন্য: ফেরানোর সময় আসল
+/// ধরন (REG_EXPAND_SZ সহ) আর কাঁচা মানই বসবে।
+fn reg_value_typed(key: &str, name: Option<&str>) -> Option<RegValue> {
     let out = match name {
         Some(name) => run_reg(&["query", key, "/v", name]).ok()?,
         None => run_reg(&["query", key, "/ve"]).ok()?,
     };
-    parse_reg_default(&out)
+    parse_reg_value(&out)
 }
 
 impl DriveIconControl for SystemDriveIconControl {
@@ -238,18 +315,30 @@ impl DriveIconControl for SystemDriveIconControl {
             ("DefaultIcon", "TeleStashBackupIcon", DRIVE_ICON_FILE),
             ("DefaultLabel", "TeleStashBackupLabel", "Tele Stash"),
         ] {
-            if reg_value(&key, Some(backup)).is_some() {
+            if reg_value_typed(&key, Some(backup)).is_some() {
                 continue;
             }
-            if let Some(existing) = reg_value(&format!("{key}\\{sub}"), None) {
+            if let Some(existing) = reg_value_typed(&format!("{key}\\{sub}"), None) {
+                let expanded = existing.expanded();
                 let is_ours = if sub == "DefaultIcon" {
-                    existing.contains(ours)
+                    expanded.contains(ours)
                 } else {
-                    existing == ours
+                    expanded == ours
                 };
                 if !is_ours {
+                    // Backup আসল ধরনেই: REG_EXPAND_SZ খুলে
+                    // REG_SZ রাখলে restore এ env var আক্ষরিক
+                    // লেখা হয়ে যেত।
                     let _ = run_reg(&[
-                        "add", &key, "/v", backup, "/t", "REG_SZ", "/d", &existing, "/f",
+                        "add",
+                        &key,
+                        "/v",
+                        backup,
+                        "/t",
+                        existing.kind,
+                        "/d",
+                        &existing.raw,
+                        "/f",
                     ]);
                 }
             }
@@ -281,12 +370,14 @@ impl DriveIconControl for SystemDriveIconControl {
     fn clear_drive_icon(&mut self, letter: char) -> Result<(), String> {
         let letter = valid_letter(letter)?;
         let key = drive_icon_key(letter);
-        let current_icon = reg_value(&format!("{key}\\DefaultIcon"), None);
-        let current_label = reg_value(&format!("{key}\\DefaultLabel"), None);
+        let current_icon = reg_value_typed(&format!("{key}\\DefaultIcon"), None);
+        let current_label = reg_value_typed(&format!("{key}\\DefaultLabel"), None);
         let icon_ours = current_icon
-            .as_deref()
-            .is_some_and(|v| v.contains(&format!("\\{DRIVE_ICON_FILE}")));
-        let label_ours = current_label.as_deref() == Some("Tele Stash");
+            .as_ref()
+            .is_some_and(|v| v.expanded().contains(&format!("\\{DRIVE_ICON_FILE}")));
+        let label_ours = current_label
+            .as_ref()
+            .is_some_and(|v| v.expanded() == "Tele Stash");
         // আমাদের কিছুই না থাকলে অন্য কারো icon/label ছোঁব না,
         // কিন্তু আমাদের backup value পড়ে থাকলে সেগুলো যাবে।
         if !icon_ours && !label_ours {
@@ -295,14 +386,16 @@ impl DriveIconControl for SystemDriveIconControl {
             return Ok(());
         }
         // ফিরিয়ে দেওয়ার মান: আমাদেরটা থাকলে backup, ব্যবহারকারী
-        // পরে নিজেরটা বসিয়ে থাকলে সেটাই থাকবে।
+        // পরে নিজেরটা বসিয়ে থাকলে সেটাই থাকবে। ধরনসহ:
+        // backup REG_EXPAND_SZ হলে ফেরতও ওই ধরনেই, কাঁচা
+        // মানসহ, খুলে REG_SZ নয়।
         let restore_icon = if icon_ours {
-            reg_value(&key, Some("TeleStashBackupIcon"))
+            reg_value_typed(&key, Some("TeleStashBackupIcon"))
         } else {
             current_icon
         };
         let restore_label = if label_ours {
-            reg_value(&key, Some("TeleStashBackupLabel"))
+            reg_value_typed(&key, Some("TeleStashBackupLabel"))
         } else {
             current_label
         };
@@ -319,9 +412,9 @@ impl DriveIconControl for SystemDriveIconControl {
                 &format!("{key}\\DefaultIcon"),
                 "/ve",
                 "/t",
-                "REG_SZ",
+                icon.kind,
                 "/d",
-                &icon,
+                &icon.raw,
                 "/f",
             ]);
         }
@@ -331,9 +424,9 @@ impl DriveIconControl for SystemDriveIconControl {
                 &format!("{key}\\DefaultLabel"),
                 "/ve",
                 "/t",
-                "REG_SZ",
+                label.kind,
                 "/d",
-                &label,
+                &label.raw,
                 "/f",
             ]);
         }
@@ -1107,14 +1200,53 @@ mod tests {
 
     #[test]
     fn warning_says_what_is_lost_and_asks_only() {
-        assert!(REMOVE_DRIVE_WARNING.contains("disappear"));
-        assert!(REMOVE_DRIVE_WARNING.contains("Are you sure?"));
+        let warning = remove_drive_warning('x');
+        assert!(warning.contains("disappear"));
+        assert!(warning.contains("Are you sure?"));
         // ফিরিয়ে আনার কথা popup এ নয়, নিয়ম।
-        let lower = REMOVE_DRIVE_WARNING.to_lowercase();
+        let lower = warning.to_lowercase();
         assert!(!lower.contains("bring back"));
         assert!(!lower.contains("add it again"));
         assert!(!lower.contains("restore"));
         assert!(remove_drive_warning('x').contains("X: drive"));
+    }
+
+    #[test]
+    fn reg_value_parsing_including_expand_sz() {
+        let out =
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\TeleStash\r\n    DriveLetter    REG_SZ    X\r\n";
+        assert_eq!(parse_reg_default(out).as_deref(), Some("X"));
+        // REG_EXPAND_SZ: env var খুলে আসল path, নইলে icon
+        // backup/restore ভুল path এ যেত বা পড়াই হতো না।
+        std::env::set_var("TD_TEST_ICON_DIR", r"C:\Icons");
+        let out = "    (Default)    REG_EXPAND_SZ    %TD_TEST_ICON_DIR%\\my icon.ico\r\n";
+        assert_eq!(
+            parse_reg_default(out).as_deref(),
+            Some(r"C:\Icons\my icon.ico")
+        );
+        // Backup/restore এর জন্য ধরন আর কাঁচা মান অক্ষত:
+        // ফেরত লেখার সময় REG_EXPAND_SZ ই বসবে, খোলা
+        // path REG_SZ হয়ে নয়।
+        let typed = parse_reg_value(out).unwrap();
+        assert_eq!(typed.kind, "REG_EXPAND_SZ");
+        assert_eq!(typed.raw, r"%TD_TEST_ICON_DIR%\my icon.ico");
+        assert_eq!(typed.expanded(), r"C:\Icons\my icon.ico");
+        std::env::remove_var("TD_TEST_ICON_DIR");
+        // অজানা var যেমন আছে তেমন, অন্য ধরন বাদ।
+        let out = "    (Default)    REG_EXPAND_SZ    %TD_NO_SUCH_VAR%\\x.ico";
+        assert_eq!(
+            parse_reg_default(out).as_deref(),
+            Some(r"%TD_NO_SUCH_VAR%\x.ico")
+        );
+        assert_eq!(
+            parse_reg_default("    DriveLetter    REG_DWORD    0x1"),
+            None
+        );
+        // REG_SZ তে %..% খোলা হয় না, ওটা আক্ষরিক মান।
+        assert_eq!(
+            parse_reg_default("    (Default)    REG_SZ    %PATH%\\x.ico").as_deref(),
+            Some(r"%PATH%\x.ico")
+        );
     }
 
     #[test]
