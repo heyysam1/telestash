@@ -186,7 +186,7 @@ pub fn split_and_encrypt_streaming<R: Read>(
     if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 {
         return Err(Error::Malformed("part/chunk size out of range"));
     }
-    let cipher = ChunkCipher::new(file_key, file_id);
+    let mut cipher = ChunkCipher::new(file_key, file_id);
     let mut whole_hash = blake3::Hasher::new();
     let mut parts: Vec<PartMeta> = Vec::new();
     let mut total: u64 = 0;
@@ -214,7 +214,7 @@ pub fn split_and_encrypt_streaming<R: Read>(
         total = total
             .checked_add(current.len() as u64)
             .ok_or(Error::Malformed("file too large"))?;
-        let ciphertext = cipher.encrypt_chunk(chunk_index, is_last, &current);
+        let ciphertext = cipher.encrypt_chunk(chunk_index, is_last, &current)?;
         let mut record = Vec::with_capacity(4 + ciphertext.len());
         record.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
         record.extend_from_slice(&ciphertext);

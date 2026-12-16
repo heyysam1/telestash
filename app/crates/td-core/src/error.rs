@@ -38,6 +38,9 @@ pub enum Error {
     #[error("key derivation failed")]
     Kdf,
 
+    #[error("operating system random source unavailable")]
+    Random,
+
     #[error("part caption is {len} characters, over the 1024 character Telegram limit")]
     CaptionTooLong { len: usize },
 

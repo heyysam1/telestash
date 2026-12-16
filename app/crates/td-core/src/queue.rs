@@ -19,6 +19,33 @@ pub const RETRY_BASE_SECS: i64 = 5;
 pub const RETRY_MAX_SECS: i64 = 15 * 60;
 /// এতবার fail হলে নিজে থেকে চেষ্টা বন্ধ, ব্যবহারকারীকে জানাতে হবে।
 pub const MAX_AUTO_RETRIES: u32 = 8;
+/// Decode সীমা: নষ্ট/ভুয়া queue.bin এ বিশাল count বা
+/// length বসিয়ে loop/allocation দিয়ে app আটকানো যাবে না।
+/// আসল queue তে job এর সংখ্যা এর ধারেকাছেও যায় না, নাম
+/// এখন encode এই হয় না (পুরনো format এও file নামের
+/// সীমা 4096 byte), error লেখাও ছোট।
+const MAX_QUEUE_JOBS: usize = 100_000;
+const MAX_QUEUE_NAME_BYTES: usize = 4096;
+const MAX_QUEUE_ERROR_BYTES: usize = 16 * 1024;
+const MAX_QUEUE_PARTS: u32 = 1_000_000;
+/// queue.bin পড়ার সীমা: বসানো/নষ্ট বিশাল file পুরোটা
+/// memory তে তুলে app আটকানো যাবে না। আসল queue (অসমাপ্ত
+/// job আর শেষ 50টা) এর ধারেকাছেও যায় না।
+pub const MAX_QUEUE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Error লেখা সীমায় ছাঁটা, অক্ষরের মাঝখানে কাটা নয়।
+/// সীমার বেশি error encode হলে decode পুরো queue টাই
+/// বাতিল করত, restart এ সব job হারাত।
+fn capped_error(error: &str) -> &str {
+    if error.len() <= MAX_QUEUE_ERROR_BYTES {
+        return error;
+    }
+    let mut end = MAX_QUEUE_ERROR_BYTES;
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    &error[..end]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobState {
@@ -239,7 +266,7 @@ impl UploadQueue {
                 ) =>
             {
                 job.attempts = job.attempts.saturating_add(1);
-                job.last_error = Some(error);
+                job.last_error = Some(capped_error(&error).to_string());
                 if job.attempts > MAX_AUTO_RETRIES {
                     job.state = JobState::Failed;
                     job.next_retry_unix = None;
@@ -351,6 +378,10 @@ impl UploadQueue {
             out.extend_from_slice(&job.created_unix.to_be_bytes());
             match &job.last_error {
                 Some(error) => {
+                    // সরাসরি বসানো বিশাল error ও encode এ
+                    // সীমায় ছাঁটা, নইলে decode পুরো queue
+                    // বাতিল করে restart এ সব job হারাত।
+                    let error = capped_error(error);
                     out.push(1);
                     out.extend_from_slice(&(error.len() as u32).to_be_bytes());
                     out.extend_from_slice(error.as_bytes());
@@ -377,17 +408,29 @@ impl UploadQueue {
         let next_id = u64::from_be_bytes(take(bytes, &mut pos, 8)?.try_into().ok()?);
         let paused_all = take(bytes, &mut pos, 1)?[0] != 0;
         let count = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
-        let mut jobs = Vec::with_capacity(count.min(100_000));
+        if count > MAX_QUEUE_JOBS {
+            return None;
+        }
+        let mut jobs = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             let id = u64::from_be_bytes(take(bytes, &mut pos, 8)?.try_into().ok()?);
             let mut file_id = [0u8; 16];
             file_id.copy_from_slice(take(bytes, &mut pos, 16)?);
             let name_len = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+            if name_len > MAX_QUEUE_NAME_BYTES {
+                return None;
+            }
             let name = String::from_utf8(take(bytes, &mut pos, name_len)?.to_vec()).ok()?;
             let total_bytes = u64::from_be_bytes(take(bytes, &mut pos, 8)?.try_into().ok()?);
             let parts_total = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?);
+            if parts_total > MAX_QUEUE_PARTS {
+                return None;
+            }
             let done_count =
                 u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+            if done_count > parts_total as usize {
+                return None;
+            }
             let mut parts_done = BTreeSet::new();
             for _ in 0..done_count {
                 let part = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?);
@@ -421,6 +464,9 @@ impl UploadQueue {
                 1 => {
                     let len =
                         u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+                    if len > MAX_QUEUE_ERROR_BYTES {
+                        return None;
+                    }
                     Some(String::from_utf8(take(bytes, &mut pos, len)?.to_vec()).ok()?)
                 }
                 _ => return None,
@@ -591,6 +637,46 @@ mod tests {
         assert_eq!(restored.next_ready(500), Some(a));
         assert_eq!(UploadQueue::decode(&[1, 2, 3]), None);
         assert_eq!(UploadQueue::decode(&[]), None);
+    }
+
+    #[test]
+    fn decode_rejects_unbounded_counts_and_lengths() {
+        let (queue, _, _) = queue_with_two();
+        let encoded = queue.encode();
+        // Job count সীমার বেশি।
+        let mut bad = encoded.clone();
+        bad[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(UploadQueue::decode(&bad), None);
+        // Name length সীমার বেশি (প্রথম job এর name_len
+        // offset: header 14 + id 8 + file_id 16)।
+        let mut bad = encoded.clone();
+        bad[38..42].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(UploadQueue::decode(&bad), None);
+        // Parts total সীমার বেশি (name_len 0 এর পর
+        // total_bytes 8 পেরিয়ে)।
+        let mut bad = encoded;
+        bad[50..54].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(UploadQueue::decode(&bad), None);
+    }
+
+    #[test]
+    fn huge_last_error_is_capped_on_encode() {
+        let (mut queue, a, _) = queue_with_two();
+        // সরাসরি বসানো বিশাল error (বহু-byte অক্ষরসহ):
+        // encode এ সীমায় ছাঁটা হবে, decode পুরো queue বাতিল
+        // করবে না।
+        queue.jobs[0].last_error = Some("ভুল".repeat(20_000));
+        let restored = UploadQueue::decode(&queue.encode()).unwrap();
+        let error = restored.job(a).unwrap().last_error.as_ref().unwrap();
+        assert!(error.len() <= MAX_QUEUE_ERROR_BYTES);
+        assert!(!error.is_empty());
+        // mark_failed পথেও একই সীমা।
+        let mut queue = UploadQueue::new();
+        let id = queue.enqueue([1; 16], "a.bin".into(), 10, 2, 0);
+        queue.mark_active(id);
+        queue.mark_failed(id, 0, "x".repeat(100_000));
+        assert!(queue.job(id).unwrap().last_error.as_ref().unwrap().len() <= MAX_QUEUE_ERROR_BYTES);
+        assert!(UploadQueue::decode(&queue.encode()).is_some());
     }
 
     #[test]

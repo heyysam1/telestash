@@ -55,7 +55,18 @@ fn random_index(len: usize) -> usize {
     let limit = u32::MAX - (u32::MAX % len);
     loop {
         let mut buf = [0u8; 4];
-        getrandom::fill(&mut buf).expect("OS random source unavailable");
+        // ক্ষণিক ব্যর্থতায় আবার চেষ্টা; তবু না হলে দুর্বল
+        // random দিয়ে code বানানো নয়, থেমে যাওয়া।
+        let mut filled = false;
+        for _ in 0..4 {
+            if getrandom::fill(&mut buf).is_ok() {
+                filled = true;
+                break;
+            }
+        }
+        if !filled {
+            panic!("OS random source unavailable after retries");
+        }
         let value = u32::from_le_bytes(buf);
         if value < limit {
             return (value % len) as usize;
@@ -121,7 +132,7 @@ impl RecoveryCodeSet {
     /// Code দিয়ে Master Key খোলা। সফল হলে ওই code Used হয়ে যায়,
     /// দ্বিতীয়বার আর চলবে না। ভুল code এ কোনো entry বদলায় না।
     pub fn redeem(&mut self, input: &str) -> Result<MasterKey> {
-        let code = normalize_code(input);
+        let code = zeroize::Zeroizing::new(normalize_code(input));
         // আগে ব্যবহার না হওয়া code গুলো, তারপর Used গুলো শুধু
         // "আগেই ব্যবহার হয়েছে" বলার জন্য।
         for pass_used in [false, true] {

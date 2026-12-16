@@ -11,7 +11,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -22,10 +22,28 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 /// Poly1305 tag এর আকার, প্রতিটা chunk এর ciphertext এ বাড়তি।
 pub const TAG_LEN: usize = 16;
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+/// OS random, ক্ষণিক ব্যর্থতায় কয়েকবার আবার চেষ্টা।
+/// Fallible পথে error ফেরত যায়; key/nonce বানানোর
+/// infallible পথে ব্যর্থতা মানে দুর্বল random দিয়ে
+/// এগোনো নয়, থেমে যাওয়া (fail-closed)।
+fn try_random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut buf = [0u8; N];
-    getrandom::fill(&mut buf).expect("OS random source unavailable");
-    buf
+    let mut last_error = None;
+    for _ in 0..4 {
+        match getrandom::fill(&mut buf) {
+            Ok(()) => return Ok(buf),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    let _ = last_error;
+    Err(Error::Random)
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    match try_random_bytes() {
+        Ok(buf) => buf,
+        Err(_) => panic!("OS random source unavailable after retries"),
+    }
 }
 
 /// Drive Master Key। Memory থেকে মুছে যায় drop হলে।
@@ -70,12 +88,13 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
-    /// শুধু test এর জন্য দুর্বল parameter, আসল কাজে কখনো নয়।
+    /// শুধু test এর জন্য সর্বনিম্ন গ্রহণযোগ্য parameter,
+    /// আসল কাজে default এর শক্ত parameter।
     #[cfg(test)]
     pub(crate) fn weak_for_tests() -> Self {
         Self {
-            memory_kib: 8 * 1024,
-            iterations: 1,
+            memory_kib: 19 * 1024,
+            iterations: 2,
             parallelism: 1,
         }
     }
@@ -85,13 +104,16 @@ impl KdfParams {
     /// বাইরে থেকে আসা (descriptor/snapshot এ রাখা) parameter যাচাই।
     /// সীমা না থাকলে নষ্ট বা ভুয়া descriptor এ memory_kib বিশাল
     /// বসিয়ে unlock এর সময় PC র RAM ভরে ফেলা যেত (Argon2 ওই
-    /// পরিমাণ memory চাইত)। Default 64MiB/t=3; ভবিষ্যতে শক্ত
-    /// parameter এর জায়গা রেখে সীমা 256MiB, আর মোট কাজ
+    /// পরিমাণ memory চাইত)। নিচের সীমা OWASP ন্যূনতম
+    /// (19MiB, t=2): এর চেয়ে দুর্বল মোড়ক গ্রহণই হবে না,
+    /// ভুয়া descriptor এ দুর্বল parameter বসিয়ে offline
+    /// আক্রমণ সহজ করা যাবে না। Default 64MiB/t=3; ভবিষ্যতে
+    /// শক্ত parameter এর জায়গা রেখে সীমা 256MiB, আর মোট কাজ
     /// (memory × iterations) 1GiB-pass এর বেশি নয়, নইলে শুধু
     /// memory কম রেখেও iterations বাড়িয়ে unlock আটকে দেওয়া যেত।
     pub fn validate(&self) -> Result<()> {
-        let ok = (8 * 1024..=256 * 1024).contains(&self.memory_kib)
-            && (1..=8).contains(&self.iterations)
+        let ok = (19 * 1024..=256 * 1024).contains(&self.memory_kib)
+            && (2..=8).contains(&self.iterations)
             && (1..=8).contains(&self.parallelism)
             && u64::from(self.memory_kib) * u64::from(self.iterations) <= 1024 * 1024;
         if ok {
@@ -102,7 +124,11 @@ impl KdfParams {
     }
 }
 
-fn derive_kek(secret: &[u8], salt: &[u8; SALT_LEN], params: KdfParams) -> Result<[u8; KEY_LEN]> {
+fn derive_kek(
+    secret: &[u8],
+    salt: &[u8; SALT_LEN],
+    params: KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     params.validate()?;
     let params = Params::new(
         params.memory_kib,
@@ -112,12 +138,13 @@ fn derive_kek(secret: &[u8], salt: &[u8; SALT_LEN], params: KdfParams) -> Result
     )
     .map_err(|_| Error::Kdf)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut kek = [0u8; KEY_LEN];
-    if argon.hash_password_into(secret, salt, &mut kek).is_err() {
-        // ব্যর্থ হলেও আংশিক KEK memory তে থাকবে না।
-        kek.zeroize();
-        return Err(Error::Kdf);
-    }
+    // শুরু থেকেই Zeroizing: error, panic বা early return,
+    // যেকোনো পথেই KEK memory থেকে মুছে যাবে, হাতে zeroize
+    // ডাকতে ভুলে যাওয়ার জায়গা নেই।
+    let mut kek = Zeroizing::new([0u8; KEY_LEN]);
+    argon
+        .hash_password_into(secret, salt, &mut *kek)
+        .map_err(|_| Error::Kdf)?;
     Ok(kek)
 }
 
@@ -148,10 +175,10 @@ fn wrap_aad(salt: &[u8; SALT_LEN], kdf: KdfParams) -> Vec<u8> {
 
 /// Passphrase বা recovery code দিয়ে Master Key মোড়ানো।
 pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result<WrappedKey> {
-    let salt = random_bytes::<SALT_LEN>();
-    let nonce = random_bytes::<24>();
-    let mut kek = derive_kek(secret, &salt, kdf)?;
-    let cipher = XChaCha20Poly1305::new((&kek).into());
+    let salt = try_random_bytes::<SALT_LEN>()?;
+    let nonce = try_random_bytes::<24>()?;
+    let kek = derive_kek(secret, &salt, kdf)?;
+    let cipher = XChaCha20Poly1305::new((&*kek).into());
     let aad = wrap_aad(&salt, kdf);
     let ciphertext = cipher.encrypt(
         XNonce::from_slice(&nonce),
@@ -160,8 +187,7 @@ pub fn wrap_master_key(secret: &[u8], dmk: &MasterKey, kdf: KdfParams) -> Result
             aad: &aad,
         },
     );
-    // Error হলেও KEK memory তে থেকে যাবে না।
-    kek.zeroize();
+    drop(kek);
     let ciphertext = ciphertext.map_err(|_| Error::Decrypt)?;
     Ok(WrappedKey {
         salt,
@@ -178,8 +204,8 @@ pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKe
     if wrapped.ciphertext.len() != KEY_LEN + TAG_LEN {
         return Err(Error::Decrypt);
     }
-    let mut kek = derive_kek(secret, &wrapped.salt, wrapped.kdf)?;
-    let cipher = XChaCha20Poly1305::new((&kek).into());
+    let kek = derive_kek(secret, &wrapped.salt, wrapped.kdf)?;
+    let cipher = XChaCha20Poly1305::new((&*kek).into());
     let aad = wrap_aad(&wrapped.salt, wrapped.kdf);
     let plain = cipher
         .decrypt(
@@ -201,7 +227,7 @@ pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKe
                 },
             )
         });
-    kek.zeroize();
+    drop(kek);
     let mut plain = plain.map_err(|_| Error::Decrypt)?;
     let key: [u8; KEY_LEN] = match plain.as_slice().try_into() {
         Ok(key) => key,
@@ -294,6 +320,11 @@ pub struct ChunkCipher {
     cipher: XChaCha20Poly1305,
     prefix: [u8; 16],
     file_id: [u8; 16],
+    /// Encrypt এ শেষ ব্যবহৃত chunk নম্বর। একই (key, prefix,
+    /// index, is_last) আবার encrypt মানেই nonce reuse, তাই
+    /// ক্রম শুধু সামনে যাবে, পেছনে বা একই নম্বরে নয়।
+    last_encrypted: Option<u32>,
+    encrypt_finished: bool,
 }
 
 impl ChunkCipher {
@@ -302,6 +333,8 @@ impl ChunkCipher {
             cipher: XChaCha20Poly1305::new((&file_key.0).into()),
             prefix: random_bytes(),
             file_id,
+            last_encrypted: None,
+            encrypt_finished: false,
         }
     }
 
@@ -311,6 +344,8 @@ impl ChunkCipher {
             cipher: XChaCha20Poly1305::new((&file_key.0).into()),
             prefix,
             file_id,
+            last_encrypted: None,
+            encrypt_finished: false,
         }
     }
 
@@ -333,8 +368,16 @@ impl ChunkCipher {
         aad
     }
 
-    pub fn encrypt_chunk(&self, index: u32, is_last: bool, plain: &[u8]) -> Vec<u8> {
-        self.cipher
+    pub fn encrypt_chunk(&mut self, index: u32, is_last: bool, plain: &[u8]) -> Result<Vec<u8>> {
+        // Nonce reuse আটকানো: শেষ chunk এর পর আর encrypt নয়,
+        // আর index আগেরটার চেয়ে বড় হতেই হবে। Retry তে একই
+        // chunk আবার encrypt করতে হলে নতুন FileKey/prefix
+        // নিয়ে নতুন করে শুরু করতে হবে।
+        if self.encrypt_finished || self.last_encrypted.is_some_and(|last| index <= last) {
+            return Err(Error::Malformed("chunk nonce reuse refused"));
+        }
+        let ciphertext = self
+            .cipher
             .encrypt(
                 XNonce::from_slice(&self.nonce(index, is_last)),
                 Payload {
@@ -342,7 +385,10 @@ impl ChunkCipher {
                     aad: &self.aad(index),
                 },
             )
-            .expect("chunk encryption cannot fail for valid sizes")
+            .expect("chunk encryption cannot fail for valid sizes");
+        self.last_encrypted = Some(index);
+        self.encrypt_finished = is_last;
+        Ok(ciphertext)
     }
 
     pub fn decrypt_chunk(&self, index: u32, is_last: bool, ciphertext: &[u8]) -> Result<Vec<u8>> {
@@ -412,6 +458,11 @@ mod tests {
         assert!(kdf(256 * 1024, 4, 4).validate().is_ok());
         assert!(kdf(256 * 1024, 8, 1).validate().is_err());
         assert!(kdf(64 * 1024, 3, 9).validate().is_err());
+        // OWASP ন্যূনতমের নিচে কোনো মোড়ক গ্রহণ নয়।
+        assert!(kdf(8 * 1024, 1, 1).validate().is_err());
+        assert!(kdf(19 * 1024, 1, 1).validate().is_err());
+        assert!(kdf(18 * 1024, 2, 1).validate().is_err());
+        assert!(kdf(19 * 1024, 2, 1).validate().is_ok());
         assert!(KdfParams::default().validate().is_ok());
         // Ciphertext এর মাপ ভুল হলেও আগেই বাতিল।
         wrapped.kdf = KdfParams::weak_for_tests();
@@ -432,9 +483,13 @@ mod tests {
     #[test]
     fn chunk_order_and_truncation_are_detected() {
         let fk = FileKey::generate();
-        let enc = ChunkCipher::new(&fk, [7u8; 16]);
-        let c0 = enc.encrypt_chunk(0, false, b"hello ");
-        let c1 = enc.encrypt_chunk(1, true, b"world");
+        let mut enc = ChunkCipher::new(&fk, [7u8; 16]);
+        let c0 = enc.encrypt_chunk(0, false, b"hello ").unwrap();
+        // একই index আবার encrypt মানেই nonce reuse, বাতিল।
+        assert!(enc.encrypt_chunk(0, false, b"again!").is_err());
+        let c1 = enc.encrypt_chunk(1, true, b"world").unwrap();
+        // শেষ chunk এর পর আর encrypt নয়।
+        assert!(enc.encrypt_chunk(2, true, b"extra").is_err());
         let dec = ChunkCipher::with_prefix(&fk, [7u8; 16], enc.prefix());
         assert_eq!(dec.decrypt_chunk(0, false, &c0).unwrap(), b"hello ");
         // Chunk অদলবদল করলে ধরা পড়বে।

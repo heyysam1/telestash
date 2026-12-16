@@ -662,6 +662,11 @@ fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     if missing.len() != entry.missing_parts.len() {
         return false;
     }
+    // Addressed আর missing disjoint হতে হবে এমন নয়:
+    // সন্দেহজনক (geometry/conflict) part ঠিকানা সহই missing
+    // চিহ্নিত থাকে, যাতে পরে যাচাই/মোছা যায় আর entry টা
+    // snapshot এ লিখে আবার পড়া যায়। Missing অখালি মানেই
+    // file অসম্পূর্ণ, download ওই part ব্যবহার করে না।
     let covered: BTreeSet<u32> = address_indexes.union(&missing).copied().collect();
     let part_count = covered.len();
     if part_count == 0

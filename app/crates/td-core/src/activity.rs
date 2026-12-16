@@ -196,6 +196,11 @@ fn json_escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // U+2028/U+2029 JSON এ বৈধ হলেও অনেক parser/
+            // viewer এ line break ধরা হয়, এক লাইনের log
+            // ভেঙে যেত। Escape করলে সব জায়গায় নিরাপদ।
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -728,10 +733,13 @@ mod tests {
     #[test]
     fn log_json_line_and_binary_round_trip() {
         let mut e = entry(ts(2026, 12, 14, 6), 1, LogKind::Upload, 1234);
-        e.name = Some("a \"quoted\" \\ নাম.jpg".into());
+        e.name = Some("a \"quoted\" \\ নাম\u{2028}line\u{2029}break.jpg".into());
         let line = e.to_json_line();
         assert!(line.contains("\"kind\":\"upload\""));
         assert!(line.contains("\\\"quoted\\\""));
+        // U+2028/U+2029 raw থাকবে না, escape হয়ে এক লাইন থাকবে।
+        assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}'));
+        assert!(line.contains("\\u2028") && line.contains("\\u2029"));
         assert!(line.contains("\"bytes\":1234"));
 
         let entries = vec![
