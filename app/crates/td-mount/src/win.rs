@@ -32,7 +32,7 @@ use crate::ipc::{
     normalize_path, pipe_name_for_sid, pipe_sid_from_name, AppOffBackend, AppState, DriveBackend,
     IpcClient, PIPE_NAME_PREFIX,
 };
-use crate::{wildcard_match, Node, NodeKind, VfsError};
+use crate::{wildcard_match, CallerCache, Node, NodeKind, VfsError};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -47,9 +47,10 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// service এর পাশের TeleStash.exe। মিল না হলে connection বাদ।
 /// Process এর user SID। Drive শুধু app owner user এর: অন্য
 /// interactive user (IU) একই PC তে login করে থাকলেও owner
-/// এর file পাবে না। প্রতিবার টাটকা যাচাই হয়, PID cache করা
-/// হয় না, তাই PID আবার ব্যবহার হলেও পুরনো অনুমতি টেকে না;
-/// তৈরির সময় মেলানোর দরকার নেই।
+/// এর file পাবে না। সিদ্ধান্তটা (pid, তৈরির সময়) ধরে মনে
+/// থাকে (F03, [`CallerCache`]), তাই PID আবার ব্যবহার হলেও
+/// পুরনো অনুমতি টেকে না, আবার প্রতি read/write chunk এ
+/// token খুলে SID বেরও করতে হয় না।
 fn process_user_sid(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -104,6 +105,34 @@ fn process_user_sid(pid: u32) -> Option<String> {
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
         LocalFree(sid_string as _);
         Some(sid)
+    }
+}
+
+/// Process তৈরির সময় (FILETIME এর দুই অংশ মিলিয়ে এক
+/// সংখ্যা)। PID এর সাথে জুড়ে process টার পরিচয়: PID আবার
+/// ব্যবহার হলে তৈরির সময় আলাদা হবেই। জানা না গেলে 0,
+/// তখন caller cache ব্যবহার হয় না, প্রতিবার পুরো যাচাই।
+fn process_creation_time(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return 0;
+        }
+        // windows-sys এর FILETIME এ Default নেই, zeroed ই পথ।
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(process);
+        if ok == 0 {
+            return 0;
+        }
+        ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
     }
 }
 
@@ -287,6 +316,9 @@ pub struct WinFs {
     /// user এর নয়। App বন্ধ হলেও থাকে।
     owner_sid: Mutex<Option<String>>,
     sd_cache: Mutex<Option<(String, Vec<u8>)>>,
+    /// Caller যাচাইয়ের হিসাব (F03): প্রতি chunk এ token/SID
+    /// যাচাই নয়, (pid, তৈরির সময়) ধরে সিদ্ধান্ত মনে থাকে।
+    caller_cache: Mutex<CallerCache>,
 }
 
 /// Drive এর security descriptor: SYSTEM full, app owner
@@ -347,6 +379,7 @@ impl WinFs {
             pending_flushes: Mutex::new(Vec::new()),
             owner_sid: Mutex::new(None),
             sd_cache: Mutex::new(None),
+            caller_cache: Mutex::new(CallerCache::new()),
         }
     }
 
@@ -457,9 +490,13 @@ impl WinFs {
 
     /// ডাক দেওয়া process টা owner user এর কিনা। Owner জানা
     /// না থাকলে app-off notice, সবার জন্য খোলা। SYSTEM
-    /// (pid 4 / S-1-5-18) সবসময় পারবে। SID প্রতিটা ডাকে
-    /// টাটকা বের করা হয়, PID ধরে রাখা হয় না, তাই PID
-    /// আবার ব্যবহার হলেও আগের user এর অনুমতি ফিরে আসে না।
+    /// (pid 4 / S-1-5-18) সবসময় পারবে। একই process এর
+    /// সিদ্ধান্ত (pid, তৈরির সময়) ধরে মনে থাকে (F03): প্রতি
+    /// read/write chunk এ process খুলে token থেকে SID বের
+    /// করা হতো, একটা WinFsp write এ তিনবার পর্যন্ত। PID
+    /// আবার ব্যবহার হলে তৈরির সময় মিলবে না, আবার পুরো
+    /// যাচাই হবে। যাচাই ব্যর্থ হলে (SID পাওয়া যায়নি)
+    /// সিদ্ধান্ত মনে থাকে না, পরের ডাকে আবার চেষ্টা হয়।
     fn caller_allowed(&self) -> bool {
         let owner = self
             .owner_sid
@@ -476,10 +513,24 @@ impl WinFs {
         if pid == 0 {
             return false;
         }
+        let created = process_creation_time(pid);
+        if let Some(allowed) = self
+            .caller_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&owner, pid, created)
+        {
+            return allowed;
+        }
         let Some(sid) = process_user_sid(pid) else {
             return false;
         };
-        sid == owner || sid == "S-1-5-18"
+        let allowed = sid == owner || sid == "S-1-5-18";
+        self.caller_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(&owner, pid, created, allowed);
+        allowed
     }
 
     fn read_op<T>(

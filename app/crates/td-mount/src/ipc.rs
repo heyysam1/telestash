@@ -22,7 +22,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::{ContentStore, Node, NodeKind, Vfs, VfsError, ROOT_INO};
+use crate::{Node, NodeKind, VfsError, ROOT_INO};
 
 /// Named pipe এর নামের শুরু। পুরো নামে app owner user এর SID
 /// থাকে: একই PC তে অন্য user এর app একই pipe দখল করে drive
@@ -804,116 +804,9 @@ pub fn normalize_path(path: &str) -> String {
     }
 }
 
-// ---- মূল app এর দিক: Vfs দিয়ে উত্তর ----
-
-/// একটা request এর উত্তর Vfs থেকে। মূল app pipe server এ এটা
-/// ডাকবে, test এও এটাই চলে, যাতে দুই দিক একই নিয়মে থাকে।
-pub fn handle_request<S: ContentStore>(
-    vfs: &mut Vfs<S>,
-    req: &Request,
-    state: AppState,
-    now_unix: i64,
-) -> Response {
-    if let Request::Hello { .. } = req {
-        // নিজের version জানানো, client এরটা ফিরিয়ে দেওয়া নয়,
-        // নইলে version অমিল কখনো ধরা পড়ত না।
-        return Response::Hello {
-            version: PROTOCOL_VERSION,
-            state,
-        };
-    }
-    if state == AppState::Locked {
-        return Response::Error(VfsError::ReadOnly);
-    }
-    let result: Result<Response, VfsError> = (|| {
-        Ok(match req {
-            Request::Hello { .. } => unreachable!(),
-            Request::Lookup { path } => Response::Node(vfs.resolve_path(path)?),
-            Request::ReadDir { path } => {
-                let node = vfs.resolve_path(path)?;
-                Response::Entries(vfs.readdir(node.ino)?)
-            }
-            Request::Read { path, offset, size } => {
-                let node = vfs.resolve_path(path)?;
-                let size = (*size).min((MAX_FRAME / 2) as u32);
-                Response::Data(vfs.read(node.ino, *offset, size)?)
-            }
-            Request::Write { path, offset, data } => {
-                let node = vfs.resolve_path(path)?;
-                Response::Written(vfs.write(node.ino, *offset, data)?)
-            }
-            Request::Create { path, directory } => {
-                let (parent, name) = vfs.parent_of(path)?;
-                if *directory {
-                    Response::Node(vfs.mkdir(parent, &name)?)
-                } else {
-                    Response::Node(vfs.create_file(parent, &name)?)
-                }
-            }
-            Request::Remove { path, directory } => {
-                let (parent, name) = vfs.parent_of(path)?;
-                if *directory {
-                    vfs.rmdir(parent, &name, now_unix)?;
-                } else {
-                    vfs.unlink(parent, &name, now_unix)?;
-                }
-                Response::Ok
-            }
-            Request::Rename { from, to, replace } => {
-                let (from_parent, from_name) = vfs.parent_of(from)?;
-                let (to_parent, to_name) = vfs.parent_of(to)?;
-                vfs.rename(
-                    from_parent,
-                    &from_name,
-                    to_parent,
-                    &to_name,
-                    *replace,
-                    now_unix,
-                )?;
-                Response::Ok
-            }
-            Request::Truncate { path, size } => {
-                let node = vfs.resolve_path(path)?;
-                vfs.truncate(node.ino, *size)?;
-                Response::Ok
-            }
-            Request::Flush { .. } => Response::Ok,
-        })
-    })();
-    match result {
-        Ok(resp) => resp,
-        Err(err) => Response::Error(err),
-    }
-}
-
-/// Pipe এর ওপাশে বসে উত্তর দেওয়া, মূল app এর server loop এর
-/// ভিতরটা। ওপাশ বন্ধ হলে Ok ফেরত, ভুল frame এ error।
-pub fn serve<S: ContentStore, T: Read + Write>(
-    vfs: &mut Vfs<S>,
-    stream: &mut T,
-    state: impl Fn() -> AppState,
-    now_unix: impl Fn() -> i64,
-) -> io::Result<()> {
-    loop {
-        let payload = match read_frame(stream) {
-            Ok(payload) => payload,
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let req = decode_request(&payload)?;
-        let resp = handle_request(vfs, &req, state(), now_unix());
-        write_frame(stream, &encode_response(&resp))?;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    // এই দুটো শুধু Unix socket test এ লাগে, Windows এ unused।
-    #[cfg(unix)]
-    use crate::MemoryStore;
-    #[cfg(unix)]
-    use td_core::index::DriveIndex;
 
     #[test]
     fn request_response_roundtrip() {
@@ -1033,19 +926,173 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Protocol test এর নকল backend: path ধরে memory তে file।
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct FakeBackend {
+        files: std::collections::HashMap<String, Vec<u8>>,
+        dirs: Vec<String>,
+    }
+
+    #[cfg(unix)]
+    impl FakeBackend {
+        fn node(&self, path: &str) -> Result<Node, VfsError> {
+            let name = path.rsplit('/').next().unwrap_or("").to_string();
+            if path == "/" || self.dirs.iter().any(|d| d == path) {
+                return Ok(Node {
+                    ino: 0,
+                    kind: NodeKind::Directory,
+                    size: 0,
+                    name,
+                });
+            }
+            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            Ok(Node {
+                ino: 0,
+                kind: NodeKind::RegularFile,
+                size: data.len() as u64,
+                name,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    impl DriveBackend for FakeBackend {
+        fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+            self.node(path)
+        }
+        fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+            let prefix = if path == "/" {
+                "/".to_string()
+            } else {
+                format!("{path}/")
+            };
+            let mut out = Vec::new();
+            for dir in &self.dirs {
+                if dir.starts_with(&prefix) && !dir[prefix.len()..].contains('/') {
+                    out.push(self.node(dir)?);
+                }
+            }
+            let files: Vec<String> = self.files.keys().cloned().collect();
+            for file in files {
+                if file.starts_with(&prefix) && !file[prefix.len()..].contains('/') {
+                    out.push(self.node(&file)?);
+                }
+            }
+            Ok(out)
+        }
+        fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let start = (offset as usize).min(data.len());
+            let end = data.len().min(start + size as usize);
+            Ok(data[start..end].to_vec())
+        }
+        fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+            let buf = self.files.entry(path.to_string()).or_default();
+            let end = offset as usize + data.len();
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[offset as usize..end].copy_from_slice(data);
+            Ok(data.len() as u32)
+        }
+        fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+            if directory {
+                self.dirs.push(path.to_string());
+            } else {
+                self.files.entry(path.to_string()).or_default();
+            }
+            self.node(path)
+        }
+        fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+            if directory {
+                self.dirs.retain(|d| d != path);
+                Ok(())
+            } else {
+                self.files
+                    .remove(path)
+                    .map(|_| ())
+                    .ok_or(VfsError::NotFound)
+            }
+        }
+        fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
+            let data = self.files.remove(from).ok_or(VfsError::NotFound)?;
+            self.files.insert(to.to_string(), data);
+            Ok(())
+        }
+        fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+            let buf = self.files.entry(path.to_string()).or_default();
+            buf.resize(size as usize, 0);
+            Ok(())
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn client_and_server_over_socket() {
         use std::os::unix::net::UnixStream;
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
-            let mut vfs = Vfs::new(DriveIndex::new(), MemoryStore::default());
-            serve(
-                &mut vfs,
-                &mut server_stream,
-                || AppState::Ready,
-                || 1_700_000_000,
-            )
+            // আসল dispatch মূল app এর MountBackend এ, এখানে
+            // শুধু protocol যাচাই: নকল backend, frame ধরে উত্তর।
+            let mut backend = FakeBackend::default();
+            loop {
+                let payload = match read_frame(&mut server_stream) {
+                    Ok(payload) => payload,
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return,
+                    Err(err) => panic!("{err}"),
+                };
+                let req = decode_request(&payload).unwrap();
+                let resp = match &req {
+                    Request::Hello { .. } => Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        state: AppState::Ready,
+                    },
+                    Request::Lookup { path } => match backend.lookup(path) {
+                        Ok(node) => Response::Node(node),
+                        Err(e) => Response::Error(e),
+                    },
+                    Request::ReadDir { path } => match backend.readdir(path) {
+                        Ok(entries) => Response::Entries(entries),
+                        Err(e) => Response::Error(e),
+                    },
+                    Request::Read { path, offset, size } => {
+                        match backend.read(path, *offset, *size) {
+                            Ok(data) => Response::Data(data),
+                            Err(e) => Response::Error(e),
+                        }
+                    }
+                    Request::Write { path, offset, data } => {
+                        match backend.write(path, *offset, data) {
+                            Ok(n) => Response::Written(n),
+                            Err(e) => Response::Error(e),
+                        }
+                    }
+                    Request::Create { path, directory } => match backend.create(path, *directory) {
+                        Ok(node) => Response::Node(node),
+                        Err(e) => Response::Error(e),
+                    },
+                    Request::Remove { path, directory } => match backend.remove(path, *directory) {
+                        Ok(()) => Response::Ok,
+                        Err(e) => Response::Error(e),
+                    },
+                    Request::Rename { from, to, replace } => {
+                        match backend.rename(from, to, *replace) {
+                            Ok(()) => Response::Ok,
+                            Err(e) => Response::Error(e),
+                        }
+                    }
+                    Request::Truncate { path, size } => match backend.truncate(path, *size) {
+                        Ok(()) => Response::Ok,
+                        Err(e) => Response::Error(e),
+                    },
+                    Request::Flush { path } => match backend.flush(path) {
+                        Ok(()) => Response::Ok,
+                        Err(e) => Response::Error(e),
+                    },
+                };
+                write_frame(&mut server_stream, &encode_response(&resp)).unwrap();
+            }
         });
         let mut client = IpcClient::connect(client_stream).unwrap();
         assert_eq!(client.state, AppState::Ready);
@@ -1065,6 +1112,6 @@ mod tests {
         assert!(client.readdir("/Docs").unwrap().is_empty());
 
         drop(client);
-        server.join().unwrap().unwrap();
+        server.join().unwrap();
     }
 }
