@@ -36,7 +36,10 @@ fn parse_drive_letter(text: &str) -> Option<String> {
     let bytes = text.trim().as_bytes();
     let valid = !bytes.is_empty()
         && (bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == b':'))
-        && bytes[0].is_ascii_alphabetic();
+        && bytes[0].is_ascii_alphabetic()
+        // HKLM key is Users-modify: a planted "C" must never
+        // mount over the system drive. A/B are floppy letters.
+        && bytes[0].to_ascii_uppercase() >= b'D';
     if valid {
         Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
     } else {
@@ -343,17 +346,17 @@ fn main() {
     }
 
     // Drive letter আকার যাচাই, ভুল মান WinFsp এ যাবে না।
+    // --mount ও একই নিয়ম: A/B/C কখনো নয়, registry পথের মতোই।
     let fallback = match &mount_arg {
-        Some(value) => {
-            let valid = value.len() == 2
-                && value.as_bytes()[0].is_ascii_alphabetic()
-                && value.as_bytes()[1] == b':';
-            if !valid {
-                eprintln!("td-service: mount point হতে হবে একটা drive letter, যেমন T:");
+        Some(value) => match parse_drive_letter(value) {
+            Some(letter) => letter,
+            None => {
+                eprintln!(
+                    "td-service: mount point হতে হবে D: থেকে Z: এর একটা drive letter, যেমন T:"
+                );
                 std::process::exit(2);
             }
-            format!("{}:", value.as_bytes()[0] as char).to_uppercase()
-        }
+        },
         None => "T:".to_string(),
     };
 
@@ -406,6 +409,8 @@ mod tests {
     fn drive_letter_exact_shape_only() {
         assert_eq!(parse_drive_letter("T").as_deref(), Some("T:"));
         assert_eq!(parse_drive_letter("t:").as_deref(), Some("T:"));
+        assert_eq!(parse_drive_letter("C"), None);
+        assert_eq!(parse_drive_letter("c:"), None);
         // Registry trim সব জায়গায় একই: app/installer এর
         // মতো বাইরের ফাঁক চলবে, ভিতরের আকার কঠোর।
         assert_eq!(parse_drive_letter(" T ").as_deref(), Some("T:"));
