@@ -442,13 +442,15 @@ pub fn spawn_mount_backend<B: DriveBackend + Send + 'static>(
 fn is_mac_junk(name: &str) -> bool {
     name.starts_with("._")
         || matches!(
-            name,
-            ".DS_Store"
-                | ".Spotlight-V100"
+            name.to_ascii_lowercase().as_str(),
+            ".ds_store"
+                | ".spotlight-v100"
                 | ".fseventsd"
-                | ".Trashes"
-                | ".TemporaryItems"
-                | ".DocumentRevisions-V100"
+                | ".trashes"
+                | ".temporaryitems"
+                | ".documentrevisions-v100"
+                | ".appledouble"
+                | ".volumeicon.icns"
         )
 }
 
@@ -567,6 +569,20 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         let entries = self.with(|b| b.readdir(&path))?;
         Ok(entries
             .into_iter()
+            // আগের/অন্য platform থেকে index এ ঢুকে থাকা Mac
+            // জঞ্জাল Finder এ দেখানো নয়, lookup ও ENOENT
+            // দেয় বলে ghost entry হয়ে থাকত।
+            .filter(|node| {
+                #[cfg(target_os = "macos")]
+                {
+                    !is_mac_junk(&node.name)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = &node.name;
+                    true
+                }
+            })
             .map(|node| {
                 let child = join_path(&path, &node.name);
                 self.remember(node, &child)
