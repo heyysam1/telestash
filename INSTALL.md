@@ -60,8 +60,10 @@ your own files, the app never mounts over them; it uses the
 next free name instead, such as `~/TeleStash-2`, and shows
 the folder it picked in the app status.
 
-1. Install [macFUSE](https://macfuse.github.io/) and a recent
-   macOS. The first time, allow macFUSE in System Settings,
+1. Use macOS 26 or later: the folder mount uses macFUSE's
+   FSKit backend, and older macOS versions are not supported.
+   Install [macFUSE](https://macfuse.github.io/). The first time,
+   allow macFUSE in System Settings,
    General, Login Items & Extensions, File System Extensions.
 2. Get the app: CI builds an unsigned macOS binary
    (`telestash-macos-binaries` artifact), or build from source

@@ -66,7 +66,7 @@ See [INSTALL.md](INSTALL.md) for installation and building from source.
 
 Setup is simple: install the app, sign in with your Telegram account, create or choose a private channel, set a passphrase, and write down your recovery codes on paper. The drive then appears in your file manager.
 
-On a Mac there is no drive letter: Tele Stash appears as a folder, `~/TeleStash`, and works like a drive inside it. Install [macFUSE](https://macfuse.github.io/) first, and the first time, allow it in System Settings, General, Login Items & Extensions, File System Extensions. The Mac build is not signed with a paid Apple certificate, so the first launch may also need right-click, Open. See [INSTALL.md](INSTALL.md).
+On a Mac there is no drive letter: Tele Stash appears as a folder, `~/TeleStash`, and works like a drive inside it. This requires macOS 26 or later because the folder mount uses macFUSE's FSKit backend; older macOS versions are not supported. Install [macFUSE](https://macfuse.github.io/) first, and the first time, allow it in System Settings, General, Login Items & Extensions, File System Extensions. The Mac build is not signed with a paid Apple certificate, so the first launch may also need right-click, Open. See [INSTALL.md](INSTALL.md).
 
 To remove the drive, use **Remove drive** in Settings. Uninstalling removes the drive and the background service completely. Your files in the Telegram channel are never touched by removing or uninstalling.
 
