@@ -884,10 +884,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     if td_app::install::connection_is_metered() == Some(true) {
         engine.queue.metered_pause = true;
     }
-    engine.transport().set_rate_limits(
-        engine.settings.upload_limit_kbps,
-        engine.settings.download_limit_kbps,
-    );
+    let (upload_kbps, download_kbps) = engine.effective_rate_limits_kbps();
+    engine
+        .transport()
+        .set_rate_limits(upload_kbps, download_kbps);
     let mut status = String::new();
     // Session থাকলে login ধাপ বাদ, আগের channel থাকলে সেটাই বেছে
     // passphrase ধাপে যাওয়া। Network না থাকলে error লেখা থাকবে।
@@ -1035,6 +1035,12 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         queued = true;
                     }
                     if engine.is_unlocked() {
+                        // Device speed limit sync এর পর বদলাতে
+                        // পারে, প্রতি tick এ transport এ বসানো।
+                        let (upload_kbps, download_kbps) = engine.effective_rate_limits_kbps();
+                        engine
+                            .transport()
+                            .set_rate_limits(upload_kbps, download_kbps);
                         let timeout = engine.settings.lock_timeout_min;
                         if timeout > 0
                             && now_unix()

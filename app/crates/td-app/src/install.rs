@@ -483,6 +483,11 @@ pub fn change_drive_letter(
     }
     if !drive_present {
         store.write_letter(new)?;
+        if store.read_letter() != Some(new) {
+            return Err(format!(
+                "Drive letter {new}: could not be recorded. It is still {old}:."
+            ));
+        }
         return Ok(LetterChange {
             letter: new,
             warning: icon.clear_drive_icon(old).err(),
@@ -499,15 +504,35 @@ pub fn change_drive_letter(
     if let Err(e) = service.start_service() {
         // নতুন letter এ mount হয়নি (মাঝখানে অন্য কিছু letter
         // টা নিয়ে নিতে পারে): পুরনো letter ফিরিয়ে চালু।
-        let _ = store.write_letter(old);
-        return Err(match service.start_service() {
-            Ok(()) => format!(
+        // Rollback লেখা সফল কিনা যাচাই ছাড়া "back on old"
+        // বলা যাবে না: registry নতুন letter এ থাকলে service
+        // আবার নতুন letter এই উঠবে বা ব্যর্থ হবে।
+        let rollback = store.write_letter(old).and_then(|()| {
+            if store.read_letter() == Some(old) {
+                Ok(())
+            } else {
+                Err(format!("registry still does not show {old}:"))
+            }
+        });
+        return Err(match (rollback, service.start_service()) {
+            (Ok(()), Ok(())) => format!(
                 "Drive could not move to {new}: ({e}). It is back on {old}:."
             ),
-            Err(restart) => format!(
+            (Err(rollback), Ok(())) => format!(
+                "Drive could not move to {new}: ({e}), and restoring {old}: failed ({rollback})."
+            ),
+            (Ok(()), Err(restart)) => format!(
                 "Drive could not move to {new}: ({e}), and restarting on {old}: also failed ({restart})."
             ),
+            (Err(rollback), Err(restart)) => format!(
+                "Drive could not move to {new}: ({e}), restoring {old}: failed ({rollback}), and restarting also failed ({restart})."
+            ),
         });
+    }
+    if store.read_letter() != Some(new) {
+        return Err(format!(
+            "Drive started, but the recorded letter is not {new}:. Check Settings before restarting."
+        ));
     }
     // Drive নতুন letter এ উঠেছে। Icon/label ও সরবে; ব্যর্থ
     // হলে warning, drive ফেরত নেওয়া হবে না।
@@ -951,13 +976,18 @@ mod tests {
         letter: Option<char>,
         enabled: Option<bool>,
         fail_write_letter: bool,
+        fail_second_write_letter: bool,
+        write_letter_calls: usize,
     }
     impl DriveStateStore for MockStore {
         fn read_letter(&mut self) -> Option<char> {
             self.letter
         }
         fn write_letter(&mut self, letter: char) -> Result<(), String> {
-            if self.fail_write_letter {
+            self.write_letter_calls += 1;
+            if self.fail_write_letter
+                || (self.fail_second_write_letter && self.write_letter_calls == 2)
+            {
                 return Err("letter লেখা যায়নি".into());
             }
             self.letter = Some(letter);
@@ -1161,6 +1191,46 @@ mod tests {
         assert!(svc.0.running, "পুরনো letter এ drive ফিরেছে");
         assert_eq!(store.letter, Some('T'));
         assert_eq!(icon.set_for, None, "icon সরেনি");
+    }
+
+    #[test]
+    fn letter_change_rollback_write_failure_is_reported() {
+        struct FailFirstStart(MockService);
+        impl ServiceControl for FailFirstStart {
+            fn stop_service(&mut self) -> Result<(), String> {
+                self.0.stop_service()
+            }
+            fn start_service(&mut self) -> Result<(), String> {
+                if self.0.starts == 0 {
+                    self.0.starts += 1;
+                    return Err("mount ব্যর্থ".into());
+                }
+                self.0.start_service()
+            }
+        }
+        let mut svc = FailFirstStart(MockService {
+            running: true,
+            ..Default::default()
+        });
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            fail_second_write_letter: true,
+            ..Default::default()
+        };
+        let err = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            'X',
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("restoring T: failed"), "{err}");
+        assert!(!err.contains("back on T:"), "{err}");
+        assert_eq!(store.letter, Some('X'));
     }
 
     #[test]
