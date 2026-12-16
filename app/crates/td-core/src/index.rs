@@ -1,6 +1,6 @@
 //! Index আর recovery: কোন file কোন folder এ, তার part গুলো কোথায়।
 //!
-//! মূল নীতি (PLAN.md): **channel নিজেই source of truth, PC র index
+//! মূল নীতি: **channel নিজেই source of truth, PC র index
 //! শুধু ফেলে দেওয়ার মতো cache।** তালিকা চার স্তরে থাকে:
 //!
 //! 1. প্রতিটা part এর caption এ encrypted recovery record, 1024
@@ -45,6 +45,18 @@ pub const MAX_CAPTION_NAME_BYTES: usize = 200;
 
 /// Trash থেকে আসল মোছার আগে grace period: 30 দিন।
 pub const TRASH_GRACE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Journal counter/revision/lamport এর ঊর্ধ্বসীমা। আসল ব্যবহারে
+/// এত বড় মান অসম্ভব; সীমা ছাড়া ভুয়া record counter MAX এ
+/// বসিয়ে পরের সব local record একই পরিচয়ে আটকে দিত, আর
+/// revision saturating হয়ে দ্বন্দ্ব যাচাই অর্থহীন হতো।
+pub const MAX_JOURNAL_SEQUENCE: u64 = 1 << 62;
+pub const MAX_REVISION: u64 = 1 << 62;
+
+/// Trash সময় record সময় থেকে এতটার বেশি পেছনে/সামনে হলে
+/// ভুয়া ধরা হয়: আসল client দুটোতেই একই now বসায়, clock
+/// skew এর জন্য দুই দিন ছাড়। Backdate করে grace এড়ানো যাবে না।
+pub const TRASH_TIME_SKEW_SECS: i64 = 2 * 24 * 60 * 60;
 
 /// File/folder এর নাম চলবে কিনা। Drive টা Windows Explorer এ
 /// T: হিসেবে ওঠে, তাই Windows এ চলবে না এমন নাম (সংরক্ষিত
@@ -104,11 +116,25 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// (ﬁ ligature বনাম fi) আলাদাই থাকে, Windows এও আলাদা।
 pub fn name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    name.nfc()
-        .collect::<String>()
-        .to_lowercase()
+    // শুধু lowercase এ ß/SS আর final sigma ς/Σ আলাদা
+    // থেকে যেত, অথচ case-insensitive file system এ একই
+    // নাম। Uppercase হয়ে আবার lowercase করলে ওই জোড়া
+    // মেলে; compatibility ligature (ﬁ) uppercase এ FI
+    // হয়ে যেত বলে সেটা আগেই নিজের রূপে ফেরানো হয়।
+    let folded: String = name
         .nfc()
-        .collect()
+        .collect::<String>()
+        .chars()
+        .flat_map(|c| match c {
+            '\u{fb00}'..='\u{fb06}' => vec![c],
+            // ẞ uppercase এ নিজেই থাকে, lowercase এ ß হয়,
+            // SS এর সাথে মিলত না: দুটোই ss।
+            'ß' | 'ẞ' => vec!['s', 's'],
+            _ => c.to_uppercase().collect(),
+        })
+        .collect::<String>()
+        .to_lowercase();
+    folded.nfc().collect()
 }
 
 /// দুটো নাম একই folder এ গুলিয়ে যাবে কিনা। Windows file system
@@ -786,7 +812,7 @@ fn read_file(r: &mut Reader) -> Result<FileEntry> {
 // প্রতিটা record এ sequence (পুরো drive এ একটানা নম্বর), কোন device
 // থেকে এসেছে, আর বদলের ক্ষেত্রে base_revision থাকে। দুই device একই
 // file একসাথে বদলালে দ্বিতীয়টার base_revision মিলবে না, সেটা
-// conflict হিসেবে ফিরবে, চুপচাপ overwrite হবে না (PLAN.md র নিয়ম)।
+// conflict হিসেবে ফিরবে, চুপচাপ overwrite হবে না।
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1007,9 +1033,11 @@ impl DriveIndex {
             kind,
             also_gap: None,
         };
-        if seq == 0 {
+        if seq == 0 || seq > MAX_JOURNAL_SEQUENCE || env.lamport > MAX_JOURNAL_SEQUENCE {
             // Counter 1 থেকে শুরু। 0 এলে duplicate ধরা যেত না,
-            // একই record বারবার প্রয়োগ হতো।
+            // একই record বারবার প্রয়োগ হতো। ঊর্ধ্বসীমার বাইরের
+            // counter/lamport ভুয়া: seen/watermark বিষিয়ে পরের
+            // local record এর পরিচয়ই আটকে দিত।
             return Err(conflict(ConflictKind::InvalidRecord));
         }
         // Dedup শুধু (device_id, counter) পরিচয়ে। অন্য device
@@ -1131,6 +1159,7 @@ impl DriveIndex {
         // ভাঙে, root এর id ও তাই বাতিল।
         if validate_name(&entry.name).is_err()
             || entry.revision == 0
+            || entry.revision > MAX_REVISION
             || !file_entry_structure_ok(entry)
             || entry.trashed != entry.trashed_unix.is_some()
             || self.folders.contains_key(&entry.id)
@@ -1205,10 +1234,43 @@ impl DriveIndex {
             kind,
             also_gap: None,
         };
+        let base_revision_of = match &env.record {
+            JournalRecord::FolderRenamed { base_revision, .. }
+            | JournalRecord::FolderMoved { base_revision, .. }
+            | JournalRecord::FolderTrashed { base_revision, .. }
+            | JournalRecord::FolderRestored { base_revision, .. }
+            | JournalRecord::FileUpdated { base_revision, .. }
+            | JournalRecord::FileRenamed { base_revision, .. }
+            | JournalRecord::FileMoved { base_revision, .. }
+            | JournalRecord::FileTrashed { base_revision, .. }
+            | JournalRecord::FileRestored { base_revision, .. }
+            | JournalRecord::FilePurgeStarted { base_revision, .. }
+            | JournalRecord::FilePurged { base_revision, .. } => Some(*base_revision),
+            _ => None,
+        };
+        if base_revision_of.is_some_and(|base| base >= MAX_REVISION) {
+            return Err(conflict(ConflictKind::InvalidRecord));
+        }
+        // Trashed entry সরাসরি বসিয়ে trash সময় পেছানো যাবে
+        // না: আসল client trashed entry তৈরি করে না, trash
+        // আলাদা record এ আসে। তবু এলে সময় record সময়ের
+        // কাছাকাছি হতে হবে।
+        let trashed_entry_time = match &env.record {
+            JournalRecord::FolderCreated { entry } if entry.trashed => entry.trashed_unix,
+            JournalRecord::FileAdded { entry } if entry.trashed => entry.trashed_unix,
+            JournalRecord::FileUpdated { entry, .. } if entry.trashed => entry.trashed_unix,
+            _ => None,
+        };
+        if trashed_entry_time
+            .is_some_and(|at| at.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS)
+        {
+            return Err(conflict(ConflictKind::InvalidRecord));
+        }
         match &env.record {
             JournalRecord::FolderCreated { entry } => {
                 if entry.id == ROOT_FOLDER_ID
                     || entry.revision == 0
+                    || entry.revision > MAX_REVISION
                     || validate_name(&entry.name).is_err()
                     || entry.parent.is_none()
                     || entry.parent == Some(entry.id)
@@ -1256,6 +1318,12 @@ impl DriveIndex {
                 }
                 if self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
                     return Err(conflict(ConflictKind::InvalidRecord));
+                }
+                // Placeholder বদলানোর পথে চক্র: C-এর parent
+                // অজানা P placeholder, পরে P-এর parent C এলে
+                // P<->C চক্র হয়ে subtree root থেকে ছিন্ন হতো।
+                if self.is_descendant(&parent, &entry.id) {
+                    return Err(conflict(ConflictKind::InvalidMove));
                 }
                 if !self.folders.contains_key(&parent) && !self.ensure_placeholder_folder(parent) {
                     return Err(conflict(ConflictKind::MissingFolder));
@@ -1360,7 +1428,9 @@ impl DriveIndex {
                 at_unix,
                 base_revision,
             } => {
-                if *id == ROOT_FOLDER_ID {
+                if *id == ROOT_FOLDER_ID
+                    || at_unix.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS
+                {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.folders.get(id).is_some_and(|f| f.revision == 0) {
@@ -1628,6 +1698,9 @@ impl DriveIndex {
                 at_unix,
                 base_revision,
             } => {
+                if at_unix.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 if self
                     .files
                     .get(id)
@@ -1702,13 +1775,15 @@ impl DriveIndex {
                 }
                 match self.files.get(id) {
                     None => {
-                        // Entry আগেই সরানো থাকলেও intent টা
-                        // tombstone হিসেবে থাকে, stale addition
-                        // ফিরবে না।
-                        if !self.purged.contains(id) {
-                            self.purging.insert(*id);
+                        // অজানা id তে intent বসালে ভবিষ্যতের
+                        // আসল file ওই id তে চিরদিন আটকাত
+                        // (tombstone poisoning)। শুধু আগেই শুরু
+                        // হওয়া/শেষ হওয়া purge এর duplicate চলবে।
+                        if self.purging.contains(id) || self.purged.contains(id) {
+                            Ok(())
+                        } else {
+                            Err(conflict(ConflictKind::InvalidRecord))
                         }
-                        Ok(())
                     }
                     Some(file) if file.revision != *base_revision => {
                         Err(conflict(ConflictKind::RevisionMismatch {
@@ -1717,6 +1792,16 @@ impl DriveIndex {
                         }))
                     }
                     Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
+                    Some(file)
+                        if !self.purging.contains(id)
+                            && file.trashed_unix.is_none_or(|t| {
+                                env.timestamp_unix < t.saturating_add(TRASH_GRACE_SECS)
+                            }) =>
+                    {
+                        // Grace period শেষের আগে purge শুরু নয়,
+                        // record টা যেই পাঠাক।
+                        Err(conflict(ConflictKind::InvalidRecord))
+                    }
                     Some(_) => {
                         // Entry ফেলা হয় না: part ঠিকানা থাকলে
                         // crash এর পর বাকি মোছা শেষ করা যায়।
@@ -1731,13 +1816,22 @@ impl DriveIndex {
                 }
                 match self.files.get(id) {
                     None => {
-                        self.purging.remove(id);
-                        self.purged.insert(*id);
-                        Ok(())
+                        // অজানা id তে tombstone নয় (poisoning)।
+                        if self.purging.contains(id) || self.purged.contains(id) {
+                            self.purging.remove(id);
+                            self.purged.insert(*id);
+                            Ok(())
+                        } else {
+                            Err(conflict(ConflictKind::InvalidRecord))
+                        }
                     }
                     // Purge শুরু হয়ে থাকলে completion ই শেষ কথা,
                     // resumed purge এর base_revision পুরনো/0 হলেও।
-                    Some(file) if self.purging.contains(id) && file.trashed => {
+                    Some(file)
+                        if self.purging.contains(id)
+                            && file.trashed
+                            && (*base_revision == 0 || *base_revision == file.revision) =>
+                    {
                         self.files.remove(id);
                         self.purging.remove(id);
                         self.purged.insert(*id);
@@ -1750,6 +1844,13 @@ impl DriveIndex {
                         }))
                     }
                     Some(file) if !file.trashed => Err(conflict(ConflictKind::InvalidRecord)),
+                    Some(file)
+                        if file.trashed_unix.is_none_or(|t| {
+                            env.timestamp_unix < t.saturating_add(TRASH_GRACE_SECS)
+                        }) =>
+                    {
+                        Err(conflict(ConflictKind::InvalidRecord))
+                    }
                     Some(_) => {
                         self.files.remove(id);
                         self.purging.remove(id);
@@ -2427,10 +2528,13 @@ pub fn read_snapshot(
     }
     let drive_id = r.array()?;
     let sequence = r.varint()?;
-    if sequence == 0 {
+    if sequence == 0 || sequence > MAX_JOURNAL_SEQUENCE {
         return Err(Error::SnapshotCorrupt);
     }
     let journal_sequence = r.varint()?;
+    if journal_sequence > MAX_JOURNAL_SEQUENCE {
+        return Err(Error::SnapshotCorrupt);
+    }
     let created_unix = r.i64()?;
     let previous_hash = r.array()?;
     if sequence == 1 && previous_hash != [0u8; 32] {
@@ -2474,6 +2578,9 @@ pub fn read_snapshot(
         for _ in 0..watermark_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let watermark = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+            if watermark > MAX_JOURNAL_SEQUENCE {
+                return Err(Error::SnapshotCorrupt);
+            }
             if index
                 .journal_watermarks
                 .insert(device_id, watermark)
@@ -2486,7 +2593,10 @@ pub fn read_snapshot(
         for _ in 0..applied_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let sequence = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
-            if sequence == 0 || !index.applied_journal.insert((device_id, sequence)) {
+            if sequence == 0
+                || sequence > MAX_JOURNAL_SEQUENCE
+                || !index.applied_journal.insert((device_id, sequence))
+            {
                 return Err(Error::SnapshotCorrupt);
             }
         }
@@ -2494,11 +2604,17 @@ pub fn read_snapshot(
         for _ in 0..seen_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let seen = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+            if seen > MAX_JOURNAL_SEQUENCE {
+                return Err(Error::SnapshotCorrupt);
+            }
             if index.journal_seen.insert(device_id, seen).is_some() {
                 return Err(Error::SnapshotCorrupt);
             }
         }
         index.journal_lamport = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
+        if index.journal_lamport > MAX_JOURNAL_SEQUENCE {
+            return Err(Error::SnapshotCorrupt);
+        }
         if version >= 4 {
             let purging_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
             for _ in 0..purging_count {
@@ -2561,6 +2677,9 @@ pub fn read_snapshot(
     // mount এ অদৃশ্য/গুলিয়ে যাওয়া file বানাতে পারবে না।
     let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
     for folder in index.folders.values() {
+        if folder.revision > MAX_REVISION {
+            return Err(Error::SnapshotCorrupt);
+        }
         if index.files.contains_key(&folder.id) {
             return Err(Error::SnapshotCorrupt);
         }
@@ -2590,6 +2709,8 @@ pub fn read_snapshot(
         // নইলে ওই file চিরদিন purge এর বাইরে থাকত। উল্টোটা
         // (জীবন্ত অথচ trash সময়) নষ্ট হিসাব।
         if validate_name(&file.name).is_err()
+            || file.revision == 0
+            || file.revision > MAX_REVISION
             || !file_entry_structure_ok(file)
             || (!file.trashed && file.trashed_unix.is_some())
         {
@@ -2679,7 +2800,7 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     }
     let drive_id = r.array::<16>().ok()?;
     let sequence = r.varint().ok()?;
-    if sequence == 0 {
+    if sequence == 0 || sequence > MAX_JOURNAL_SEQUENCE {
         return None;
     }
     let _journal_sequence = r.varint().ok()?;
@@ -2898,8 +3019,8 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     let file_id = r.array()?;
     let folder_id = r.array()?;
     let revision = r.varint()?;
-    if revision == 0 {
-        return Err(Error::Malformed("caption revision 0"));
+    if revision == 0 || revision > MAX_REVISION {
+        return Err(Error::Malformed("caption revision out of range"));
     }
     let name = if r.bool()? {
         Some(r.string(MAX_CAPTION_NAME_BYTES)?)
@@ -3352,13 +3473,22 @@ pub fn rebuild_from_captions(
                 wrapped_file_key: first.wrapped_file_key.clone(),
                 revision: latest_revision,
                 trashed: captions.iter().any(|(c, _)| c.trashed),
+                // Caption এর trash সময় backdate করা থাকলে
+                // rebuild এর পরপরই purge eligible হতো।
+                // Grace অন্তত rebuild থেকে আবার গোনা হয়:
+                // আসল পুরনো trash এর purge দেরি হবে, আগে
+                // মোছা হবে না।
                 trashed_unix: if captions.iter().any(|(c, _)| c.trashed) {
                     Some(
                         captions
                             .iter()
                             .filter_map(|(c, _)| c.trashed_unix)
                             .max()
-                            .unwrap_or(now_unix),
+                            .unwrap_or(now_unix)
+                            .clamp(
+                                now_unix.saturating_sub(TRASH_GRACE_SECS).saturating_add(1),
+                                now_unix,
+                            ),
                     )
                 } else {
                     None
@@ -3618,7 +3748,7 @@ mod tests {
                 4,
                 JournalRecord::FileTrashed {
                     id: file.id,
-                    at_unix: 1000,
+                    at_unix: 1_700_000_000,
                     base_revision: 2,
                 },
             ),
@@ -3635,10 +3765,10 @@ mod tests {
         // Tombstone: grace period এর আগে purge নয়, পরে হয়। Restore
         // করলে আবার purge তালিকা থেকে বেরিয়ে যায়।
         assert!(index
-            .purge_candidates(1000 + TRASH_GRACE_SECS - 1)
+            .purge_candidates(1_700_000_000 + TRASH_GRACE_SECS - 1)
             .is_empty());
         assert_eq!(
-            index.purge_candidates(1000 + TRASH_GRACE_SECS),
+            index.purge_candidates(1_700_000_000 + TRASH_GRACE_SECS),
             vec![file.id]
         );
         let report = index.replay_journal(vec![envelope(
@@ -3651,7 +3781,7 @@ mod tests {
         assert_eq!(report.applied, 1);
         assert!(!index.files[&file.id].trashed);
         assert!(index
-            .purge_candidates(1000 + TRASH_GRACE_SECS * 2)
+            .purge_candidates(1_700_000_000 + TRASH_GRACE_SECS * 2)
             .is_empty());
 
         // Conflict: পুরনো base_revision দিয়ে rename, প্রয়োগ হবে না,
@@ -3778,7 +3908,7 @@ mod tests {
                 upload_limit_bytes_per_sec: None,
                 download_limit_bytes_per_sec: None,
                 monthly_limit_bytes: None,
-                at_unix: 101,
+                at_unix: 1_700_000_000,
             },
         );
         revoke.device_id = [12u8; 16];
@@ -3964,7 +4094,7 @@ mod tests {
             2,
             JournalRecord::FolderTrashed {
                 id: missing_folder,
-                at_unix: 10,
+                at_unix: 1_700_000_000,
                 base_revision: 0,
             },
         )]);
@@ -3990,7 +4120,7 @@ mod tests {
             5,
             JournalRecord::FolderTrashed {
                 id: folder.id,
-                at_unix: 10,
+                at_unix: 1_700_000_000,
                 base_revision: 1,
             },
         )]);
@@ -4000,7 +4130,7 @@ mod tests {
         // roundtrip এর পরও নয়।
         let mut trashed = file.clone();
         trashed.trashed = true;
-        trashed.trashed_unix = Some(1);
+        trashed.trashed_unix = Some(1_700_000_000 - TRASH_GRACE_SECS - 1);
         trashed.revision = 2;
         index.files.insert(trashed.id, trashed);
         index.replay_journal(vec![
@@ -4146,6 +4276,25 @@ mod tests {
     }
 
     #[test]
+    fn folder_created_placeholder_replacement_cannot_cycle() {
+        let mut index = DriveIndex::new();
+        let mut child = test_folder(2, "Child");
+        child.parent = Some([99; 16]);
+        index
+            .apply_journal(&envelope(1, JournalRecord::FolderCreated { entry: child }))
+            .unwrap();
+        let mut parent = test_folder(99, "Parent");
+        parent.parent = Some([2; 16]);
+        let err = index
+            .apply_journal(&envelope(2, JournalRecord::FolderCreated { entry: parent }))
+            .unwrap_err();
+        assert_eq!(err.kind, ConflictKind::InvalidMove);
+        assert_eq!(index.folders[&[99; 16]].revision, 0);
+        assert_eq!(index.folders[&[99; 16]].parent, Some(ROOT_FOLDER_ID));
+        assert_eq!(index.folders[&[2; 16]].parent, Some([99; 16]));
+    }
+
+    #[test]
     fn snapshot_fork_same_sequence_prefers_chain_linked() {
         let dmk = MasterKey::generate();
         let index = DriveIndex::new();
@@ -4182,7 +4331,7 @@ mod tests {
                 12,
                 JournalRecord::FileTrashed {
                     id: file.id,
-                    at_unix: 5000,
+                    at_unix: 1_700_000_000,
                     base_revision: 1,
                 },
             ),
@@ -4209,6 +4358,13 @@ mod tests {
         assert!(names_collide("caf\u{e9}.txt", "cafe\u{301}.txt"));
         assert!(names_collide("CAF\u{c9}.txt", "cafe\u{301}.txt"));
         assert!(!names_collide("caf\u{e9}.txt", "cafe.txt"));
+        assert!(names_collide("straße.txt", "STRASSE.txt"));
+        assert!(names_collide("Σ.txt", "ς.txt"));
+        assert!(!names_collide("\u{fb01}.txt", "fi.txt"));
+        assert!(names_collide("ẞ.txt", "ß.txt"));
+        assert!(names_collide("ẞ.txt", "SS.txt"));
+        assert!(!names_collide("\u{fb05}.txt", "st.txt"));
+        assert!(!names_collide("\u{fb06}.txt", "st.txt"));
     }
 
     #[test]
@@ -4278,7 +4434,7 @@ mod tests {
                 2,
                 JournalRecord::FileTrashed {
                     id: old.id,
-                    at_unix: 10,
+                    at_unix: 1_700_000_000,
                     base_revision: 1,
                 },
             ),
@@ -4298,7 +4454,7 @@ mod tests {
                 5,
                 JournalRecord::FolderTrashed {
                     id: folder.id,
-                    at_unix: 10,
+                    at_unix: 1_700_000_000,
                     base_revision: 1,
                 },
             ),
@@ -4345,12 +4501,12 @@ mod tests {
             6,
             JournalRecord::FileTrashed {
                 id: old.id,
-                at_unix: 999,
+                at_unix: 1_700_000_000,
                 base_revision: 2,
             },
         );
         assert!(index.apply_journal(&env).is_err());
-        assert_eq!(index.files[&old.id].trashed_unix, Some(10));
+        assert_eq!(index.files[&old.id].trashed_unix, Some(1_700_000_000));
     }
 
     #[test]
@@ -4577,7 +4733,7 @@ mod tests {
                 4,
                 JournalRecord::FileTrashed {
                     id: file.id,
-                    at_unix: 1000,
+                    at_unix: 1_700_000_000,
                     base_revision: 2,
                 },
             ),
@@ -4585,7 +4741,7 @@ mod tests {
                 5,
                 JournalRecord::FolderTrashed {
                     id: folder.id,
-                    at_unix: 1000,
+                    at_unix: 1_700_000_000,
                     base_revision: 1,
                 },
             ),
@@ -4634,17 +4790,20 @@ mod tests {
                 2,
                 JournalRecord::FileTrashed {
                     id: file.id,
-                    at_unix: 1000,
+                    at_unix: 1_700_000_000,
                     base_revision: 1,
                 },
             ),
-            envelope(
-                3,
-                JournalRecord::FilePurgeStarted {
-                    id: file.id,
-                    base_revision: 2,
-                },
-            ),
+            JournalEnvelope {
+                timestamp_unix: 1_700_000_000 + TRASH_GRACE_SECS,
+                ..envelope(
+                    3,
+                    JournalRecord::FilePurgeStarted {
+                        id: file.id,
+                        base_revision: 2,
+                    },
+                )
+            },
         ]);
         assert_eq!(report.applied, 3, "{:?}", report.conflicts);
         assert!(index.purging.contains(&file.id));
@@ -4696,12 +4855,17 @@ mod tests {
             },
         ];
         let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
-        // Caption এর trash সময়ই ফিরেছে, purge হিসাব চলবে।
+        // Caption এর পুরনো trash সময় backdate হতে পারে বলে
+        // grace rebuild থেকে আবার গোনা হয়।
         let rebuilt = &report.index.files[&trashed.id];
         assert!(rebuilt.trashed);
-        assert_eq!(rebuilt.trashed_unix, Some(1234));
         assert_eq!(
-            report.index.purge_candidates(1234 + TRASH_GRACE_SECS),
+            rebuilt.trashed_unix,
+            Some(1_700_000_000 - TRASH_GRACE_SECS + 1)
+        );
+        assert!(report.index.purge_candidates(1_700_000_000).is_empty());
+        assert_eq!(
+            report.index.purge_candidates(1_700_000_000 + 1),
             vec![trashed.id]
         );
         let name_a = &report.index.folders[&folder_a].name;

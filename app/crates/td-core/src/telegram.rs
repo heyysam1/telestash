@@ -1,6 +1,6 @@
 //! Telegram transport এর trait, আসল adapter td-app এ।
 //!
-//! সিদ্ধান্ত (REPO-RESEARCH.md): প্রথমে grammers (পুরো Rust, হালকা,
+//! সিদ্ধান্ত: প্রথমে grammers (পুরো Rust, হালকা,
 //! MIT/Apache) দিয়ে ছোট পরীক্ষা, login, channel বানানো, admin যোগ,
 //! file ওঠানামা, history scan। আটকালে tdlib-rs, তখন RAM মেপে
 //! জানাতে হবে। Bot API চলবে না, সীমা 50MB/20MB।
@@ -17,6 +17,11 @@ use crate::error::Result;
 pub struct MessageRef {
     pub channel_id: i64,
     pub message_id: i64,
+    /// Telegram server এর message সময়, 0 মানে জানা নেই।
+    /// Journal record এর নিজের দাবি করা সময়ের সাথে মিলিয়ে
+    /// backdated trash/purge ধরা হয়: record লেখক সময়
+    /// পেছাতে পারে, server সময় পারে না।
+    pub date_unix: i64,
 }
 
 /// Part ওঠানামা আর caption পড়ার কাজ। Async adapter এলে এই trait

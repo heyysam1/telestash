@@ -1,6 +1,6 @@
 //! Activity হিসাব, log entry, storage হিসাব।
 //!
-//! PLAN.md র নিয়মগুলো এখানে code আকারে:
+//! নিয়মগুলো এখানে code আকারে:
 //! - প্রতিটা কাজের রেকর্ডে থাকবে কী হয়েছে, কখন, কোন device থেকে,
 //!   কত বড়। Log app এর ভিতরের page নয়, বাইরের app এ খুলবে বলে
 //!   প্রতিটা entry এক লাইনের JSON হিসেবেও লেখা যায়।
@@ -118,6 +118,9 @@ pub enum LogKind {
     TrashEmpty,
     Conflict,
     DeviceEvent,
+    /// Channel sync সফলভাবে শেষ হওয়ার চিহ্ন। File activity
+    /// নয়; Last sync indicator শুধু এটাই দেখবে।
+    Sync,
 }
 
 impl LogKind {
@@ -133,6 +136,7 @@ impl LogKind {
             LogKind::TrashEmpty => "trash_empty",
             LogKind::Conflict => "conflict",
             LogKind::DeviceEvent => "device",
+            LogKind::Sync => "sync",
         }
     }
 
@@ -148,6 +152,7 @@ impl LogKind {
             LogKind::TrashEmpty => 8,
             LogKind::Conflict => 9,
             LogKind::DeviceEvent => 10,
+            LogKind::Sync => 11,
         }
     }
 
@@ -163,13 +168,14 @@ impl LogKind {
             8 => LogKind::TrashEmpty,
             9 => LogKind::Conflict,
             10 => LogKind::DeviceEvent,
+            11 => LogKind::Sync,
             _ => return None,
         })
     }
 }
 
 /// একটা কাজের রেকর্ড। নাম থাকলে সেটা শুধু স্থানীয় log এই থাকে,
-/// channel এ নাম কখনো plaintext যায় না (PLAN.md র নিয়ম)।
+/// channel এ নাম কখনো plaintext যায় না।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
     pub at_unix: i64,
@@ -236,7 +242,20 @@ impl LogEntry {
 /// Log এর পুরো তালিকা byte আকারে রাখা আর ফেরানো, যাতে app বন্ধ
 /// হলেও heatmap এর হিসাব থেকে যায়। Format নিজের, version সহ,
 /// নষ্ট data তে panic নয়, None ফেরে।
+/// Log entry র সর্বোচ্চ সংখ্যা: heatmap/মাসের হিসাবের জন্য
+/// যথেষ্ট, অথচ log.bin সীমাহীন বাড়ে না। প্রতিটা entry
+/// সর্বোচ্চ 52 byte, তাই file এর cap ও এখান থেকে।
+pub const MAX_LOG_ENTRIES: usize = 50_000;
+pub const MAX_LOG_FILE_BYTES: u64 = 5 + MAX_LOG_ENTRIES as u64 * 52;
+
 pub fn encode_log(entries: &[LogEntry]) -> Vec<u8> {
+    // শেষ রক্ষা: caller prune ভুললেও file cap ছাড়াবে না,
+    // নতুন entry গুলোই থাকবে।
+    let entries = if entries.len() > MAX_LOG_ENTRIES {
+        &entries[entries.len() - MAX_LOG_ENTRIES..]
+    } else {
+        entries
+    };
     let mut out = Vec::new();
     out.push(1u8); // version
     out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -274,7 +293,12 @@ pub fn decode_log(bytes: &[u8]) -> Option<Vec<LogEntry>> {
         return None;
     }
     let count = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
-    let mut entries = Vec::with_capacity(count.min(1_000_000));
+    // প্রতিটা entry অন্তত 36 byte: count দাবি দিয়েই বিশাল
+    // Vec reserve করা যাবে না, আসল byte থাকতে হবে।
+    if count > MAX_LOG_ENTRIES || count > bytes.len().saturating_sub(pos) / 36 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let at_unix = i64::from_be_bytes(take(bytes, &mut pos, 8)?.try_into().ok()?);
         let mut device_id = [0u8; 16];
@@ -293,6 +317,9 @@ pub fn decode_log(bytes: &[u8]) -> Option<Vec<LogEntry>> {
             0 => None,
             1 => {
                 let len = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
+                if len > 4096 {
+                    return None;
+                }
                 let raw = take(bytes, &mut pos, len)?;
                 Some(String::from_utf8(raw.to_vec()).ok()?)
             }
@@ -565,9 +592,11 @@ pub fn storage_stats(
     );
     stats.uploaded_this_month = month.uploaded;
     stats.downloaded_this_month = month.downloaded;
+    // Upload/download হলেই channel sync হয়েছে বলা যাবে না:
+    // শেষ সফল channel sync এর আলাদা Sync entry ই প্রমাণ।
     stats.last_sync_unix = entries
         .iter()
-        .filter(|e| e.success)
+        .filter(|e| e.success && e.kind == LogKind::Sync)
         .map(|e| e.at_unix)
         .max();
     stats
@@ -762,6 +791,8 @@ mod tests {
         assert_eq!(decode_log(&encoded[..encoded.len() - 1]), None);
         assert_eq!(decode_log(&[]), None);
         assert_eq!(decode_log(&[9, 0, 0, 0, 0]), None);
+        // Count দাবি অনুযায়ী আগাম বিশাল allocation নয়।
+        assert_eq!(decode_log(&[1, 0xff, 0xff, 0xff, 0xff]), None);
     }
 
     fn file(id: u8, folder: [u8; 16], plain: u64, stored: u64, trashed: bool) -> FileEntry {
@@ -820,6 +851,11 @@ mod tests {
         let entries = vec![
             entry(ts(2026, 12, 1, 6), 1, LogKind::Upload, 300),
             entry(ts(2026, 12, 14, 6), 1, LogKind::Download, 70),
+            entry(ts(2026, 12, 13, 6), 1, LogKind::Sync, 0),
+            LogEntry {
+                success: false,
+                ..entry(ts(2026, 12, 14, 7), 1, LogKind::Sync, 0)
+            },
         ];
         let stats = storage_stats(&index, &entries, ts(2026, 12, 14, 12), &|_| DHAKA);
         assert_eq!(stats.total_stored_bytes, 3750);
@@ -830,6 +866,6 @@ mod tests {
         assert_eq!(stats.trash_count, 1);
         assert_eq!(stats.uploaded_this_month, 300);
         assert_eq!(stats.downloaded_this_month, 70);
-        assert_eq!(stats.last_sync_unix, Some(ts(2026, 12, 14, 6)));
+        assert_eq!(stats.last_sync_unix, Some(ts(2026, 12, 13, 6)));
     }
 }

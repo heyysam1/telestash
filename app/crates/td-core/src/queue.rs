@@ -1,6 +1,6 @@
 //! Upload queue এর নিয়ম।
 //!
-//! PLAN.md: কী উঠছে, কত বাকি, pause/resume, fail হলে নিজে থেকে
+//! কী উঠছে, কত বাকি, pause/resume, fail হলে নিজে থেকে
 //! আবার চেষ্টা, internet চলে গেলে থেমে থেকে ফিরলে আবার শুরু, PC
 //! বন্ধ হলেও অর্ধেক কাজ মনে রাখা। Metered connection এ নিজে থেকে
 //! pause, আর upload চলা অবস্থায় বন্ধ করতে গেলে সতর্কতা।
@@ -281,6 +281,28 @@ impl UploadQueue {
         }
     }
 
+    /// সব part ওঠার পর finalize (journal/snapshot) ব্যর্থ
+    /// হলে একই backoff/cap: Done job টা প্রতি worker tick এ
+    /// অনন্তবার finalize চেষ্টা করে queue আটকে রাখবে না।
+    /// Cap পেরোলে Failed, হাতে retry তে আবার finalize হবে।
+    pub fn mark_finalize_failed(&mut self, id: u64, now_unix: i64, error: String) -> bool {
+        match self.job_mut(id) {
+            Some(job) if job.state == JobState::Done => {
+                job.attempts = job.attempts.saturating_add(1);
+                job.last_error = Some(capped_error(&error).to_string());
+                if job.attempts > MAX_AUTO_RETRIES {
+                    job.state = JobState::Failed;
+                    job.next_retry_unix = None;
+                } else {
+                    let wait = (RETRY_BASE_SECS << (job.attempts - 1).min(20)).min(RETRY_MAX_SECS);
+                    job.next_retry_unix = Some(now_unix.saturating_add(wait));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Failed job হাতে আবার চালু করা। উঠে যাওয়া part আবার উঠবে
     /// না, বাকি থেকে শুরু।
     pub fn retry_job(&mut self, id: u64) -> bool {
@@ -501,11 +523,34 @@ impl UploadQueue {
                 return None;
             }
             max_id = max_id.max(job.id);
+            // Attempts cap এর বাইরে বসানো থাকলে cap এ নামানো:
+            // বিশাল attempts নিয়ে WaitingRetry/Queued job
+            // retry হিসাব গুলিয়ে ফেলত।
+            if job.attempts > MAX_AUTO_RETRIES + 1 {
+                job.attempts = MAX_AUTO_RETRIES + 1;
+            }
+            if job.attempts > MAX_AUTO_RETRIES
+                && matches!(
+                    job.state,
+                    JobState::Queued | JobState::WaitingRetry | JobState::Done
+                )
+            {
+                job.state = JobState::Failed;
+                job.next_retry_unix = None;
+            }
             // অবস্থা নিজের সাথে মেলানো: retry সময় ছাড়া
             // WaitingRetry আটকে থাকত, সব part ওঠা job Queued
             // থাকলে আবার উঠত।
             if job.state == JobState::WaitingRetry && job.next_retry_unix.is_none() {
                 job.state = JobState::Queued;
+            }
+            // বসানো বিশাল ভবিষ্যৎ retry সময় job চিরদিন
+            // আটকে রাখত: backoff এর সর্বোচ্চ সীমায় নামানো।
+            if let Some(retry) = job.next_retry_unix {
+                let cap = job.created_unix.saturating_add(7 * 86_400);
+                if retry > cap {
+                    job.next_retry_unix = Some(cap);
+                }
             }
             if job.parts_total > 0
                 && job.parts_done.len() as u32 >= job.parts_total

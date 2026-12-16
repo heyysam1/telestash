@@ -1,6 +1,6 @@
 //! বড় file টুকরো করা, checksum যাচাই, জোড়া লাগানো।
 //!
-//! নিয়ম (PLAN.md থেকে):
+//! নিয়ম:
 //! - Part এর আকার default 512MiB plaintext, Telegram এর 2GB সীমার
 //!   অনেক নিচে, যাতে একটা part fail করলে কম আবার নামাতে হয় আর
 //!   resume ভালো হয়।
@@ -315,7 +315,7 @@ pub fn verify_part(meta: &PartMeta, data: &[u8]) -> Result<()> {
 /// Part ক্রম অনুযায়ী দিতে হবে (0, 1, 2, ...), শেষে `finish`
 /// পুরো file এর hash মেলায়। Error হলে writer এ আংশিক data
 /// থাকতে পারে, তাই আসল কাজে writer হবে অস্থায়ী file, সফল
-/// হলেই atomic rename করে আসল জায়গায় বসবে (PLAN.md র নিয়ম)।
+/// হলেই atomic rename করে আসল জায়গায় বসবে।
 pub struct PartDecryptor<'a> {
     manifest: &'a Manifest,
     cipher: ChunkCipher,
