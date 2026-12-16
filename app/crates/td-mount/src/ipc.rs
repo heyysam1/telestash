@@ -7,15 +7,18 @@
 //! তখন [`AppOffBackend`] দেখায়: ভিতরে একটাই লেখা file, app বন্ধ
 //! আছে বলে। File আছে বলে ভান করা হয় না (PLAN.md র শর্ত)।
 //!
-//! বহন: Windows named pipe `\\.\pipe\telegram-drive-app`, মূল app
-//! server, service client। Protocol নিজে বহন-নিরপেক্ষ, frame =
-//! u32 LE দৈর্ঘ্য + payload, তাই Linux এ Unix socket দিয়েও একই
-//! code test হয়। বাইরের library লাগে না, service হালকা থাকে।
+//! বহন: Windows named pipe `\\.\pipe\telegram-drive-app-<owner SID>`,
+//! মূল app server, service client। Protocol নিজে বহন-নিরপেক্ষ,
+//! frame = u32 LE দৈর্ঘ্য + payload, তাই Linux এ Unix socket
+//! দিয়েও একই code test হয়। বাইরের library লাগে না, service
+//! হালকা থাকে।
 //!
-//! নিরাপত্তা: pipe টা একই Windows user এর জন্য বাঁধতে হবে, অন্য
-//! user যেন ভুয়া app সেজে file এর উত্তর দিতে বা পড়তে না পারে।
-//! Pipe বানানো মূল app এর কাজ, ACL সেখানে বসবে; service দিক থেকে
-//! handshake এ protocol version মেলানো হয়। Windows এ যাচাই বাকি।
+//! নিরাপত্তা: pipe এর নামে owner SID থাকে, মূল app pipe বানানোর
+//! সময় DACL এ শুধু SYSTEM আর owner কে ঢুকতে দেয়, remote
+//! client বাতিল। Service জোড়ার আগে server process এর exe
+//! আর আসল SID নামের SID এর সাথে মিলিয়ে দেখে, handshake এ
+//! protocol version ও মেলানো হয়। অন্য user ভুয়া app সেজে
+//! file এর উত্তর দিতে বা পড়তে পারবে না।
 
 use std::io::{self, Read, Write};
 
