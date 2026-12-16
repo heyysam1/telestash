@@ -147,8 +147,10 @@ impl Manifest {
     }
 }
 
-fn read_up_to<R: Read>(reader: &mut R, max: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; max];
+fn read_up_to<R: Read>(reader: &mut R, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    // শুরু থেকেই Zeroizing: read error এ আংশিক plaintext
+    // zeroize ছাড়া drop হবে না।
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; max]);
     let mut filled = 0;
     while filled < max {
         let n = reader.read(&mut buf[filled..])?;
@@ -202,7 +204,7 @@ pub fn split_and_encrypt_streaming<R: Read>(
     let mut current = read_up_to(&mut reader, chunk_size)?;
     loop {
         let next = if current.is_empty() {
-            Vec::new()
+            zeroize::Zeroizing::new(Vec::new())
         } else {
             read_up_to(&mut reader, chunk_size)?
         };
@@ -364,9 +366,11 @@ impl<'a> PartDecryptor<'a> {
             }
             let chunk_index = meta.first_chunk + i;
             let is_last = chunk_index + 1 == self.total_chunks;
-            let plain =
-                self.cipher
-                    .decrypt_chunk(chunk_index, is_last, &data[offset..offset + len])?;
+            let plain = zeroize::Zeroizing::new(self.cipher.decrypt_chunk(
+                chunk_index,
+                is_last,
+                &data[offset..offset + len],
+            )?);
             offset += len;
             self.whole_hash.update(&plain);
             writer.write_all(&plain)?;
@@ -412,7 +416,11 @@ impl<'a> PartDecryptor<'a> {
             total_read += len as u64;
             let chunk_index = meta.first_chunk + i;
             let is_last = chunk_index + 1 == self.total_chunks;
-            let plain = self.cipher.decrypt_chunk(chunk_index, is_last, &record)?;
+            let plain = zeroize::Zeroizing::new(self.cipher.decrypt_chunk(
+                chunk_index,
+                is_last,
+                &record,
+            )?);
             self.whole_hash.update(&plain);
             writer.write_all(&plain)?;
             self.written += plain.len() as u64;

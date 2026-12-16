@@ -310,6 +310,24 @@ impl DeviceRegistry {
         now_unix: i64,
         tz_offset_secs: i64,
     ) -> Decision {
+        self.authorize_transfer(id, action, folder, entries, now_unix, tz_offset_secs, 0)
+    }
+
+    /// Transfer এর মাপসহ সিদ্ধান্ত: মাসের সীমা শুধু আগের
+    /// হিসাব নয়, এই transfer যোগ করলেই সীমা পেরোলে বাতিল।
+    /// নইলে সীমার ঠিক নিচে থেকে একটা বিশাল file পুরোটা
+    /// উঠে/নেমে সীমা অর্থহীন হয়ে যেত।
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_transfer(
+        &self,
+        id: &DeviceId,
+        action: DeviceAction,
+        folder: Option<&FolderId>,
+        entries: &[LogEntry],
+        now_unix: i64,
+        tz_offset_secs: i64,
+        transfer_bytes: u64,
+    ) -> Decision {
         let Some(device) = self.devices.get(id) else {
             return Decision::Deny(DenyReason::UnknownDevice);
         };
@@ -333,7 +351,9 @@ impl DeviceRegistry {
                 let today = date_of(now_unix, tz_offset_secs);
                 let (up, down) =
                     device_month_bytes(entries, id, today.year, today.month, tz_offset_secs);
-                if up.saturating_add(down) >= limit {
+                if up.saturating_add(down) >= limit
+                    || up.saturating_add(down).saturating_add(transfer_bytes) > limit
+                {
                     return Decision::Deny(DenyReason::MonthlyLimitReached);
                 }
             }
@@ -534,6 +554,23 @@ mod tests {
             registry.authorize(&[2; 16], DeviceAction::Upload, None, &entries, NOW, DHAKA),
             Decision::Deny(DenyReason::MonthlyLimitReached)
         );
+        // আসন্ন transfer এর মাপও হিসাব: 1000 সীমায় 1001
+        // byte এর একটা transfer আগের হিসাব শূন্য হলেও নয়।
+        assert_eq!(
+            registry.authorize_transfer(
+                &[2; 16],
+                DeviceAction::Upload,
+                None,
+                &[],
+                NOW,
+                DHAKA,
+                1001
+            ),
+            Decision::Deny(DenyReason::MonthlyLimitReached)
+        );
+        assert!(registry
+            .authorize_transfer(&[2; 16], DeviceAction::Upload, None, &[], NOW, DHAKA, 1000)
+            .is_allowed());
         // দেখা তখনো যাবে, সীমা শুধু ওঠানামায়।
         assert!(registry
             .authorize(&[2; 16], DeviceAction::View, None, &entries, NOW, DHAKA)

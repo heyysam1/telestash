@@ -45,42 +45,27 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// ভুয়া app এর কাছে যেত। তাই SECURITY_IDENTIFICATION QoS
 /// দিয়ে জুড়ে server PID বের করে যাচাই: server exe হতে হবে
 /// service এর পাশের TeleStash.exe। মিল না হলে connection বাদ।
-/// Process এর user SID আর তৈরির সময়। Drive শুধু app owner
-/// user এর: অন্য interactive user (IU) একই PC তে login করে
-/// থাকলেও owner এর file পাবে না।
-fn process_user_sid(pid: u32) -> Option<(String, u64)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME};
+/// Process এর user SID। Drive শুধু app owner user এর: অন্য
+/// interactive user (IU) একই PC তে login করে থাকলেও owner
+/// এর file পাবে না। প্রতিবার টাটকা যাচাই হয়, PID cache করা
+/// হয় না, তাই PID আবার ব্যবহার হলেও পুরনো অনুমতি টেকে না;
+/// তৈরির সময় মেলানোর দরকার নেই।
+fn process_user_sid(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return None;
         }
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut kernel = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut user = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let times_ok = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
         let mut token: *mut c_void = std::ptr::null_mut();
         let token_ok = OpenProcessToken(process, TOKEN_QUERY, &mut token);
         CloseHandle(process);
-        if times_ok == 0 || token_ok == 0 || token.is_null() {
+        if token_ok == 0 || token.is_null() {
             if !token.is_null() {
                 CloseHandle(token);
             }
@@ -118,8 +103,7 @@ fn process_user_sid(pid: u32) -> Option<(String, u64)> {
         }
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
         LocalFree(sid_string as _);
-        let created = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-        Some((sid, created))
+        Some(sid)
     }
 }
 
@@ -246,7 +230,7 @@ fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, St
                 "pipe server Tele Stash app নয়",
             ));
         }
-        let Some((owner_sid, _)) = process_user_sid(pid) else {
+        let Some(owner_sid) = process_user_sid(pid) else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "pipe server এর user যাচাই হয়নি",
@@ -319,10 +303,15 @@ fn build_security_descriptor(owner_sid: Option<&str>) -> Vec<u8> {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::GetSecurityDescriptorLength;
-    // Owner জানা থাকলে শুধু owner user, না জানা থাকলে app-off
-    // notice এর জন্য interactive user। SYSTEM সবসময় full।
-    let trustee = owner_sid.unwrap_or("IU");
-    let sddl_text = format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FRFWFXSD;;;{trustee})\0");
+    // Owner জানা থাকলে শুধু owner user পড়া/লেখা/execute/
+    // delete পায়। Owner অজানা থাকলে app-off notice দেখার
+    // জন্য interactive user শুধু পড়া/execute, লেখা বা delete
+    // নয়। SYSTEM সবসময় full।
+    let (trustee, rights) = match owner_sid {
+        Some(sid) => (sid, "FRFWFXSD"),
+        None => ("IU", "FRFX"),
+    };
+    let sddl_text = format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;{rights};;;{trustee})\0");
     let sddl: Vec<u16> = sddl_text.encode_utf16().collect();
     unsafe {
         let mut descriptor: *mut c_void = std::ptr::null_mut();
@@ -468,8 +457,9 @@ impl WinFs {
 
     /// ডাক দেওয়া process টা owner user এর কিনা। Owner জানা
     /// না থাকলে app-off notice, সবার জন্য খোলা। SYSTEM
-    /// (pid 4 / S-1-5-18) সবসময় পারবে। PID আবার ব্যবহার
-    /// হলে তৈরির সময় মিলিয়ে ধরা পড়ে।
+    /// (pid 4 / S-1-5-18) সবসময় পারবে। SID প্রতিটা ডাকে
+    /// টাটকা বের করা হয়, PID ধরে রাখা হয় না, তাই PID
+    /// আবার ব্যবহার হলেও আগের user এর অনুমতি ফিরে আসে না।
     fn caller_allowed(&self) -> bool {
         let owner = self
             .owner_sid
@@ -486,7 +476,7 @@ impl WinFs {
         if pid == 0 {
             return false;
         }
-        let Some((sid, _created)) = process_user_sid(pid) else {
+        let Some(sid) = process_user_sid(pid) else {
             return false;
         };
         sid == owner || sid == "S-1-5-18"
