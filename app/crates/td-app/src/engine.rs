@@ -642,19 +642,44 @@ fn file_matches_hash(path: &Path, manifest: &td_core::parts::Manifest) -> bool {
 /// প্রতি chunk এ `download_to_cache` ডাকে; প্রতিবার পুরো file
 /// আবার hash করলে বড় file পড়া O(n²) হয়ে যেত (F01)। তাই
 /// যাচাই করা file টা হুবহু একই আছে কিনা শুধু stat চিহ্নে
-/// (মাপ, mtime, inode/file-index) দেখা হয়, বদলালেই আবার
-/// পুরো hash। চিহ্ন সব মিলিয়ে বদলে ফেলা ইচ্ছাকৃত কারসাজি
-/// এতে ধরা পড়বে না, সেটা local cache folder এ লেখার অধিকার
-/// থাকা কারো কাজ; দুর্ঘটনাজনিত নষ্ট হওয়া (আধা লেখা, কাটা,
-/// বদলানো file) চিহ্ন বদলেই ধরা পড়ে। Lock এ cache মোছার
-/// সাথে এই হিসাবও মুছে যায়, unlock এর পর প্রথম পড়ায় আবার
-/// পুরো hash হয়।
+/// (মাপ, mtime, ctime/change-time, creation time,
+/// inode/file-index) দেখা হয়, বদলালেই আবার পুরো hash।
+/// শুধু মাপ+mtime যথেষ্ট নয়: একই মাপে content বদলে mtime
+/// আগেরটায় ফিরিয়ে বসানো যায়। ctime/change-time ব্যবহারকারী
+/// ফিরিয়ে বসাতে পারে না, লেখা বা mtime বসানো দুটোতেই সেটা
+/// এগিয়ে যায়, তাই ওই কারসাজিও চিহ্ন বদলে ধরা পড়ে।
+/// চিহ্নের কোনো অংশ পড়া না গেলে memo hit নয়, সরাসরি পুরো
+/// hash যাচাই (fail-closed)। Lock এ cache মোছার সাথে এই
+/// হিসাবও মুছে যায়, unlock এর পর প্রথম পড়ায় আবার পুরো
+/// hash হয়।
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VerifiedCacheFile {
     len: u64,
     modified: Option<std::time::SystemTime>,
+    /// Unix ctime / Windows ChangeTime, nanosecond বা
+    /// 100ns এককে হুবহু মান। 0 মানে জানা যায়নি।
+    changed: i128,
+    /// Creation/birth time, একই এককে। 0 মানে জানা যায়নি,
+    /// তখন শুধু এই অংশটা তুলনায় ধরা হয় না।
+    created: i128,
     identity: u128,
     hash: [u8; 32],
+}
+
+impl VerifiedCacheFile {
+    /// দুটো stat চিহ্ন একই অপরিবর্তিত file এর কিনা। Hash
+    /// এখানে তুলনা হয় না, সেটা caller manifest এর সাথে
+    /// মেলায়। Identity বা changed জানা না থাকলে (0) মিল
+    /// ধরা হয় না: দুর্বল চিহ্নে ভরসা করে hash বাদ নয়।
+    fn same_stamp(&self, other: &Self) -> bool {
+        self.identity != 0
+            && self.changed != 0
+            && self.len == other.len
+            && self.modified == other.modified
+            && self.changed == other.changed
+            && self.identity == other.identity
+            && (self.created == 0 || other.created == 0 || self.created == other.created)
+    }
 }
 
 fn cache_stamp(path: &Path) -> Option<VerifiedCacheFile> {
@@ -663,38 +688,69 @@ fn cache_stamp(path: &Path) -> Option<VerifiedCacheFile> {
         return None;
     }
     #[cfg(unix)]
-    let identity = {
+    let (identity, changed, created) = {
         use std::os::unix::fs::MetadataExt;
-        ((meta.dev() as u128) << 64) | meta.ino() as u128
+        let identity = ((meta.dev() as u128) << 64) | meta.ino() as u128;
+        let changed = meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        (identity, changed, created)
     };
     #[cfg(windows)]
-    let identity = {
+    let (identity, changed, created) = {
         // std এর volume_serial_number/file_index unstable
         // (windows_by_handle), stable build এ চলবে না। একই
         // তথ্য GetFileInformationByHandle দিয়ে: volume
-        // serial আর file index মিলে file এর পরিচয়। পড়া না
-        // গেলে 0, তখন মাপ+mtime ই চিহ্ন, আগের fallback এর
-        // মতোই।
+        // serial আর file index মিলে file এর পরিচয়।
+        // ChangeTime/CreationTime GetFileInformationByHandleEx
+        // (FileBasicInfo) দিয়ে। পড়া না গেলে 0, আর তখন
+        // same_stamp মিল ধরবে না, পুরো hash যাচাই হবে।
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
         };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = std::fs::File::open(path).is_ok_and(|file| unsafe {
-            GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) != 0
-        });
-        if ok {
-            let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
-            ((info.dwVolumeSerialNumber as u128) << 64) | index as u128
-        } else {
-            0
-        }
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let (identity, changed, created) = match std::fs::File::open(path) {
+            Ok(file) => {
+                let handle = file.as_raw_handle() as _;
+                let identity = if unsafe { GetFileInformationByHandle(handle, &mut info) } != 0 {
+                    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+                    ((info.dwVolumeSerialNumber as u128) << 64) | index as u128
+                } else {
+                    0
+                };
+                let (changed, created) = if unsafe {
+                    GetFileInformationByHandleEx(
+                        handle,
+                        FileBasicInfo,
+                        &mut basic as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+                        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                    )
+                } != 0
+                {
+                    (basic.ChangeTime as i128, basic.CreationTime as i128)
+                } else {
+                    (0, 0)
+                };
+                (identity, changed, created)
+            }
+            Err(_) => (0, 0, 0),
+        };
+        (identity, changed, created)
     };
     #[cfg(not(any(unix, windows)))]
-    let identity = 0u128;
+    let (identity, changed, created) = (0u128, 0i128, 0i128);
     Some(VerifiedCacheFile {
         len: meta.len(),
         modified: meta.modified().ok(),
+        changed,
+        created,
         identity,
         hash: [0u8; 32],
     })
@@ -11329,9 +11385,7 @@ impl<T: ChannelTransport> Engine<T> {
                     .get(&path)
                     .copied();
                 if let Some(memo) = memo {
-                    if memo.len == stamp.len
-                        && memo.modified == stamp.modified
-                        && memo.identity == stamp.identity
+                    if memo.same_stamp(&stamp)
                         && memo.hash == entry.manifest.plaintext_blake3
                         && memo.len == entry.manifest.total_plaintext_len
                     {
@@ -11462,10 +11516,7 @@ impl<T: ChannelTransport> Engine<T> {
                 // একই হলেই কেবল memo বসে।
                 if let CacheWorkKind::Verify { before } = work.kind {
                     if let (Some(before), Some(after)) = (before, cache_stamp(&path)) {
-                        if before.len == after.len
-                            && before.modified == after.modified
-                            && before.identity == after.identity
-                        {
+                        if before.same_stamp(&after) {
                             self.remember_verified_cache(
                                 &path,
                                 VerifiedCacheFile {
@@ -16137,6 +16188,64 @@ mod tests {
         // Clear (lock এর পথ) এর পর যাচাইয়ের হিসাব থাকে না।
         engine.clear_cache().unwrap();
         assert!(engine.verified_cache.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_tamper_with_restored_mtime_is_repaired() {
+        // একই file এ (একই inode) একই মাপে content বদলে
+        // mtime আগেরটায় ফিরিয়ে বসালে মাপ/mtime/inode সব
+        // মিলে যায়। ctime ফিরিয়ে বসানো যায় না বলে চিহ্ন
+        // বদলাবে, আবার hash হয়ে আসলটা ফিরবে। শুধু
+        // metadata-তে ভরসা করলে নষ্ট cache ই চলত।
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-cache-tamper-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.cache_dir = Some(dir.clone());
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello cache", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let path = engine.download_to_cache(file_id, 200).unwrap();
+        let hashes_after_download = engine.cache_hash_checks;
+        let before = std::fs::metadata(&path).unwrap();
+        // ctime এর সূক্ষ্মতা পেরোতে সামান্য অপেক্ষা, নইলে
+        // একই tick এ বদল হলে চিহ্ন হুবহু মিলে যেতে পারে।
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"HELLO CACHE").unwrap();
+            file.sync_all().unwrap();
+        }
+        // mtime (আর atime) আগেরটায় ফিরিয়ে বসানো।
+        let times = [
+            libc::timespec {
+                tv_sec: before.atime(),
+                tv_nsec: before.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: before.mtime(),
+                tv_nsec: before.mtime_nsec(),
+            },
+        ];
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "mtime ফিরিয়ে বসানো যায়নি");
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.mtime(), before.mtime());
+        assert_eq!(after.ino(), before.ino());
+        let path = engine.download_to_cache(file_id, 200).unwrap();
+        assert!(
+            engine.cache_hash_checks > hashes_after_download,
+            "mtime ফেরানো নষ্ট cache hash ছাড়াই চলেছে"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello cache");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,28 @@
 //! দেয়, crash এর পর আটকে থাকা lock file এর ঝামেলা
 //! নেই। File টা মোছা হয় না: মুছলে দুটো process দুটো
 //! আলাদা file এ lock ধরে দুজনেই নিজেকে একমাত্র ভাবত।
+//!
+//! Platform অনুযায়ী lock এর ধরন:
+//! - Windows: `LockFileEx` byte-range lock, fail-immediately।
+//!   অন্য handle ধরে থাকলে ERROR_LOCK_VIOLATION (33),
+//!   সেটাই দ্বিতীয় instance এর চিহ্ন। Handle বন্ধ বা
+//!   process শেষ হলেই OS ছাড়ে।
+//! - Linux/macOS (unix): `flock(LOCK_EX | LOCK_NB)`, খোলা
+//!   file description এর lock। Lock file symlink ধরে খোলা
+//!   হয় না (`O_NOFOLLOW`) আর অধিকার শুধু মালিকের (0600)।
+//!   Windows এ এই symlink/mode সুরক্ষা নেই, সেখানে state
+//!   folder এর নিজের ACL ই ভরসা।
+//! - অন্য platform: lock এর পথ নেই, চেষ্টা সবসময় সফল
+//!   ধরা হয়, অর্থাৎ singleton সুরক্ষা সেখানে নেই। App
+//!   আটকে দেওয়ার চেয়ে আগের আচরণ রাখা হয়েছে, তবে
+//!   নতুন platform যোগ হলে এখানে আসল lock বসাতে হবে।
+//!
+//! Lock টা state folder প্রতি: আলাদা state folder (আলাদা
+//! user, বা আলাদা `TD_HOME`) মানে আলাদা lock, সেখানে
+//! দুটো instance একসাথে চলতে পারে। দ্বিতীয় instance
+//! নিজে থেকে বন্ধ হয়ে যায়, আর uninstall এর cache/state
+//! মোছা lock ধরা থাকলে থেমে যায়, চলা app এর নিচ থেকে
+//! state মোছা হয় না।
 
 use std::fs::File;
 use std::io;
