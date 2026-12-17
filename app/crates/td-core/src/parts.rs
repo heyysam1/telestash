@@ -22,6 +22,13 @@ use crate::error::{Error, Result};
 /// Default part আকার: 512MiB plaintext।
 pub const DEFAULT_PART_SIZE: u64 = 512 * 1024 * 1024;
 
+/// একটা file এ সর্বোচ্চ part সংখ্যা। Default part আকারে এটা
+/// 128TiB file, আসল ব্যবহারের অনেক ওপরে। সীমা ছাড়া ভুয়া
+/// manifest/caption part_count দশ লাখ বসিয়ে missing তালিকা
+/// আর manifest হিসাবেই memory ভরতে পারত, অথচ ওই file এর
+/// কোনো part channel এ থাকতেই হতো না।
+pub const MAX_MANIFEST_PARTS: usize = 262_144;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartMeta {
     pub index: u32,
@@ -74,6 +81,9 @@ impl Manifest {
         }
         if self.parts.is_empty() {
             return bad("manifest has no parts");
+        }
+        if self.parts.len() > MAX_MANIFEST_PARTS {
+            return bad("manifest has too many parts");
         }
         let chunk = self.chunk_size as u64;
         // খালি file এও একটা খালি শেষ chunk থাকে।
@@ -698,6 +708,29 @@ mod tests {
         assert_eq!(manifest.parts.len(), 1);
         manifest.validate().unwrap();
         manifest.part_size = 1024;
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_too_many_parts() {
+        // Part সংখ্যার সীমা: এর বাইরের manifest গঠন যাচাইয়েই
+        // বাতিল, হিসাবের loop এ ঢোকার আগেই।
+        let part = PartMeta {
+            index: 0,
+            ciphertext_len: 20,
+            blake3: [0; 32],
+            first_chunk: 0,
+            chunk_count: 1,
+        };
+        let manifest = Manifest {
+            file_id: [1; 16],
+            total_plaintext_len: 0,
+            part_size: 512,
+            chunk_size: 256,
+            nonce_prefix: [0; 16],
+            plaintext_blake3: [0; 32],
+            parts: vec![part; MAX_MANIFEST_PARTS + 1],
+        };
         assert!(manifest.validate().is_err());
     }
 

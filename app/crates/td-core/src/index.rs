@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{open_with_master_key, seal_with_master_key, MasterKey};
 use crate::error::{Error, Result};
-use crate::parts::{Manifest, PartMeta};
+use crate::parts::{Manifest, PartMeta, MAX_MANIFEST_PARTS};
 
 pub type FileId = [u8; 16];
 pub type FolderId = [u8; 16];
@@ -52,6 +52,32 @@ pub const TRASH_GRACE_SECS: i64 = 30 * 24 * 60 * 60;
 /// revision saturating হয়ে দ্বন্দ্ব যাচাই অর্থহীন হতো।
 pub const MAX_JOURNAL_SEQUENCE: u64 = 1 << 62;
 pub const MAX_REVISION: u64 = 1 << 62;
+
+/// Snapshot এ বসা counter/lamport/sequence এর plausibility
+/// সীমা। Snapshot এক লাফে seen/lamport MAX এর কাছে বসিয়ে
+/// দিলে পরের local record এর পরিচয়ই আটকে যেত (engine
+/// counter সীমায় লেখা বন্ধ করে), অথচ snapshot বাছাইয়ে
+/// ওই ভুয়া snapshot ই সবচেয়ে নতুন বলে জিতত। আসল drive এ
+/// এক ট্রিলিয়ন journal record অসম্ভব; সীমার বাইরের
+/// snapshot নষ্ট ধরে caption/journal rebuild এ ফেরা হয়,
+/// লেখা চিরদিনের জন্য আটকায় না। Journal record এর ক্ষেত্রে
+/// শুধু এই সীমা যথেষ্ট নয় (সীমায় বসালেই পরেরটা আটকাত),
+/// সেখানে `MAX_JOURNAL_JUMP` এর আপেক্ষিক সীমা কাজ করে।
+pub const MAX_PLAUSIBLE_SEQUENCE: u64 = 1 << 40;
+
+/// একটা journal record জানা অবস্থা থেকে counter/lamport এ
+/// সর্বোচ্চ কতটা লাফ দিতে পারবে। আসল record এ লাফ হয়
+/// হারানো journal message বা পোড়ানো counter এর মাপে, আর
+/// পুরো ইতিহাস replay তে মান ধাপে ধাপে বাড়ে; snapshot
+/// থাকলে ভিত্তি snapshot এর seen/lamport। দশ লাখের বেশি
+/// লাফ মানে হয় দশ লাখের বেশি record সত্যিই হারিয়েছে
+/// (scan সীমাই তার চেয়ে ছোট, তালিকা তখন এমনিতেই
+/// অসম্পূর্ণ), নয়তো ভুয়া record seen/lamport বিষিয়ে
+/// পরের সব local লেখা আটকাতে চাইছে। লাফের বাইরের record
+/// seen/lamport না ছুঁয়েই বাতিল হয়, তাই একটা ভুয়া record
+/// drive brick করতে পারে না; সীমায় পৌঁছাতে হলে আক্রমণকারীকে
+/// কার্যত ততগুলো record ই channel এ তুলতে হতো।
+pub const MAX_JOURNAL_JUMP: u64 = 1_000_000;
 
 /// Trash সময় record সময় থেকে এতটার বেশি পেছনে/সামনে হলে
 /// ভুয়া ধরা হয়: আসল client দুটোতেই একই now বসায়, clock
@@ -505,6 +531,19 @@ impl<'a> Reader<'a> {
         }
         Ok(n as usize)
     }
+    /// Count এর পাশাপাশি বাকি byte এর হিসাব: প্রতিটা entry
+    /// অন্তত `min_each` byte জায়গা নেয়, তাই বাকি byte দিয়ে
+    /// সম্ভব নয় এমন count আগেই বাতিল। নইলে ছোট্ট ভুয়া
+    /// record বিশাল count দাবি করে পড়ার সময় allocation
+    /// আর loop দুটোই ফুলিয়ে তুলত, entry গুলো আসলে না
+    /// থাকলেও।
+    fn count_min(&mut self, max: u64, min_each: usize) -> Result<usize> {
+        let n = self.count(max)?;
+        if n > (self.data.len() - self.pos) / min_each.max(1) {
+            return Err(Error::Malformed("count exceeds remaining bytes"));
+        }
+        Ok(n)
+    }
     fn finish(&self) -> Result<()> {
         if self.pos != self.data.len() {
             return Err(Error::Malformed("trailing bytes in record"));
@@ -514,7 +553,7 @@ impl<'a> Reader<'a> {
 }
 
 const MAX_NAME_BYTES: usize = 4096;
-const MAX_PARTS: u64 = 1_000_000;
+const MAX_PARTS: u64 = MAX_MANIFEST_PARTS as u64;
 const MAX_ENTRIES: u64 = 10_000_000;
 
 fn write_manifest(w: &mut Writer, m: &Manifest) {
@@ -555,7 +594,7 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     let chunk_size = r.u32()?;
     let nonce_prefix = r.array()?;
     let plaintext_blake3 = r.array()?;
-    let count = r.count(MAX_PARTS)?;
+    let count = r.count_min(MAX_PARTS, 36)?;
     let mut parts = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         parts.push(read_part_meta(r)?);
@@ -712,7 +751,7 @@ fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     let part_count = covered.len();
     if part_count == 0
         || part_count as u64 > MAX_PARTS
-        || covered.iter().copied().collect::<Vec<_>>() != (0..part_count as u32).collect::<Vec<_>>()
+        || !covered.iter().copied().eq(0..part_count as u32)
     {
         return false;
     }
@@ -797,12 +836,12 @@ fn read_file(r: &mut Reader) -> Result<FileEntry> {
     let nonce = r.array()?;
     let wrapped_ct = r.bytes(1024)?;
     let manifest = read_manifest(r)?;
-    let addr_count = r.count(MAX_PARTS)?;
+    let addr_count = r.count_min(MAX_PARTS, 2)?;
     let mut part_addresses = Vec::with_capacity(addr_count.min(1024));
     for _ in 0..addr_count {
         part_addresses.push((r.u32()?, r.i64()?));
     }
-    let missing_count = r.count(MAX_PARTS)?;
+    let missing_count = r.count_min(MAX_PARTS, 1)?;
     let mut missing_parts = Vec::with_capacity(missing_count.min(1024));
     for _ in 0..missing_count {
         missing_parts.push(r.u32()?);
@@ -1111,6 +1150,26 @@ impl DriveIndex {
         } else {
             None
         };
+        // Plausibility লাফ: জানা অবস্থা থেকে counter বা
+        // lamport অবিশ্বাস্য দূরে লাফ দিলে record টা
+        // seen/lamport ছোঁয়ার আগেই বাতিল। নইলে একটা ভুয়া
+        // record (অন্য device এর পরিচয় ধার করেও) seen
+        // 2^62 এর কাছে বসিয়ে ওই device এর পরের সব local
+        // record আটকে দিত, lamport বসালে সব device এরই।
+        // আসল replay তে মান ধাপে ধাপে বাড়ে, snapshot থাকলে
+        // ভিত্তি snapshot থেকেই আসে, তাই বৈধ ইতিহাস এতে
+        // আটকায় না। ফাঁকটা তবু জানানো হয়, চুপচাপ নয়।
+        if seq > contiguous.saturating_add(MAX_JOURNAL_JUMP)
+            || env.lamport > self.journal_lamport.saturating_add(MAX_JOURNAL_JUMP)
+        {
+            let mut rejected = conflict(ConflictKind::InvalidRecord);
+            if let Some(gap) = gap {
+                if let ConflictKind::SequenceGap { expected, got } = gap.kind {
+                    rejected.also_gap = Some((expected, got));
+                }
+            }
+            return ApplyOutcome::Rejected(rejected);
+        }
         self.journal_mark_seen(&env.device_id, seq);
         self.journal_lamport = self.journal_lamport.max(env.lamport);
 
@@ -2316,7 +2375,7 @@ pub fn open_journal_batch(
     if v3 && &r.array::<16>()? != drive_id {
         return Err(Error::Malformed("journal batch for another drive"));
     }
-    let count = r.count(MAX_ENTRIES)?;
+    let count = r.count_min(MAX_ENTRIES, 35)?;
     let mut records = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let sequence = r.varint()?;
@@ -2476,7 +2535,7 @@ pub fn make_snapshot_with_checkpoint(
     // থাকলে reader পুরো snapshot বাতিল করত, অথচ caller
     // সফল ভেবে post করে দিত। মান সীমায় বেঁধে দেওয়া হয়,
     // meta তেও সেই মানই ফেরে যাতে caller টের পায়।
-    let sequence = sequence.clamp(1, MAX_JOURNAL_SEQUENCE);
+    let sequence = sequence.clamp(1, MAX_PLAUSIBLE_SEQUENCE);
     let previous_hash = if sequence == 1 {
         [0u8; 32]
     } else {
@@ -2542,7 +2601,7 @@ pub fn make_snapshot_with_checkpoint(
     header.u8(version);
     header.fixed(&drive_id);
     header.varint(sequence);
-    header.varint(index.last_journal_sequence.min(MAX_JOURNAL_SEQUENCE));
+    header.varint(index.last_journal_sequence.min(MAX_PLAUSIBLE_SEQUENCE));
     header.i64(created_unix);
     header.fixed(&previous_hash);
     // Cap এর বড় descriptor লিখলে নিজের reader ই snapshot
@@ -2608,11 +2667,11 @@ pub fn read_snapshot(
     }
     let drive_id = r.array()?;
     let sequence = r.varint()?;
-    if sequence == 0 || sequence > MAX_JOURNAL_SEQUENCE {
+    if sequence == 0 || sequence > MAX_PLAUSIBLE_SEQUENCE {
         return Err(Error::SnapshotCorrupt);
     }
     let journal_sequence = r.varint()?;
-    if journal_sequence > MAX_JOURNAL_SEQUENCE {
+    if journal_sequence > MAX_PLAUSIBLE_SEQUENCE {
         return Err(Error::SnapshotCorrupt);
     }
     let created_unix = r.i64()?;
@@ -2641,24 +2700,30 @@ pub fn read_snapshot(
         open_with_master_key(dmk, &aad, &nonce, &ct)?
     };
     let mut pr = Reader::new(&plain);
-    let folder_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+    let folder_count = pr
+        .count_min(MAX_ENTRIES, 21)
+        .map_err(|_| Error::SnapshotCorrupt)?;
     let mut index = DriveIndex::new();
     index.folders.clear();
     for _ in 0..folder_count {
         let folder = read_folder(&mut pr).map_err(|_| Error::SnapshotCorrupt)?;
         index.folders.insert(folder.id, folder);
     }
-    let file_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+    let file_count = pr
+        .count_min(MAX_ENTRIES, 100)
+        .map_err(|_| Error::SnapshotCorrupt)?;
     for _ in 0..file_count {
         let file = read_file(&mut pr).map_err(|_| Error::SnapshotCorrupt)?;
         index.files.insert(file.id, file);
     }
     if version >= 3 {
-        let watermark_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        let watermark_count = pr
+            .count_min(MAX_ENTRIES, 17)
+            .map_err(|_| Error::SnapshotCorrupt)?;
         for _ in 0..watermark_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let watermark = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
-            if watermark > MAX_JOURNAL_SEQUENCE {
+            if watermark > MAX_PLAUSIBLE_SEQUENCE {
                 return Err(Error::SnapshotCorrupt);
             }
             if index
@@ -2669,22 +2734,26 @@ pub fn read_snapshot(
                 return Err(Error::SnapshotCorrupt);
             }
         }
-        let applied_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        let applied_count = pr
+            .count_min(MAX_ENTRIES, 17)
+            .map_err(|_| Error::SnapshotCorrupt)?;
         for _ in 0..applied_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let sequence = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
             if sequence == 0
-                || sequence > MAX_JOURNAL_SEQUENCE
+                || sequence > MAX_PLAUSIBLE_SEQUENCE
                 || !index.applied_journal.insert((device_id, sequence))
             {
                 return Err(Error::SnapshotCorrupt);
             }
         }
-        let seen_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+        let seen_count = pr
+            .count_min(MAX_ENTRIES, 17)
+            .map_err(|_| Error::SnapshotCorrupt)?;
         for _ in 0..seen_count {
             let device_id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
             let seen = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
-            if seen > MAX_JOURNAL_SEQUENCE {
+            if seen > MAX_PLAUSIBLE_SEQUENCE {
                 return Err(Error::SnapshotCorrupt);
             }
             if index.journal_seen.insert(device_id, seen).is_some() {
@@ -2692,11 +2761,13 @@ pub fn read_snapshot(
             }
         }
         index.journal_lamport = pr.varint().map_err(|_| Error::SnapshotCorrupt)?;
-        if index.journal_lamport > MAX_JOURNAL_SEQUENCE {
+        if index.journal_lamport > MAX_PLAUSIBLE_SEQUENCE {
             return Err(Error::SnapshotCorrupt);
         }
         if version >= 4 {
-            let purging_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+            let purging_count = pr
+                .count_min(MAX_ENTRIES, 16)
+                .map_err(|_| Error::SnapshotCorrupt)?;
             for _ in 0..purging_count {
                 let id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
                 if !index.purging.insert(id) {
@@ -2705,7 +2776,9 @@ pub fn read_snapshot(
             }
         }
         if version >= 5 {
-            let purged_count = pr.count(MAX_ENTRIES).map_err(|_| Error::SnapshotCorrupt)?;
+            let purged_count = pr
+                .count_min(MAX_ENTRIES, 16)
+                .map_err(|_| Error::SnapshotCorrupt)?;
             for _ in 0..purged_count {
                 let id = pr.array().map_err(|_| Error::SnapshotCorrupt)?;
                 if !index.purged.insert(id) {
@@ -2911,7 +2984,7 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     }
     let drive_id = r.array::<16>().ok()?;
     let sequence = r.varint().ok()?;
-    if sequence == 0 || sequence > MAX_JOURNAL_SEQUENCE {
+    if sequence == 0 || sequence > MAX_PLAUSIBLE_SEQUENCE {
         return None;
     }
     let _journal_sequence = r.varint().ok()?;
@@ -3147,6 +3220,13 @@ pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
 /// Caption লেখা পড়া। অন্যের message, ভুল DMK বা নষ্ট লেখা হলে
 /// error, scan এর সময় সেগুলো বাদ দিয়ে এগোনো যায়।
 pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
+    // আসল caption কখনোই CAPTION_LIMIT পেরোয় না (writer
+    // নিজেই আটকায়)। সীমার বাইরের লেখা decode/decrypt এর
+    // আগেই বাতিল: scan এ ভুয়া TD1. লেখার বন্যা এলে
+    // প্রতিটার পেছনে বড় allocation আর AEAD চেষ্টা চলবে না।
+    if text.len() > CAPTION_LIMIT {
+        return Err(Error::Malformed("caption too long"));
+    }
     let encoded = text
         .strip_prefix(CAPTION_PREFIX)
         .ok_or(Error::Malformed("not a telegram-drive caption"))?;
@@ -3219,6 +3299,19 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
 // Caption scan থেকে rebuild: snapshot আর journal দুটোই হারালেও
 // channel এর message গুলো পড়েই তালিকা ফেরে।
 // ---------------------------------------------------------------------
+
+/// Caption rebuild এ সব file মিলিয়ে missing তালিকায়
+/// সর্বোচ্চ কত entry রাখা হবে। একটা caption ই part_count
+/// সীমা পর্যন্ত দাবি করে তত বড় missing তালিকা বানাতে
+/// পারত, অথচ channel এ ওই file এর একটা part থাকলেই
+/// চলত; এমন caption অনেকগুলো এলে missing তালিকাতেই
+/// memory ভরত। বাজেট পেরোলে ওই file entry বসানো হয় না
+/// (কাটা missing তালিকা বসালে snapshot গঠন ভাঙত),
+/// conflict আর incomplete চিহ্ন থাকে, part channel এই
+/// থাকে। আসল drive এ দশ লাখ missing part মানে scan
+/// সীমার অনেক বাইরের ইতিহাস, তালিকা তখন এমনিতেই
+/// অসম্পূর্ণ।
+const MAX_REBUILD_MISSING_TOTAL: usize = 1_000_000;
 
 /// Scan এ পাওয়া একটা message: caption লেখা আর তার ঠিকানা।
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3337,20 +3430,29 @@ pub fn rebuild_from_captions(
     // পরে আসা file এর id হলেও ওই id তে recovered folder
     // বসবে না, নইলে পরে file টাই id সংঘর্ষে বাদ পড়ত।
     let all_file_ids: BTreeSet<FileId> = by_file.keys().copied().collect();
+    // জীবন্ত নামের হিসাব set এ: প্রতিটা file এর জন্য পুরো
+    // তালিকা ঘুরে নাম মেলালে caption বন্যায় rebuild
+    // বর্গহারে ধীর হতো। চাবি (folder, name_key), file আর
+    // recovered folder দুটোই এতে থাকে, trashed file থাকে না
+    // (আগের নাম-সংঘর্ষের নিয়মই)।
+    let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
+    let mut missing_budget = MAX_REBUILD_MISSING_TOTAL;
     for (file_id, mut captions) in by_file {
         // সবচেয়ে নতুন সম্পূর্ণ revision টাই জিতবে। নতুন
         // revision এর part অর্ধেক উঠে থাকলে (upload মাঝপথে
         // বন্ধ) আগের সম্পূর্ণ version ফেলে দেওয়া যাবে না (M5)।
         // কোনোটাই সম্পূর্ণ না হলে সবচেয়ে নতুনটাই, missing
         // চিহ্ন সহ।
-        let mut revisions: Vec<u64> = captions.iter().map(|(c, _)| c.revision).collect();
-        revisions.sort_unstable();
-        revisions.dedup();
-        let complete = |revision: u64| -> bool {
-            let group: Vec<&(PartCaption, i64)> = captions
-                .iter()
-                .filter(|(c, _)| c.revision == revision)
-                .collect();
+        // Revision ধরে একবার সাজিয়ে group ভাগ করা হয়।
+        // আগে প্রতিটা revision এর সম্পূর্ণতা যাচাই পুরো
+        // caption তালিকা আবার ঘুরত: একই file এর অনেক
+        // revision এর ভুয়া caption এলে rebuild বর্গহারে
+        // আটকে যেত। এখন প্রতিটা caption একবারই যাচাই হয়।
+        captions.sort_by_key(|(c, _)| (c.revision, c.part.index));
+        let groups: Vec<&[(PartCaption, i64)]> = captions
+            .chunk_by(|a, b| a.0.revision == b.0.revision)
+            .collect();
+        let complete = |group: &[(PartCaption, i64)]| -> bool {
             let Some((first, _)) = group.first() else {
                 return false;
             };
@@ -3390,23 +3492,23 @@ pub fn rebuild_from_captions(
             .validate()
             .is_ok()
         };
-        let newest = revisions.last().copied().unwrap_or(0);
-        let newest_trashed = captions
-            .iter()
-            .any(|(c, _)| c.revision == newest && c.trashed);
+        let newest = groups.last().map(|g| g[0].0.revision).unwrap_or(0);
+        let newest_trashed = groups
+            .last()
+            .is_some_and(|g| g.iter().any(|(c, _)| c.trashed));
         let latest_revision = if newest_trashed {
             // নতুন revision trash অবস্থায় অসম্পূর্ণ হলেও
             // পুরনো জীবন্ত version ফিরবে না।
             newest
         } else {
-            revisions
+            groups
                 .iter()
                 .rev()
-                .find(|revision| complete(**revision))
-                .copied()
+                .find(|group| complete(group))
+                .map(|group| group[0].0.revision)
                 .unwrap_or(newest)
         };
-        if revisions.last().copied().unwrap_or(0) > latest_revision {
+        if newest > latest_revision {
             report.conflicts.push(format!(
                 "file {}: newest revision is incomplete, kept the newest complete revision {}",
                 short_hex(&file_id),
@@ -3416,7 +3518,7 @@ pub fn rebuild_from_captions(
         let before = captions.len();
         captions.retain(|(c, _)| c.revision == latest_revision);
         report.stale_parts += before - captions.len();
-        captions.sort_by_key(|(c, _)| c.part.index);
+        // সাজানোই আছে: revision এর ভিতরে part index ক্রমে।
 
         let first = captions[0].0.clone();
         // একই revision এর caption গুলোর মধ্যে মিল যাচাই।
@@ -3493,11 +3595,15 @@ pub fn rebuild_from_captions(
         // Metadata/manifest অমিলে সব part ই সন্দেহজনক, তাই
         // সব missing।
         let all_suspect = metadata_conflict || manifest_conflict;
-        let mut missing_parts: Vec<u32> = (0..first.part_count)
-            .filter(|i| all_suspect || !present.contains(i) || conflicted_indexes.contains(i))
-            .collect();
-        missing_parts.dedup();
-        if !missing_parts.is_empty() || duplicate_conflict || all_suspect {
+        // তালিকা বানানোর আগেই মাপের হিসাব: part_count এর
+        // দাবি দিয়েই বড় allocation হবে না, বাজেটের বাইরে
+        // গেলে entry ই বসবে না (নিচে)।
+        let missing_count = if all_suspect {
+            first.part_count as usize
+        } else {
+            (first.part_count as usize).saturating_sub(present.len() - conflicted_indexes.len())
+        };
+        if missing_count > 0 || duplicate_conflict || all_suspect {
             report.incomplete_files.push(file_id);
         }
 
@@ -3514,6 +3620,23 @@ pub fn rebuild_from_captions(
             }
             continue;
         }
+        // Missing বাজেট পেরোলে entry বসানো হয় না: কাটা
+        // missing তালিকা snapshot গঠন ভাঙত, আর পুরোটা
+        // রাখলে ভুয়া caption এর দাবিতেই memory ভরত।
+        // File incomplete চিহ্নিতই থাকে, part channel এ আছে।
+        if missing_count > missing_budget {
+            report.conflicts.push(format!(
+                "file {}: missing part list too large, skipped on rebuild",
+                short_hex(&file_id)
+            ));
+            continue;
+        }
+        missing_budget -= missing_count;
+        let missing_parts: Vec<u32> = (0..first.part_count)
+            .filter(|i| all_suspect || !present.contains(i) || conflicted_indexes.contains(i))
+            .collect();
+        debug_assert_eq!(missing_parts.len(), missing_count);
+
         // Folder id file এর নিজের বা অন্য file এর id হলে ওই
         // folder বানানো যাবে না, file root এ ফিরবে।
         let folder_id = if first.folder_id == file_id || all_file_ids.contains(&first.folder_id) {
@@ -3532,7 +3655,24 @@ pub fn rebuild_from_captions(
             // নাম root এ ফাঁকা দেখে: দুটো recovered folder এর
             // short_hex মিললে বা ওই নামে file থাকলে একই
             // নামে দুটো live জিনিস দাঁড়িয়ে snapshot নষ্ট হতো।
-            let folder_name = report.index.recovered_folder_name(&folder_id);
+            let base = format!("Recovered folder {}", short_hex(&folder_id));
+            let mut folder_name = base.clone();
+            if live_names.contains(&(ROOT_FOLDER_ID, name_key(&folder_name))) {
+                // প্রতিটা candidate আলাদা নাম, জীবন্ত নামের
+                // সংখ্যার বেশি চেষ্টা লাগতেই পারে না।
+                let limit = live_names.len() + 2;
+                for attempt in 2..=limit + 2 {
+                    let candidate = format!("{base} ({attempt})");
+                    if !live_names.contains(&(ROOT_FOLDER_ID, name_key(&candidate))) {
+                        folder_name = candidate;
+                        break;
+                    }
+                }
+                if live_names.contains(&(ROOT_FOLDER_ID, name_key(&folder_name))) {
+                    folder_name = format!("{base} ({})", short_hex(&folder_id));
+                }
+            }
+            live_names.insert((ROOT_FOLDER_ID, name_key(&folder_name)));
             report.index.folders.insert(
                 folder_id,
                 FolderEntry {
@@ -3563,22 +3703,15 @@ pub fn rebuild_from_captions(
         // এলে দুটোই থাকবে, দ্বিতীয়টার নামে চিহ্ন বসবে, একটা
         // আরেকটাকে ঢেকে দেবে না। চিহ্ন বসানো নামটাও আবার
         // সংঘর্ষে পড়লে আবার চিহ্ন, যতক্ষণ না ফাঁকা নাম মেলে।
-        let name_taken =
-            |index: &DriveIndex, candidate: &str| {
-                index.files.values().any(|f| {
-                    !f.trashed && f.folder == folder_id && names_collide(&f.name, candidate)
-                }) || index.folders.values().any(|f| {
-                    !f.trashed && f.parent == Some(folder_id) && names_collide(&f.name, candidate)
-                })
-            };
-        if name_taken(&report.index, &name) {
+        let name_taken = |candidate: &str| live_names.contains(&(folder_id, name_key(candidate)));
+        if name_taken(&name) {
             report.conflicts.push(format!(
                 "file {}: name collides in its folder, renamed on rebuild",
                 short_hex(&file_id)
             ));
             let base = name.clone();
             let mut attempt = 0u32;
-            while name_taken(&report.index, &name) || validate_name(&name).is_err() {
+            while name_taken(&name) || validate_name(&name).is_err() {
                 attempt += 1;
                 name = if attempt == 1 {
                     format!("{base} (recovered {})", short_hex(&file_id))
@@ -3600,6 +3733,10 @@ pub fn rebuild_from_captions(
             .iter()
             .map(|(index, (_, message_id))| (*index, *message_id))
             .collect();
+        let entry_trashed = captions.iter().any(|(c, _)| c.trashed);
+        if !entry_trashed {
+            live_names.insert((folder_id, name_key(&name)));
+        }
         report.index.files.insert(
             file_id,
             FileEntry {
@@ -3609,7 +3746,7 @@ pub fn rebuild_from_captions(
                 manifest,
                 wrapped_file_key: first.wrapped_file_key.clone(),
                 revision: latest_revision,
-                trashed: captions.iter().any(|(c, _)| c.trashed),
+                trashed: entry_trashed,
                 // Caption এর trash সময় backdate করা থাকলে
                 // rebuild এর পরপরই purge eligible হতো।
                 // Grace অন্তত rebuild থেকে আবার গোনা হয়:
@@ -5180,7 +5317,7 @@ mod tests {
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
         let (meta, blob) =
             make_snapshot(&index, [8u8; 16], &dmk, u64::MAX, [7u8; 32], 0, b"d").unwrap();
-        assert_eq!(meta.sequence, MAX_JOURNAL_SEQUENCE);
+        assert_eq!(meta.sequence, MAX_PLAUSIBLE_SEQUENCE);
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
         // Descriptor anchor drive মিলিয়ে।
         assert_eq!(
@@ -5241,5 +5378,235 @@ mod tests {
             })
         ));
         assert_eq!(index.files[&file.id].name, "a.jpg");
+    }
+
+    #[test]
+    fn hostile_counter_and_lamport_jump_do_not_poison_index() {
+        // একটা ভুয়া record counter/lamport 2^62 এর কাছে
+        // বসিয়ে পরের local লেখা আটকাতে পারবে না: seen আর
+        // lamport দুটোই অছোঁয়া থাকবে, পরের আসল record চলবে।
+        let mut index = DriveIndex::new();
+        let mut hostile = envelope(
+            MAX_JOURNAL_SEQUENCE,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        hostile.lamport = MAX_JOURNAL_SEQUENCE;
+        let outcome = index.apply_journal_outcome(&hostile);
+        assert!(matches!(
+            outcome,
+            ApplyOutcome::Rejected(Conflict {
+                kind: ConflictKind::InvalidRecord,
+                also_gap: Some((1, MAX_JOURNAL_SEQUENCE)),
+                ..
+            })
+        ));
+        assert!(index.journal_seen.is_empty());
+        assert_eq!(index.journal_lamport, 0);
+        assert_eq!(index.next_journal_counter(&[5u8; 16]), 1);
+        assert!(!index.folders.contains_key(&[5u8; 16]));
+
+        // শুধু lamport লাফ, counter ঠিক থাকলেও একই।
+        let mut hostile = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        hostile.lamport = MAX_JOURNAL_SEQUENCE;
+        assert!(matches!(
+            index.apply_journal_outcome(&hostile),
+            ApplyOutcome::Rejected(_)
+        ));
+        assert!(index.journal_seen.is_empty());
+        assert_eq!(index.journal_lamport, 0);
+
+        // পরের আসল record স্বাভাবিকভাবে প্রয়োগ হয়।
+        let env = envelope(
+            1,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        assert_eq!(index.apply_journal_outcome(&env), ApplyOutcome::Applied);
+        assert_eq!(index.next_journal_counter(&[5u8; 16]), 2);
+    }
+
+    #[test]
+    fn legitimate_gap_and_snapshot_base_replay_still_apply() {
+        // হারানো message এর ফাঁক (লাফের সীমার ভিতরে) আগের
+        // মতোই AppliedWithGap।
+        let mut index = DriveIndex::new();
+        let env = envelope(
+            500,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        assert!(matches!(
+            index.apply_journal_outcome(&env),
+            ApplyOutcome::AppliedWithGap(_)
+        ));
+
+        // Snapshot থেকে আসা বড় ভিত্তি: seen/lamport আগেই
+        // অনেক এগিয়ে থাকলে পরের record লাফ নয়, ধাপ।
+        let mut index = DriveIndex::new();
+        index.journal_mark_seen(&[5u8; 16], 5_000_000);
+        index.journal_lamport = 5_000_000;
+        let mut env = envelope(
+            5_000_001,
+            JournalRecord::FolderCreated {
+                entry: test_folder(5, "Docs"),
+            },
+        );
+        env.lamport = 5_000_001;
+        assert_eq!(index.apply_journal_outcome(&env), ApplyOutcome::Applied);
+
+        // ধাপে ধাপে বেড়ে মোট লাফ সীমা পেরোলেও চলবে:
+        // পুরো ইতিহাস replay তে মান এভাবেই বাড়ে।
+        let mut index = DriveIndex::new();
+        let records: Vec<JournalEnvelope> = (1..=3u64)
+            .map(|i| {
+                let mut env = envelope(
+                    i,
+                    JournalRecord::FolderCreated {
+                        entry: test_folder(10 + i as u8, &format!("F{i}")),
+                    },
+                );
+                env.lamport = i * (MAX_JOURNAL_JUMP - 1);
+                env
+            })
+            .collect();
+        assert_eq!(index.replay_journal(records).applied, 3);
+        assert_eq!(index.journal_lamport, 3 * (MAX_JOURNAL_JUMP - 1));
+    }
+
+    #[test]
+    fn snapshot_with_implausible_counters_is_rejected() {
+        // Snapshot এক লাফে seen/lamport বিষিয়ে দিতে পারবে
+        // না: plausibility সীমার বাইরে হলে snapshot নষ্ট,
+        // caption/journal rebuild পথে ফেরা যাবে।
+        let dmk = MasterKey::generate();
+        let mut index = DriveIndex::new();
+        index.journal_mark_seen(&[5u8; 16], MAX_JOURNAL_SEQUENCE);
+        index.journal_lamport = MAX_JOURNAL_SEQUENCE;
+        let (_meta, blob) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, [1u8; 32], 100, b"d").unwrap();
+        assert!(matches!(
+            read_snapshot(&blob, &dmk, None),
+            Err(Error::SnapshotCorrupt)
+        ));
+        // সীমার ভিতরের বড় মান ঠিকঠাক ফেরে।
+        let mut index = DriveIndex::new();
+        index.journal_mark_seen(&[5u8; 16], MAX_PLAUSIBLE_SEQUENCE);
+        index.journal_lamport = MAX_PLAUSIBLE_SEQUENCE;
+        let (_meta, blob) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, [1u8; 32], 100, b"d").unwrap();
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.index.journal_lamport, MAX_PLAUSIBLE_SEQUENCE);
+    }
+
+    #[test]
+    fn caption_oversized_and_part_count_cap_rejected() {
+        let dmk = MasterKey::generate();
+        let entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
+        let text = make_caption(&dmk, &caption).unwrap();
+        // সীমার বাইরের লেখা decode এর আগেই বাতিল।
+        let oversized = format!("{text}{}", "A".repeat(CAPTION_LIMIT));
+        assert!(parse_caption(&dmk, &oversized).is_err());
+        // Part count সীমার বাইরে writer ই লিখবে না।
+        let mut caption = caption;
+        caption.part_count = MAX_MANIFEST_PARTS as u32 + 1;
+        assert!(make_caption(&dmk, &caption).is_err());
+    }
+
+    #[test]
+    fn rebuild_missing_budget_bounds_forged_captions() {
+        // প্রতিটা caption part_count সীমা পর্যন্ত দাবি করে,
+        // অথচ একটা part ই আছে আর geometry ও মেলে না: আগে
+        // প্রতিটা file এর জন্য সীমা মাপের missing তালিকা
+        // জমত। এখন মোট বাজেটের বাইরের file entry বসে না,
+        // incomplete চিহ্ন থাকে।
+        let dmk = MasterKey::generate();
+        let mut scanned = Vec::new();
+        for id in 1..=5u8 {
+            let caption = PartCaption {
+                drive_id: [8u8; 16],
+                file_id: [id; 16],
+                folder_id: ROOT_FOLDER_ID,
+                revision: 1,
+                name: Some(format!("f{id}.bin")),
+                trashed: false,
+                trashed_unix: None,
+                wrapped_file_key: ([3u8; 24], vec![4u8; 48]),
+                total_plaintext_len: 0,
+                part_size: 1,
+                chunk_size: 1,
+                nonce_prefix: [9u8; 16],
+                plaintext_blake3: [7u8; 32],
+                part: PartMeta {
+                    index: 0,
+                    ciphertext_len: 20,
+                    blake3: [1u8; 32],
+                    first_chunk: 0,
+                    chunk_count: 1,
+                },
+                part_count: MAX_MANIFEST_PARTS as u32,
+            };
+            scanned.push(ScannedCaption {
+                text: make_caption(&dmk, &caption).unwrap(),
+                message_id: 100 + id as i64,
+            });
+        }
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
+        let retained: usize = report
+            .index
+            .files
+            .values()
+            .map(|f| f.missing_parts.len())
+            .sum();
+        assert!(retained <= MAX_REBUILD_MISSING_TOTAL, "retained {retained}");
+        assert!(report.index.files.len() < 5);
+        assert_eq!(report.incomplete_files.len(), 5);
+        assert!(report
+            .conflicts
+            .iter()
+            .any(|c| c.contains("missing part list too large")));
+    }
+
+    #[test]
+    fn rebuild_many_revisions_picks_newest_complete() {
+        // একই file এর অনেক revision: সবচেয়ে নতুন সম্পূর্ণটাই
+        // জিতবে, অসম্পূর্ণ নতুন revision পুরনোটা ফেলবে না।
+        let dmk = MasterKey::generate();
+        let mut scanned = Vec::new();
+        for revision in 1..=50u64 {
+            let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+            entry.revision = revision;
+            if revision == 50 {
+                // নতুন revision অসম্পূর্ণ: part_count 2, part একটা।
+                let mut caption =
+                    PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
+                caption.part_count = 2;
+                caption.total_plaintext_len = 4000;
+                scanned.push(ScannedCaption {
+                    text: make_caption(&dmk, &caption).unwrap(),
+                    message_id: 1000 + revision as i64,
+                });
+            } else {
+                let caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
+                scanned.push(ScannedCaption {
+                    text: make_caption(&dmk, &caption).unwrap(),
+                    message_id: 1000 + revision as i64,
+                });
+            }
+        }
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
+        let file = &report.index.files[&[1u8; 16]];
+        assert_eq!(file.revision, 49);
+        assert!(file.is_complete());
+        assert_eq!(report.stale_parts, 49);
     }
 }

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::index::{DeviceId, DriveIndex, FileEntry, FileId, FolderId};
+use crate::index::{DeviceId, DriveIndex, FileEntry, FileId, FolderId, MAX_REVISION};
 use crate::parts::Manifest;
 
 // ---------------------------------------------------------------------
@@ -134,6 +134,12 @@ impl VersionStore {
     /// আর বর্তমান রূপটাও version হয়ে থেকে যাবে (caller আগে
     /// `record_current` করবে)।
     pub fn restore_entry(&self, current: &FileEntry, revision: u64) -> Option<FileEntry> {
+        // সীমায় পৌঁছানো revision আর বাড়ানো যাবে না: MAX+1
+        // entry journal/snapshot যাচাইয়ে বাতিল হতো, restore
+        // ব্যর্থ হওয়ার বদলে অবৈধ entry তৈরি হতো।
+        if current.revision >= MAX_REVISION {
+            return None;
+        }
         let version = self
             .versions
             .get(&current.id)?
@@ -389,6 +395,9 @@ mod tests {
         assert_eq!(restored.revision, 4);
         assert_eq!(restored.manifest.plaintext_blake3, [1; 32]);
         assert!(store.restore_entry(&v3, 99).is_none());
+        let mut at_max = v3.clone();
+        at_max.revision = MAX_REVISION;
+        assert!(store.restore_entry(&at_max, 1).is_none());
 
         // 30 দিনের বেশি পুরনো ছাঁটা, তবে অন্তত একটা থাকবে।
         let now = 300 + 40 * 86_400;
