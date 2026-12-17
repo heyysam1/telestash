@@ -8,7 +8,7 @@
 ; winfsp-x64.dll and the WinFsp installer next to this script,
 ; then run ISCC telestash.iss
 ;
-; Wizard flow: welcome, agreement, folder, tasks, ready, install,
+; Wizard flow: welcome, agreement, tasks, ready, install,
 ; finish. The agreement page (agreement.txt) is a hard gate: a
 ; single "I agree to this agreement" checkbox replaces the usual
 ; accept/decline radio buttons, and the Next button stays greyed
@@ -92,11 +92,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 english.WelcomeLabel1=Welcome to Tele Stash
-english.WelcomeLabel2=Tele Stash adds an encrypted T: drive to File Explorer, backed by your own private Telegram channel.%n%nPlease read the agreement on the next page carefully before continuing.
+english.WelcomeLabel2=Tele Stash adds an encrypted drive to File Explorer, backed by your own private Telegram channel.%n%nTele Stash installs in Program Files. The install folder is fixed, with no folder choice, for drive service security.%n%nPlease read the agreement on the next page carefully before continuing.
 english.LicenseLabel=Please read the following agreement carefully. Tick the box below to accept it and continue.
 english.FinishedHeadingLabel=Tele Stash is installed
-english.FinishedLabelNoIcons=Open Tele Stash to sign in and set up your T: drive.
-english.FinishedLabel=Open Tele Stash to sign in and set up your T: drive.
+english.FinishedLabelNoIcons=Open Tele Stash to sign in and set up your drive.
+english.FinishedLabel=Open Tele Stash to sign in and set up your drive.
 
 [Files]
 Source: "..\..\app\target\release\td-app.exe"; DestDir: "{app}"; DestName: "TeleStash.exe"; Flags: ignoreversion
@@ -124,9 +124,11 @@ Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: users-mo
 ; Preserved on upgrade (no value written here), deleted on
 ; uninstall with the key.
 Root: HKLM; Subkey: "SOFTWARE\TeleStashService"; ValueType: none; Flags: uninsdeletekey
-; No HKLM DriveIcons grant: the icon/label live under the
-; per-user HKCU DriveIcons key (Explorer reads it), so no
-; signed-in user gets modify rights over every drive's icon.
+; No HKLM drive-icon grant: the icon/label live under the
+; per-user HKCU\Software\Classes\Applications\Explorer.exe\Drives
+; key (the one Explorer reads; HKCU Explorer\DriveIcons is
+; not read), so no signed-in user gets modify rights over
+; every drive's icon.
 ; "Start with Windows" task: per-machine Run key (Setup runs as
 ; admin and installs per-machine). --autostart lets the app
 ; honour its own autostart toggle even when this entry cannot
@@ -226,6 +228,9 @@ begin
   end;
 end;
 
+{ DriveEnabled accepted values, the same set in the app,
+  the service and here: 0/1/true/false, case-insensitive.
+  The app writes only 0/1. }
 function ReadDriveEnabled: Boolean;
 var
   S: String;
@@ -236,11 +241,39 @@ begin
       Result := False;
 end;
 
+function GetLogicalDrives: Cardinal;
+  external 'GetLogicalDrives@kernel32.dll stdcall';
+
+{ First free letter, preferring T: then outward (U:-Z:, then
+  S: down to D:), mirroring first_free_drive_letter in the
+  app. Falls back to T: when every letter is taken; the
+  drive stays disabled then and Settings can move it once a
+  letter frees up. }
+function FirstFreeDriveLetter: String;
+var
+  Mask: Cardinal;
+  I: Integer;
+  Order: String;
+begin
+  Result := 'T';
+  Mask := GetLogicalDrives;
+  Order := 'TUVWXYZSRQPONMLKJIHGFED';
+  for I := 1 to Length(Order) do
+    if ((Mask shr (Ord(Order[I]) - 65)) and 1) = 0 then
+    begin
+      Result := Order[I];
+      Exit;
+    end;
+end;
+
 { Write the drive-state defaults only when the values are
-  missing: a fresh install gets T:/enabled, an upgrade keeps
-  whatever letter and on/off choice the user already made in
-  Settings. A value of the wrong type also fails the query
-  and is repaired to the default. }
+  missing: a fresh install gets the first free letter
+  (T: unless taken) and DriveEnabled 0, so no drive appears
+  before the user has signed in and set up; the app adds the
+  drive from its main page / Settings after setup. An
+  upgrade keeps whatever letter and on/off choice the user
+  already made in Settings. A value of the wrong type also
+  fails the query and is repaired to the default. }
 procedure EnsureDriveStateDefaults;
 var
   S: String;
@@ -255,7 +288,8 @@ begin
         (UpperCase(Copy(S, 1, 1)) <= 'Z');
   end;
   if not Valid then
-    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T');
+    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter',
+      FirstFreeDriveLetter);
   Valid := False;
   if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then
   begin
@@ -264,7 +298,7 @@ begin
       (LowerCase(S) = 'false');
   end;
   if not Valid then
-    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
+    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '0');
 end;
 
 { A SID string the service will trust, exactly its shape:
@@ -481,7 +515,10 @@ begin
     Log('Tele Stash service did not stop within 30 seconds.');
 end;
 
-{ Explorer drive icon/label live in per-user HKCU and are
+{ Explorer drive icon/label live in per-user HKCU under
+  Software\Classes\Applications\Explorer.exe\Drives (the key
+  Explorer reads; HKCU Explorer\DriveIcons is not read, and
+  the app cleans up its own orphan entries there) and are
   owned by the app running as that user (set on startup and
   on drive add/letter change, cleared by --uninstall-cleanup
   as the original user). The elevated installer never writes
@@ -600,8 +637,9 @@ begin
     Log('Service sdset failed.');
     RaiseException('Drive controls in Settings could not be set up.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
-  { Respect a drive the user removed in Settings: do not start
-    it again on upgrade, and do not warn about it either. }
+  { Respect a disabled drive: a fresh install (not set up
+    yet) and a drive the user removed in Settings both stay
+    off; do not start it and do not warn about it either. }
   if not ReadDriveEnabled then
     Exit;
   ExecSc('start {#ServiceName}');
