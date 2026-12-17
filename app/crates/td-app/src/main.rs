@@ -1585,13 +1585,13 @@ fn cleanup_failure(
 fn flush_staged_before_lock(
     dir: &std::path::Path,
     mount_backend: &MountBackendShared,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<u64, String> {
     let result = mount_backend
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .flush_dirty_staged();
     match result {
-        Ok(_) => Ok(()),
+        Ok((_, generation)) => Ok(generation),
         Err(e) => {
             let message = format!("সম্পাদনা সংরক্ষণ করা যায়নি: {e}");
             td_app::diag::log_event(dir, now_unix(), "staged-flush-failed", &message);
@@ -2052,6 +2052,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let worker = worker_running.clone();
         let last_activity = last_activity.clone();
         let mount_backend = mount_backend.clone();
+        let timeout_lock_running = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             let mut tick = 0u64;
             loop {
@@ -2126,21 +2127,77 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         }
                     }
                 }
-                if timeout_due {
-                    // Timeout lock নিরাপত্তার জন্য থামে না,
-                    // কিন্তু সম্পাদনা আগে queue তে ওঠে।
-                    // Flush ব্যর্থ হলে কারণ log/last_error এ
-                    // থাকে, নীরবে ফেলা নয়।
-                    let flush_error = flush_staged_before_lock(&dir, &mount_backend).err();
-                    let mut engine = lock_engine(engine.as_ref());
-                    if engine.is_unlocked() {
-                        engine.lock();
-                        if let Some(message) = flush_error {
-                            engine.last_error = Some(message);
+                if timeout_due && !timeout_lock_running.swap(true, Ordering::SeqCst) {
+                    // Flush ধীর হলে timer thread আটকে metered/
+                    // sync সব থামবে না: আলাদা thread এ lock।
+                    let engine2 = engine.clone();
+                    let dir2 = dir.clone();
+                    let weak2 = weak.clone();
+                    let mount2 = mount_backend.clone();
+                    let running = timeout_lock_running.clone();
+                    let activity2 = last_activity.clone();
+                    std::thread::spawn(move || {
+                        struct RunningGuard(Arc<AtomicBool>);
+                        impl Drop for RunningGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::SeqCst);
+                            }
                         }
-                        let _ = engine.save_local_state(&dir);
-                        locked_now = true;
-                    }
+                        let _guard = RunningGuard(running.clone());
+                        // Flush নিজে mount activity stamp করে,
+                        // recheck আগের মান দিয়েই হবে।
+                        let pre_mount_activity = lock_engine(engine2.as_ref()).mount_activity_unix;
+                        let mut gate_generation = 0u64;
+                        let locked = match flush_staged_before_lock(&dir2, &mount2) {
+                            Ok(generation) => {
+                                gate_generation = generation;
+                                let mut engine = lock_engine(engine2.as_ref());
+                                let timeout = engine.settings.lock_timeout_min;
+                                let still_due = timeout > 0
+                                    && now_unix()
+                                        - activity2.load(Ordering::SeqCst).max(pre_mount_activity)
+                                        >= (timeout as i64).saturating_mul(60);
+                                if engine.is_unlocked() && still_due {
+                                    engine.lock();
+                                    let _ = engine.save_local_state(&dir2);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(message) => {
+                                lock_engine(engine2.as_ref()).last_error = Some(message);
+                                false
+                            }
+                        };
+                        if !locked {
+                            mount2
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .reopen_write_gate(gate_generation);
+                        }
+                        if locked {
+                            let staged = mount2
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear_staged();
+                            if let Some(message) =
+                                cleanup_failure(&dir2, staged, clear_plaintext(&dir2))
+                            {
+                                lock_engine(engine2.as_ref()).last_error = Some(message);
+                            }
+                            let engine3 = engine2.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(window) = weak2.upgrade() {
+                                    window.set_page("lock".into());
+                                    blank_sensitive(&window);
+                                    if let Some(engine) = try_lock_engine(engine3.as_ref()) {
+                                        refresh(&window, &engine, "");
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
                 if let Some(scan) = sync_scan {
                     let scanned = scan.scan();

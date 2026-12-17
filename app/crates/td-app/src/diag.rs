@@ -4,7 +4,7 @@
 //! file এর নাম, path, phone, passphrase, code, token কখনো নয়।
 //! Detail লেখার আগে sanitize হয়, report বানানোর সময় আবার হয়।
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const LOG_FILE: &str = "diagnostic.log";
@@ -703,7 +703,19 @@ pub fn sanitize(detail: &str) -> String {
                 && word != "[redacted]")
                 || (!word.is_empty() && word.chars().all(|c| !c.is_alphanumeric()))
                 || {
-                    let lower = word.to_lowercase();
+                    // শেষের punctuation ছেঁটে যাচাই:
+                    // "code1234," বাক্যে স্বাভাবিক, ওই
+                    // আকারে মান বেরিয়ে যেত।
+                    let lower = word
+                        .trim_end_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase();
+                    let attached = |label: &str| -> Option<&str> {
+                        lower.strip_prefix(label).filter(|suffix| {
+                            !suffix.is_empty() && suffix.chars().all(|c| c.is_alphanumeric())
+                        })
+                    };
+                    // পুরনো label গুলো যেকোনো লেগে থাকা
+                    // মানেই বাদ।
                     [
                         "password",
                         "passphrase",
@@ -717,11 +729,26 @@ pub fn sanitize(detail: &str) -> String {
                         "owner",
                     ]
                     .iter()
-                    .any(|label| {
-                        lower.len() > label.len()
-                            && lower.starts_with(label)
-                            && lower[label.len()..].chars().all(|c| c.is_alphanumeric())
-                    })
+                    .any(|label| attached(label).is_some())
+                        // Separator ছাড়া লেগে থাকা মান:
+                        // code1234, pin1234, pass1234,
+                        // auth1234, session1234, user1234।
+                        // Digit দিয়ে শুরু শর্ত, নইলে author,
+                        // passenger, pineapple জাতীয় সাধারণ
+                        // শব্দও বাদ যেত।
+                        || [
+                            "code", "pin", "pass", "auth", "session", "user", "mail", "otp",
+                            "phone", "account", "login", "cookie", "bearer", "private", "profile",
+                        ]
+                        .iter()
+                        .any(|label| {
+                            attached(label).is_some_and(|suffix| {
+                                suffix.chars().next().is_some_and(|c| c.is_numeric())
+                            })
+                        })
+                        // emailsami আকার: suffix অন্তত ৩
+                        // অক্ষর, নইলে "emails" ও বাদ যেত।
+                        || attached("email").is_some_and(|suffix| suffix.chars().count() >= 3)
                 };
             let labelled_attached = word.split_once(['-', '_']).is_some_and(|(prefix, suffix)| {
                 matches!(
@@ -1156,40 +1183,123 @@ pub fn log_path(dir: &Path) -> PathBuf {
     dir.join(LOG_FILE)
 }
 
+/// Log/report file symlink না ধরে খোলা: বদলে বসানো
+/// symlink ধরে বাইরের file পড়া/লেখা হবে না, FIFO/device
+/// এ আটকে থাকাও নয়। Unix এ অধিকার 0600 এ নামানো হয়,
+/// আগের permissive file ও ঠিক হয়। Windows এ reparse
+/// point বাতিল; DACL state folder এর উত্তরাধিকার।
+fn open_private_diag(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if write {
+        options.write(true).create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "diagnostic file symlink/junction নয়",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "diagnostic file regular নয়",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+/// File এর শেষ `keep` byte ই কেবল পড়া: পুরো file RAM এ
+/// নয়, যত বড়ই হোক allocation সীমার মধ্যে।
+fn read_tail(file: &mut std::fs::File, keep: usize) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(keep as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    Read::by_ref(file)
+        .take(keep as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_private_diag(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = open_private_diag(path, true)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(text.as_bytes())
+}
+
 /// এক লাইন event যোগ। File বড় হলে শেষ অংশ রেখে ছোট করা হয়।
 /// Log লিখতে ব্যর্থ হলে app থামে না।
 pub fn log_event(dir: &Path, unix: i64, event: &str, detail: &str) {
+    // Seek-End লেখা append এর মতো atomic নয়: একই
+    // process এর thread গুলো একসাথে লিখলে line splice
+    // হতো। Diagnostic event বিরল, mutex ই যথেষ্ট।
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_path(dir);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_LOG_BYTES {
-            if let Ok(bytes) = std::fs::read(&path) {
-                let start = bytes.len().saturating_sub(KEEP_TAIL_BYTES);
-                let tail = &bytes[start..];
-                let tail = match tail.iter().position(|b| *b == b'\n') {
-                    Some(pos) => &tail[pos + 1..],
+    // একই nofollow handle এ trim আর append: path আবার
+    // খুললে মাঝে symlink বসানোর ফাঁক থাকত, আর পুরো
+    // বড় log RAM এ পড়াও নয়, শেষ অংশই কেবল।
+    if let Ok(mut file) = open_private_diag(&path, true) {
+        if file.metadata().is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+            if let Ok(bytes) = read_tail(&mut file, KEEP_TAIL_BYTES) {
+                let tail = match bytes.iter().position(|b| *b == b'\n') {
+                    Some(pos) => &bytes[pos + 1..],
                     // Newline নেই: মাঝখান থেকে কাটলে বহু-byte
                     // অক্ষর ভেঙে invalid UTF-8 পড়ে থাকত, পরে
                     // পুরো log ই পড়া যেত না। অক্ষরের শুরু
                     // পর্যন্ত এগিয়ে কাটা হয়।
                     None => {
                         let mut start = 0;
-                        while start < tail.len() && tail[start] & 0xC0 == 0x80 {
+                        while start < bytes.len() && bytes[start] & 0xC0 == 0x80 {
                             start += 1;
                         }
-                        &tail[start..]
+                        &bytes[start..]
                     }
                 };
-                let _ = std::fs::write(&path, tail);
+                let tail = tail.to_vec();
+                if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+                    let _ = file.write_all(&tail);
+                }
             }
         }
-    }
-    let line = format!("{unix} {} {}\n", sanitize(event), sanitize(detail));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = file.write_all(line.as_bytes());
+        // Append handle নয়: Windows এ append handle এ
+        // set_len চলে না, trim ব্যর্থ হয়ে log বাড়তেই
+        // থাকত। Read+write handle এ শেষে seek করে লেখা।
+        let line = format!("{unix} {} {}\n", sanitize(event), sanitize(detail));
+        if file.seek(SeekFrom::End(0)).is_ok() {
+            let _ = file.write_all(line.as_bytes());
+        }
     }
 }
 
@@ -1198,10 +1308,13 @@ pub fn log_event(dir: &Path, unix: i64, event: &str, detail: &str) {
 pub fn build_report(dir: &Path, version: &str, os: &str) -> String {
     // ভাঙা UTF-8 থাকলেও পুরো report খালি নয়: lossy পড়া,
     // ভাঙা অংশ replacement চিহ্ন হয়ে sanitize পেরোয়।
-    let log = std::fs::read(log_path(dir))
+    // Symlink ধরা নয়, পুরো file RAM এও নয়: nofollow
+    // handle থেকে শেষ অংশই কেবল bounded পড়া।
+    let log = open_private_diag(&log_path(dir), false)
+        .and_then(|mut file| read_tail(&mut file, KEEP_TAIL_BYTES))
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
-    let mut tail_start = log.len().saturating_sub(KEEP_TAIL_BYTES);
+    let mut tail_start = 0;
     while tail_start < log.len() && !log.is_char_boundary(tail_start) {
         tail_start += 1;
     }
@@ -1289,7 +1402,7 @@ pub fn save_report_with_description(
 ) -> std::io::Result<(PathBuf, bool, String)> {
     let report = build_report_with_description(dir, version, os, description);
     let path = dir.join(REPORT_FILE);
-    std::fs::write(&path, &report)?;
+    write_private_diag(&path, &report)?;
     let copied = copy_to_clipboard(&report);
     // Issue URL এ বর্ণনাহীন report: free-text public page এ
     // আগে থেকে ভরা থাকবে না, পুরোটা file/clipboard এ আছে।
@@ -1302,7 +1415,7 @@ pub fn save_report_with_description(
 pub fn save_report(dir: &Path, version: &str, os: &str) -> std::io::Result<(PathBuf, bool)> {
     let report = build_report(dir, version, os);
     let path = dir.join(REPORT_FILE);
-    std::fs::write(&path, &report)?;
+    write_private_diag(&path, &report)?;
     Ok((path, copy_to_clipboard(&report)))
 }
 
@@ -1767,6 +1880,68 @@ mod tests {
         let (_path, _copied, url) =
             save_report_with_description(&dir, "0.1.0", "test-os", "Dhaka folder froze").unwrap();
         assert!(!url.contains("Dhaka"), "{url}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_attached_labels_and_private_bounded_log() {
+        for text in [
+            "code1234 failed",
+            "pin1234 failed",
+            "pass1234 failed",
+            "auth1234 failed",
+            "session1234 failed",
+            "user1234 failed",
+            "emailsami failed",
+            "code1234, failed",
+            "pin1234. failed",
+            "session1234: failed",
+            "emailsami, failed",
+        ] {
+            let cleaned = sanitize(text);
+            assert!(!cleaned.contains("1234"), "{text} -> {cleaned}");
+            assert!(!cleaned.contains("sami"), "{text} -> {cleaned}");
+        }
+        // সাধারণ শব্দ attached label ভেবে বাদ নয়।
+        for text in [
+            "author wrote this",
+            "passenger seat broken",
+            "pineapple icon missing",
+        ] {
+            assert_eq!(sanitize(text), text, "{text}");
+        }
+        let dir = temp_dir("private-log");
+        // বড় log: report এ শেষ অংশই, শুরুর চিহ্ন নয়।
+        let mut big = String::from("startmarker ");
+        big.push_str(&"x ".repeat(200_000));
+        big.push_str("\n1700000000 app-start ok\n");
+        std::fs::write(log_path(&dir), &big).unwrap();
+        let report = build_report(&dir, "0.1.0", "test-os");
+        assert!(report.contains("app-start"), "{report}");
+        assert!(!report.contains("startmarker"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(log_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            // Symlink বসালে লক্ষ্যের content report এ আসে না,
+            // log_event লক্ষ্য file ও বদলায় না।
+            let target = dir.join("target.txt");
+            std::fs::write(&target, "1700000000 secretmarker ok\n").unwrap();
+            std::fs::remove_file(log_path(&dir)).unwrap();
+            std::os::unix::fs::symlink(&target, log_path(&dir)).unwrap();
+            let report = build_report(&dir, "0.1.0", "test-os");
+            assert!(!report.contains("secretmarker"), "{report}");
+            log_event(&dir, 1, "event", "detail");
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "1700000000 secretmarker ok\n"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

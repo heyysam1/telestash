@@ -2852,6 +2852,8 @@ pub struct Engine<T: ChannelTransport> {
     /// mount এর প্রতি read chunk এ পুরো file আবার hash নয়।
     /// Cache মোছা/prune/release এ সংশ্লিষ্ট entry ও সরে।
     verified_cache: Mutex<HashMap<PathBuf, VerifiedCacheFile>>,
+    cache_pins: Mutex<HashMap<PathBuf, usize>>,
+    cache_delete_pending: Mutex<std::collections::HashSet<PathBuf>>,
     /// Test এ প্রমাণের জন্য: আসলে কয়বার cache hash হয়েছে।
     #[cfg(test)]
     cache_hash_checks: usize,
@@ -3442,6 +3444,8 @@ impl<T: ChannelTransport> Engine<T> {
             purged_file_ids: Default::default(),
             cache_dir: None,
             verified_cache: Mutex::new(HashMap::new()),
+            cache_pins: Mutex::new(HashMap::new()),
+            cache_delete_pending: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             cache_hash_checks: 0,
             spool_dir: None,
@@ -11305,6 +11309,13 @@ impl<T: ChannelTransport> Engine<T> {
             if Some(path.as_path()) == keep {
                 continue;
             }
+            if self.cache_is_pinned(&path) {
+                self.cache_delete_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.clone());
+                continue;
+            }
             if std::fs::remove_file(&path).is_ok() {
                 total -= len;
                 removed += len;
@@ -11328,6 +11339,13 @@ impl<T: ChannelTransport> Engine<T> {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with(&prefix) && Self::is_cache_file_name(&name) {
                     let path = entry.path();
+                    if self.cache_is_pinned(&path) {
+                        self.cache_delete_pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path.clone());
+                        continue;
+                    }
                     let _ = std::fs::remove_file(&path);
                     self.verified_cache
                         .lock()
@@ -11389,6 +11407,18 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if self.cache_is_pinned(&entry.path()) {
+                // পড়া চলছে: release এ মুছবে, মাঝপথে নয়।
+                // তবু সফল বলা নয়, plaintext এখনো আছে।
+                self.cache_delete_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(entry.path());
+                first_error.get_or_insert_with(|| {
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, "cache পড়া চলছে, পরে মুছবে")
+                });
+                continue;
+            }
             match std::fs::remove_file(entry.path()) {
                 Ok(()) => removed = removed.saturating_add(len),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -11688,9 +11718,46 @@ impl<T: ChannelTransport> Engine<T> {
     /// cache এ রেখে দিলে সীমা অর্থহীন হয়ে যেত (একাই সীমা
     /// পেরিয়ে চিরদিন থাকত)। ব্যবহারের সময় path টা থাকে,
     /// শেষ হলে বড় file টা মুছে যায়, পরেরবার আবার নামবে।
+    pub fn pin_cache_file(&self, path: &Path) {
+        *self
+            .cache_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+    fn cache_is_pinned(&self, path: &Path) -> bool {
+        self.cache_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .is_some_and(|n| *n > 0)
+    }
     pub fn release_cache_file(&self, path: &Path) {
+        let still_pinned = {
+            let mut pins = self.cache_pins.lock().unwrap_or_else(|e| e.into_inner());
+            match pins.get_mut(path) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    true
+                }
+                Some(_) => {
+                    pins.remove(path);
+                    false
+                }
+                None => false,
+            }
+        };
+        if still_pinned {
+            return;
+        }
+        let pending = self
+            .cache_delete_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
         let limit = self.settings.cache_limit_mb.saturating_mul(1024 * 1024);
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        if pending || std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
             let _ = std::fs::remove_file(path);
             self.verified_cache
                 .lock()
@@ -12910,6 +12977,8 @@ impl<T: ChannelTransport> Engine<T> {
                 None => commit.push_str(&format!("{name}=-\n")),
             }
         }
+        let checksum = hex(blake3::hash(commit.as_bytes()).as_bytes());
+        commit.push_str(&format!("checksum={checksum}\n"));
         write_atomic(&dir.join("state-commit.txt"), commit.as_bytes())?;
         Ok(())
     }
@@ -12924,7 +12993,28 @@ impl<T: ChannelTransport> Engine<T> {
             read_capped_text(&dir.join("state-commit.txt"), MAX_STATE_COMMIT_BYTES)
         {
             let mut mismatched = Vec::new();
+            // Commit নিজের checksum: কাটা/বদলানো commit এর
+            // hash তালিকা বিশ্বাস নয়। পুরনো format এ
+            // checksum নেই, সেটা চলবে।
+            let mut commit_trusted = true;
+            if let Some(pos) = commit.rfind("checksum=") {
+                let (body, tail) = commit.split_at(pos);
+                let expected = tail.trim().strip_prefix("checksum=").unwrap_or("");
+                if hex(blake3::hash(body.as_bytes()).as_bytes()) != expected {
+                    mismatched.push("state-commit.txt".to_string());
+                    commit_trusted = false;
+                }
+            }
             for line in commit.lines().skip(1) {
+                if !commit_trusted {
+                    // বদলানো commit এর কোনো দাবিই নয়:
+                    // snapshot-head expected ও বসবে না,
+                    // anchor যাচাই file নিজে দিয়েই হবে।
+                    break;
+                }
+                if line.starts_with("checksum=") {
+                    continue;
+                }
                 let Some((name, expected)) = line.split_once('=') else {
                     continue;
                 };

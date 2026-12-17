@@ -143,7 +143,7 @@ pub struct MountBackend<T: ChannelTransport> {
     /// যাতে upload worker তখনই ওঠে। না থাকলে job টা
     /// পরের মিনিটের tick পর্যন্ত বসে থাকত।
     on_flush_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
-    write_gate: Mutex<WriteGate>,
+    write_gate: Mutex<(WriteGate, u64)>,
     /// flush_dirty_staged একটার পর একটা: সমান্তরাল
     /// দুই caller (timeout বনাম tray lock/quit) একসাথে
     /// ঢুকলে একজনের ব্যর্থতা অন্যজনের সফল Closing
@@ -258,7 +258,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             next_ino: AtomicU64::new(ROOT_INO + 1),
             child_cache: Mutex::new(None),
             on_flush_enqueued: None,
-            write_gate: Mutex::new(WriteGate::Open),
+            write_gate: Mutex::new((WriteGate::Open, 0)),
             flush_dirty_serial: Mutex::new(()),
         }
     }
@@ -359,13 +359,21 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// ClosedLocked এ engine আবার unlocked হলে gate
     /// খুলে লেখা চলবে।
     fn ensure_write_open(&self) -> Result<(), VfsError> {
-        let mut gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
-        match *gate {
+        // Gate ধরে engine lock নয়: flush পথ engine ধরে
+        // gate বদলায়, উল্টো ক্রমে deadlock হতো।
+        let gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner()).0;
+        match gate {
             WriteGate::Open => Ok(()),
             WriteGate::Closing => Err(VfsError::ReadOnly),
             WriteGate::ClosedLocked => {
-                if Self::lock_engine(&self.engine).is_unlocked() {
-                    *gate = WriteGate::Open;
+                if !Self::lock_engine(&self.engine).is_unlocked() {
+                    return Err(VfsError::ReadOnly);
+                }
+                let mut gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if gate.0 == WriteGate::ClosedLocked {
+                    gate.0 = WriteGate::Open;
+                    Ok(())
+                } else if gate.0 == WriteGate::Open {
                     Ok(())
                 } else {
                     Err(VfsError::ReadOnly)
@@ -374,7 +382,20 @@ impl<T: ChannelTransport> MountBackend<T> {
         }
     }
 
-    pub fn flush_dirty_staged(&self) -> std::io::Result<usize> {
+    /// Lock বাতিল হলে Closing gate আবার খোলা: নইলে
+    /// mount লেখা অনির্দিষ্টকাল ReadOnly থাকত।
+    pub fn reopen_write_gate(&self, generation: u64) {
+        if Self::lock_engine(&self.engine).is_unlocked() {
+            let mut gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+            // শুধু নিজের Closing: অন্য caller এর flush
+            // generation বদলে দিলে তার gate খোলা নয়।
+            if gate.0 == WriteGate::Closing && gate.1 == generation {
+                gate.0 = WriteGate::Open;
+            }
+        }
+    }
+
+    pub fn flush_dirty_staged(&self) -> std::io::Result<(usize, u64)> {
         let _serial = self
             .flush_dirty_serial
             .lock()
@@ -382,13 +403,18 @@ impl<T: ChannelTransport> MountBackend<T> {
         // আগে gate বন্ধ: flush চলার সময় বা শেষ হওয়ার
         // পর lock এর আগে নতুন write ঢুকে dirty হতে
         // পারবে না।
-        *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::Closing;
+        let generation = {
+            let mut gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.1 = gate.1.wrapping_add(1);
+            gate.0 = WriteGate::Closing;
+            gate.1
+        };
         if !Self::lock_engine(&self.engine).is_unlocked() {
             // ইতিমধ্যে locked (remote revoke ইত্যাদি):
             // flush অসম্ভব, DMK নেই। Quit/lock আটকে
             // রাখা নয়, clear_staged ই পথ।
-            *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::ClosedLocked;
-            return Ok(0);
+            self.write_gate.lock().unwrap_or_else(|e| e.into_inner()).0 = WriteGate::ClosedLocked;
+            return Ok((0, generation));
         }
         let keys: Vec<String> = self
             .staged_lock()
@@ -422,13 +448,13 @@ impl<T: ChannelTransport> MountBackend<T> {
                 } else {
                     WriteGate::ClosedLocked
                 };
-                *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = reopened;
+                self.write_gate.lock().unwrap_or_else(|e| e.into_inner()).0 = reopened;
                 Err(e)
             }
             // সফল হলে Closing ই থাকে: caller lock/quit
             // শেষ করে clear_staged ডাকবে, তখন
             // ClosedLocked হবে।
-            None => Ok(flushed),
+            None => Ok((flushed, generation)),
         }
     }
 
@@ -438,7 +464,7 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ বলে
     /// এখানে মোছা থামে না।
     pub fn clear_staged(&mut self) -> std::io::Result<()> {
-        *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::ClosedLocked;
+        self.write_gate.lock().unwrap_or_else(|e| e.into_inner()).0 = WriteGate::ClosedLocked;
         // ব্যর্থতা ফেরত যায়: lock এর পর plaintext পড়ে
         // থাকলে caller user কে জানাবে, নীরব সফল নয়।
         // সবগুলো মোছার চেষ্টা হয়, প্রথম error টা থাকে।
@@ -579,7 +605,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                 .map_err(|e| map_engine_error(&e))?
         };
         match step {
-            CacheDownloadStep::Ready(path) => Ok(path),
+            CacheDownloadStep::Ready(path) => {
+                Self::lock_engine(&self.engine).pin_cache_file(&path);
+                Ok(path)
+            }
             CacheDownloadStep::Work(work) => {
                 let (work, outcome) = work.execute();
                 let step = {
@@ -589,7 +618,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                         .map_err(|e| map_engine_error(&e))?
                 };
                 match step {
-                    CacheDownloadStep::Ready(path) => Ok(path),
+                    CacheDownloadStep::Ready(path) => {
+                        Self::lock_engine(&self.engine).pin_cache_file(&path);
+                        Ok(path)
+                    }
                     // Verify ব্যর্থের পর download ধাপটাই শেষ।
                     CacheDownloadStep::Work(work) => {
                         let (work, outcome) = work.execute();
@@ -598,7 +630,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                             .finish_cache_download(work, outcome, now_unix())
                             .map_err(|e| map_engine_error(&e))?
                         {
-                            CacheDownloadStep::Ready(path) => Ok(path),
+                            CacheDownloadStep::Ready(path) => {
+                                engine.pin_cache_file(&path);
+                                Ok(path)
+                            }
                             CacheDownloadStep::Work(_) => Err(VfsError::Io),
                         }
                     }
@@ -926,6 +961,9 @@ impl<T: ChannelTransport> MountBackend<T> {
         let mut staged_map = self.staged_lock();
         let staged = staged_map.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
         let offset = offset.unwrap_or(staged.expected_len);
+        if offset > 32 * 1024 * 1024 * 1024 {
+            return Err(VfsError::Io);
+        }
         // Constrained (paging) write: এই lock এর ভিতরেই
         // তখনকার মাপ ধরে কাটা, EOF পেরিয়ে file বাড়বে না।
         // কাটা অংশ শূন্য হলে dirty ও নয়, flush এ অকারণ
@@ -1823,6 +1861,23 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
             }
         }
+        // উৎসের queued staged job বাতিল: pending entry তে
+        // পুরনো নাম/folder, finalize এ পুরনো জায়গায় ফিরত।
+        if let Resolved::File(_) = from_resolved {
+            if let Some((job_id, _)) = self
+                .staged_lock()
+                .get(&staged_key(from))
+                .and_then(|s| s.queued)
+            {
+                if !engine.cancel_upload(job_id) {
+                    return Err(VfsError::Io);
+                }
+                if let Some(staged) = self.staged_lock().get_mut(&staged_key(from)) {
+                    staged.queued = None;
+                    staged.dirty = true;
+                }
+            }
+        }
         let now = now_unix();
         // Trash+move+rename এক journal batch এ atomic: ব্যর্থ
         // হলে কিছুই বদলায়নি, rollback এর দরকারই নেই।
@@ -1882,6 +1937,11 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     }
 
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+        // Sparse বিশাল truncate flush এ শূন্য byte encrypt
+        // করে disk/network ভরত। যুক্তিসংগত ঊর্ধ্বসীমা।
+        if size > 32 * 1024 * 1024 * 1024 {
+            return Err(VfsError::Io);
+        }
         self.ensure_ready()?;
         self.ensure_write_open()?;
         self.prune_queued();
@@ -3161,7 +3221,7 @@ mod tests {
         backend.create("/edit.txt", false).unwrap();
         backend.write("/edit.txt", 0, b"unsaved edit").unwrap();
         // Handle বন্ধের flush হয়নি, সরাসরি lock/quit পথ।
-        assert_eq!(backend.flush_dirty_staged().unwrap(), 1);
+        assert_eq!(backend.flush_dirty_staged().unwrap().0, 1);
         // Flush আর lock এর মাঝে নতুন write ঢুকবে না।
         assert!(backend.write("/edit.txt", 0, b"late").is_err());
         backend.clear_staged().unwrap();
@@ -3174,7 +3234,7 @@ mod tests {
         // Locked অবস্থায় flush চেষ্টা আটকায় না, quit পথ
         // এগোতে পারে।
         engine.lock().unwrap().lock();
-        assert_eq!(backend.flush_dirty_staged().unwrap(), 0);
+        assert_eq!(backend.flush_dirty_staged().unwrap().0, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
