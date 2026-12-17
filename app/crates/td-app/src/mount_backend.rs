@@ -93,11 +93,12 @@ fn staged_path_intact(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
+        meta.file_attributes() & 0x400 == 0
     }
-    true
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn components(path: &str) -> Vec<String> {
