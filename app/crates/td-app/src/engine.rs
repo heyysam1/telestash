@@ -862,7 +862,7 @@ pub(crate) fn is_valid_sid_string(sid: &str) -> bool {
 /// Administrators, তখন OW DACL আসল user কেই বের করে দিত।
 /// telegram.rs এর session ACL ও এই একই পদ্ধতি ব্যবহার করে।
 #[cfg(windows)]
-pub(crate) fn current_user_sid_string() -> Option<String> {
+pub fn current_user_sid_string() -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -2005,27 +2005,29 @@ impl VaultDescriptor {
     }
 
     /// Verifier না থাকলে বসানো, থাকলে যেমন আছে।
-    pub fn ensure_verifier(&mut self, dmk: &MasterKey) {
+    pub fn ensure_verifier(&mut self, dmk: &MasterKey) -> Result<()> {
         if self.verifier.is_none() {
             self.verifier = Some(seal_with_master_key(
                 dmk,
                 DESCRIPTOR_VERIFIER_AAD,
                 &self.drive_id,
-            ));
+            )?);
         }
+        Ok(())
     }
 
     /// Metadata বদলের পর MAC নতুন করে বসানো। Generation
     /// বাড়ানোর পরেই ডাকতে হবে, নইলে MAC পুরনো generation
     /// ধরে থাকবে আর নিজের descriptor ই বাতিল হবে।
-    pub fn seal_metadata(&mut self, dmk: &MasterKey) {
-        self.ensure_verifier(dmk);
+    pub fn seal_metadata(&mut self, dmk: &MasterKey) -> Result<()> {
+        self.ensure_verifier(dmk)?;
         let hash = blake3::hash(&self.encode_body());
         self.mac = Some(seal_with_master_key(
             dmk,
             DESCRIPTOR_MAC_AAD,
             hash.as_bytes(),
-        ));
+        )?);
+        Ok(())
     }
 
     /// MAC যাচাই: generation/Used/wrapped/verifier একটাও
@@ -2788,10 +2790,23 @@ fn random_id() -> [u8; 16] {
 }
 
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    unix_seconds(std::time::SystemTime::now())
+}
+
+/// Epoch এর আগের clock (ভুল বসানো system time) 0 হয়ে
+/// যাবে না: ঋণাত্মক সেকেন্ড ফিরবে, নইলে ordering আর
+/// idle/trash হিসাব epoch এর মুহূর্তের সাথে গুলিয়ে যেত।
+/// দুই দিকেই saturate, wrap নয়।
+fn unix_seconds(now: std::time::SystemTime) -> i64 {
+    match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            // Floor: epoch এর 0.5s আগে মানে -1, 0 নয়।
+            let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+            i64::try_from(secs).map(|s| -s).unwrap_or(i64::MIN)
+        }
+    }
 }
 
 /// Channel sync এর প্রস্তুত scan: engine lock ছেড়ে শুধু
@@ -4456,7 +4471,13 @@ impl<T: ChannelTransport> Engine<T> {
         let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(40));
         plain.extend_from_slice(&now_unix().saturating_add(SESSION_TTL_SECS).to_be_bytes());
         plain.extend_from_slice(&dmk.0);
-        let (nonce, ct) = seal_with_master_key(&wrap_key, aad.as_bytes(), &plain);
+        let (nonce, ct) = match seal_with_master_key(&wrap_key, aad.as_bytes(), &plain) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                self.session_error = Some(e.to_string());
+                return;
+            }
+        };
         let secret = zeroize::Zeroizing::new(format!(
             "v3:{}:{}:{}:{}:{}",
             channel.id,
@@ -4696,7 +4717,7 @@ impl<T: ChannelTransport> Engine<T> {
         let dmk = self.require_unlocked()?.clone();
         let mut descriptor = self.ensure_descriptor_current(&dmk)?;
         descriptor.bump_generation()?;
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
         self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
@@ -5505,7 +5526,7 @@ impl<T: ChannelTransport> Engine<T> {
             generation: 1,
             mac: None,
         };
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
         // নতুন vault অন্য drive: পুরনো drive এর legacy
         // চিহ্ন এর নয়। Claim করলে snapshot sequence আর
@@ -5811,7 +5832,10 @@ impl<T: ChannelTransport> Engine<T> {
         if descriptor.bump_generation().is_err() {
             return;
         }
-        descriptor.seal_metadata(&dmk);
+        // Seal ব্যর্থ হলে MAC ছাড়া descriptor post নয়।
+        if descriptor.seal_metadata(&dmk).is_err() {
+            return;
+        }
         if self
             .post_record_verified(channel.id, "descriptor", &descriptor.encode())
             .is_ok()
@@ -6131,7 +6155,7 @@ impl<T: ChannelTransport> Engine<T> {
         descriptor.recovery.entries[redeemed_index].used = true;
         let redeemed_index = Some(redeemed_index);
         descriptor.bump_generation()?;
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         // Code খরচের চিহ্ন channel এ তোলার আগে index পড়া আর
         // blocked যাচাই শেষ: কোনোটা ব্যর্থ হলে code টা খরচ
         // হয়নি, আবার চলবে। আগে post করে পরে load ব্যর্থ হলে
@@ -6449,7 +6473,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
         descriptor.bump_generation()?;
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
         self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
@@ -6550,7 +6574,7 @@ impl<T: ChannelTransport> Engine<T> {
         let mut descriptor = self.ensure_descriptor_current(&dmk)?;
         let code = descriptor.recovery.add_code(&dmk, self.kdf)?;
         descriptor.bump_generation()?;
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
         self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
@@ -6584,7 +6608,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         descriptor.passphrase_wrapped = wrap_master_key(new.as_bytes(), &dmk, self.kdf)?;
         descriptor.bump_generation()?;
-        descriptor.seal_metadata(&dmk);
+        descriptor.seal_metadata(&dmk)?;
         self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
         self.note_authentic_descriptor(&descriptor);
         self.descriptor = Some(descriptor);
@@ -7842,7 +7866,7 @@ impl<T: ChannelTransport> Engine<T> {
         // একই generation এ দুই রকম আসল copy থাকত।
         if !descriptor.verify_metadata(&dmk) {
             descriptor.bump_generation()?;
-            descriptor.seal_metadata(&dmk);
+            descriptor.seal_metadata(&dmk)?;
             self.post_record_verified(channel.id, "descriptor", &descriptor.encode())?;
             self.note_authentic_descriptor(&descriptor);
             self.descriptor = Some(descriptor.clone());
@@ -7870,7 +7894,7 @@ impl<T: ChannelTransport> Engine<T> {
             now,
             &descriptor.encode(),
             &checkpoint,
-        );
+        )?;
         // Scan cap এর বড় snapshot post করা মানে নিজের পরের
         // load এই সেটা missing দেখে লেখা বন্ধ। Checkpoint
         // বাদ দিলে সীমায় এলে সেভাবেই যাবে (journal prune
@@ -7886,7 +7910,7 @@ impl<T: ChannelTransport> Engine<T> {
                 now,
                 &descriptor.encode(),
                 &[],
-            );
+            )?;
             if blob.len() > MAX_SNAPSHOT_SCAN_BYTES {
                 return Err(state_err("snapshot scan সীমার চেয়ে বড়, snapshot বসানো হয়নি"));
             }
@@ -8286,7 +8310,15 @@ impl<T: ChannelTransport> Engine<T> {
             .as_ref()
             .map(|d| d.drive_id)
             .unwrap_or([0u8; 16]);
-        let blob = seal_journal_batch(&dmk, &drive_id, &envs);
+        let blob = match seal_journal_batch(&dmk, &drive_id, &envs) {
+            Ok(blob) => blob,
+            Err(e) => {
+                // কিছুই channel এ যায়নি: local প্রয়োগ ফিরিয়ে
+                // আনা, counter পোড়ানোর দরকার নেই।
+                self.index = backup;
+                return Err(e.into());
+            }
+        };
         let post_result = self.post_record_verified(channel.id, "journal", &blob);
         if let Err(e) = post_result {
             self.index = backup;
@@ -11736,10 +11768,12 @@ impl<T: ChannelTransport> Engine<T> {
 
     // ---- Pending upload file এ রাখা (PC বন্ধ হলেও ফিরবে) ----
 
-    fn encode_pending(&self) -> Option<Vec<u8>> {
-        let dmk = self.dmk.as_ref()?;
+    fn encode_pending(&self) -> Result<Option<Vec<u8>>> {
+        let Some(dmk) = self.dmk.as_ref() else {
+            return Ok(None);
+        };
         if self.pending.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut plain = Vec::new();
         let put_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_be_bytes());
@@ -11799,10 +11833,10 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         let (nonce, ciphertext) =
-            seal_with_master_key(dmk, b"telegram-drive/pending-upload/v1", &plain);
+            seal_with_master_key(dmk, b"telegram-drive/pending-upload/v1", &plain)?;
         let mut out = nonce.to_vec();
         out.extend_from_slice(&ciphertext);
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Pending এ নেই এমন spool folder মোছা: crash এর পর
@@ -12396,7 +12430,7 @@ impl<T: ChannelTransport> Engine<T> {
         // Pending upload DMK দিয়ে মোড়ানো। Locked অবস্থায় আগের
         // মোড়ানো file যেমন আছে তেমনই থাকবে, খালি দিয়ে মুছবে না।
         if self.dmk.is_some() {
-            match self.encode_pending() {
+            match self.encode_pending()? {
                 Some(sealed) => write_atomic(&dir.join("pending.bin"), &sealed)?,
                 // এখনো খোলা হয়নি এমন sealed pending থাকলে
                 // file টা মোছা যাবে না।
@@ -13000,6 +13034,16 @@ fn restrict_state_dir_acl_windows(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use td_core::index::ROOT_FOLDER_ID;
+
+    #[test]
+    fn unix_seconds_before_epoch_is_negative_not_zero() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(unix_seconds(UNIX_EPOCH), 0);
+        assert_eq!(unix_seconds(UNIX_EPOCH + Duration::from_secs(90)), 90);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(90)), -90);
+        // Floor: epoch এর আধ সেকেন্ড আগে -1, 0 নয়।
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_millis(500)), -1);
+    }
 
     /// নকল channel, শুধু test এর ভিতরে। আসল Telegram নয়,
     /// কিন্তু engine এর সব ধাপ একই পথে যায়।
@@ -13824,7 +13868,8 @@ mod tests {
             200,
             &descriptor.encode(),
             &[9, 9, 9],
-        );
+        )
+        .unwrap();
         engine
             .transport()
             .post_record(channel_id, "snapshot", &bad_blob)
@@ -13855,7 +13900,8 @@ mod tests {
             202,
             &descriptor.encode(),
             &valid_checkpoint,
-        );
+        )
+        .unwrap();
         engine
             .transport()
             .post_record(channel_id, "snapshot", &blob)
@@ -16595,7 +16641,7 @@ mod tests {
         let mut plain = Vec::new();
         plain.extend_from_slice(&(now_unix() + 3600).to_be_bytes());
         plain.extend_from_slice(&engine.dmk.as_ref().unwrap().0);
-        let (nonce, ct) = seal_with_master_key(&wrap_key, aad.as_bytes(), &plain);
+        let (nonce, ct) = seal_with_master_key(&wrap_key, aad.as_bytes(), &plain).unwrap();
         let secret = format!(
             "v3:{}:{}:{}:{}:{}",
             channel.id,

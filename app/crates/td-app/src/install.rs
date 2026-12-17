@@ -867,6 +867,67 @@ pub fn set_metered_now(metered: bool) {
     METERED_NOW.store(metered, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Metered যাচাইয়ের thread একটাই চলবে, কিন্তু NLM ডাক
+/// চিরদিন আটকে গেলে যাচাইও চিরদিন বন্ধ থাকবে না: পুরনো
+/// probe নির্দিষ্ট সময় পেরিয়ে গেলে নতুন probe তার জায়গা
+/// নেয়, আর প্রতিবার আটকালে অপেক্ষা দ্বিগুণ হয় (সর্বোচ্চ
+/// এক ঘণ্টা), যাতে আটকানো thread জমতে না থাকে। পুরনো
+/// probe পরে শেষ হলেও নতুনটার জায়গা মুছতে পারে না,
+/// generation মিললেই কেবল finish হয়।
+#[cfg(any(windows, test))]
+struct MeteredProbeGate {
+    state: std::sync::Mutex<MeteredProbeState>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MeteredProbeState {
+    generation: u64,
+    started: Option<std::time::Instant>,
+    abandoned: u32,
+}
+
+#[cfg(any(windows, test))]
+impl MeteredProbeGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(MeteredProbeState {
+                generation: 0,
+                started: None,
+                abandoned: 0,
+            }),
+        }
+    }
+
+    fn stale_after(abandoned: u32) -> std::time::Duration {
+        std::time::Duration::from_secs((60u64 << abandoned.min(6)).min(3600))
+    }
+
+    fn try_acquire(&self, now: std::time::Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(started) = state.started {
+            if now.duration_since(started) < Self::stale_after(state.abandoned) {
+                return None;
+            }
+            state.abandoned = state.abandoned.saturating_add(1);
+        }
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.started = Some(now);
+        Some(state.generation)
+    }
+
+    fn finish(&self, token: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == token {
+            state.started = None;
+            state.abandoned = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+static METERED_PROBE_GATE: MeteredProbeGate = MeteredProbeGate::new();
+
 pub fn connection_is_metered() -> Option<bool> {
     let result = connection_is_metered_inner();
     if let Some(metered) = result {
@@ -878,20 +939,20 @@ pub fn connection_is_metered() -> Option<bool> {
 fn connection_is_metered_inner() -> Option<bool> {
     #[cfg(windows)]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // আগের যাচাই আটকে থাকলে আরেকটা thread জমাব না।
-        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        if IN_FLIGHT.swap(true, Ordering::SeqCst) {
-            return None;
-        }
+        // আগের যাচাই চললে আরেকটা thread জমাব না; তবে সেটা
+        // আটকে গেলে gate নির্দিষ্ট সময় পর নতুন যাচাই ছাড়ে,
+        // নইলে metered pause চিরদিনের জন্য বন্ধ হয়ে যেত।
+        let token = METERED_PROBE_GATE.try_acquire(std::time::Instant::now())?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = windows_connection_cost().map(cost_is_metered);
-            IN_FLIGHT.store(false, Ordering::SeqCst);
+            METERED_PROBE_GATE.finish(token);
             let _ = tx.send(result);
         });
         // NLM পুরনো Windows এ আটকে যাওয়ার ইতিহাস আছে; UI বা
-        // queue কখনো তার জন্য অপেক্ষা করবে না।
+        // queue কখনো তার জন্য অপেক্ষা করবে না। Timeout এ gate
+        // ছাড়া হয় না, worker তখনো চলছে; gate এর stale
+        // নিয়মই পরে আবার চেষ্টার পথ খোলে।
         rx.recv_timeout(std::time::Duration::from_secs(3))
             .ok()
             .flatten()
@@ -1530,6 +1591,33 @@ mod tests {
         assert!(cost_is_metered(0x4), "variable");
         assert!(cost_is_metered(0x1 | 0x4_0000), "roaming");
         assert!(cost_is_metered(0x2 | 0x1_0000), "over data limit");
+    }
+
+    #[test]
+    fn metered_probe_gate_recovers_from_a_hung_probe() {
+        use std::time::{Duration, Instant};
+        let gate = MeteredProbeGate::new();
+        let t0 = Instant::now();
+        let first = gate.try_acquire(t0).expect("first probe");
+        // চলমান probe থাকলে দ্বিতীয়টা নয়।
+        assert!(gate.try_acquire(t0 + Duration::from_secs(3)).is_none());
+        assert!(gate.try_acquire(t0 + Duration::from_secs(59)).is_none());
+        // আটকে থাকা probe stale হলে নতুনটা জায়গা নেয়।
+        let second = gate
+            .try_acquire(t0 + Duration::from_secs(60))
+            .expect("stale probe replaced");
+        assert_ne!(first, second);
+        // পুরনো probe দেরিতে শেষ হলেও নতুনটাকে মোছে না।
+        gate.finish(first);
+        assert!(gate.try_acquire(t0 + Duration::from_secs(61)).is_none());
+        // দ্বিতীয়টাও আটকালে অপেক্ষা দ্বিগুণ: 120s এর আগে নয়।
+        assert!(gate.try_acquire(t0 + Duration::from_secs(179)).is_none());
+        let third = gate
+            .try_acquire(t0 + Duration::from_secs(180))
+            .expect("backoff elapsed");
+        // স্বাভাবিক শেষে gate আবার সঙ্গে সঙ্গে খোলে।
+        gate.finish(third);
+        assert!(gate.try_acquire(t0 + Duration::from_secs(180)).is_some());
     }
 
     #[test]

@@ -1814,6 +1814,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let _ = td_app::install::SystemDriveIconControl.set_drive_icon(letter);
         }
     }
+    #[cfg(unix)]
     let drive_enabled = engine.settings.drive_enabled;
     let engine = Arc::new(Mutex::new(engine));
     // Windows: service pipe দিয়ে file চায়। Mac/Linux: একই
@@ -2769,7 +2770,7 @@ mod tests {
     use super::{
         action_requires_unlock, cleanup_failure, clear_channel_sync_error, clear_plaintext,
         last_sync_text, merge_api_config, note_channel_sync_error, resolve_api_config,
-        save_recovery_codes_to, submit_requires_unlock, sync_dir, tray_settings_page, AppTransport,
+        save_recovery_codes_to, submit_requires_unlock, tray_settings_page, AppTransport,
         ChannelTransport, Engine, SetupState, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
@@ -2889,9 +2890,9 @@ mod tests {
         let missing =
             std::env::temp_dir().join(format!("td-sync-dir-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
-        assert!(sync_dir(&missing).is_err());
-        assert!(sync_dir(std::path::Path::new("")).is_ok());
-        assert!(sync_dir(&std::env::temp_dir()).is_ok());
+        assert!(super::sync_dir(&missing).is_err());
+        assert!(super::sync_dir(std::path::Path::new("")).is_ok());
+        assert!(super::sync_dir(&std::env::temp_dir()).is_ok());
     }
 
     #[test]
