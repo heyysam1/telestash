@@ -1005,6 +1005,7 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE,
     };
     let wide: Vec<u16> = path
         .as_os_str()
@@ -1040,14 +1041,19 @@ pub(crate) fn create_private_file_windows(path: &Path) -> std::io::Result<std::f
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        // Share mode 0: লেখা শেষ না হওয়া পর্যন্ত অন্য কেউ
-        // এই tmp খুলতেই পারবে না।
+        // Share শুধু DELETE: অন্য কেউ পড়া/লেখার জন্য
+        // খুলতে পারবে না (DACL ও শুধু SYSTEM+নিজের user),
+        // কিন্তু handle খোলা থাকা অবস্থায় নিজের user এর
+        // delete/rename আটকাবে না। Share 0 হলে staged
+        // handle ধরে রাখা অবস্থায় clear/remove OS error 32
+        // (file in use) দিয়ে ব্যর্থ হতো। Delete অধিকার
+        // DACL দিয়েই যাচাই হয়, share mode অধিকার দেয় না।
         let handle = CreateFileW(
             wide.as_ptr(),
             // Read ও: download spool এর handle দিয়েই পরে
             // positional পড়া হয়, path আবার খোলা নয়।
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            0,
+            FILE_SHARE_DELETE,
             &mut attrs,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,

@@ -37,9 +37,9 @@ struct StagedFile {
     /// flush এই handle এর clone দিয়েই, অর্থাৎ একই inode এ।
     /// মাঝখানে path বদলে symlink/অন্য file বসালেও লক্ষ্যের
     /// content পড়া/লেখা/upload হবে না, আসল inode ই থাকবে।
-    /// মোছার আগে entry drop করে handle বন্ধ করতে হবে:
-    /// Windows এ share mode 0 বলে খোলা handle থাকলে
-    /// DeleteFile ব্যর্থ হতো।
+    /// মোছার আগে entry drop করে handle বন্ধ করা হয়।
+    /// Windows handle এ FILE_SHARE_DELETE আছে বলে clone
+    /// বেঁচে থাকলেও delete/rename OS error 32 এ আটকায় না।
     file: std::fs::File,
     folder: FolderId,
     name: String,
@@ -487,9 +487,9 @@ impl<T: ChannelTransport> MountBackend<T> {
         for staged in staged {
             // এখানে ব্যর্থ হলে হিসাবেও থাকে, পরের clear/ডাকে
             // আবার চেষ্টা হবে; শুধু error ফিরিয়ে ভুলে যাওয়া নয়।
-            // Handle আগে বন্ধ: Windows share mode 0 তে খোলা
-            // handle থাকলে মোছা ব্যর্থ হতো।
-            let StagedFile { path, .. } = staged;
+            // Handle আগে বন্ধ, তারপর মোছা।
+            let StagedFile { path, file, .. } = staged;
+            drop(file);
             match self.try_discard(&path) {
                 Ok(()) => {}
                 Err(e) => {
@@ -703,7 +703,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             };
             if let Some(staged) = removed {
                 // Handle এখানেই বন্ধ, মোছা তার পরে।
-                let StagedFile { path, .. } = staged;
+                let StagedFile { path, file, .. } = staged;
+                drop(file);
                 dropped.push(path);
             }
         }
@@ -760,7 +761,8 @@ impl<T: ChannelTransport> MountBackend<T> {
                         }
                     };
                     if let Some(staged) = removed {
-                        let StagedFile { path, .. } = staged;
+                        let StagedFile { path, file, .. } = staged;
+                        drop(file);
                         discarded.push(path);
                     }
                 } else if !staged_path_intact(&path) && engine.cancel_upload(job_id) {
@@ -1038,7 +1040,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             // বদলানো plaintext orphan হয়ে থাকত।
             let old = self.staged_lock().remove(&staged_key(path));
             if let Some(old) = old {
-                let StagedFile { path, .. } = old;
+                let StagedFile { path, file, .. } = old;
+                drop(file);
                 self.discard_staged_path(path);
             }
         }
@@ -1127,7 +1130,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             Ok(len) => len,
             Err(e) => {
                 // আংশিক plaintext staging পড়ে থাকবে না।
-                // মোছার আগে handle বন্ধ (Windows share 0)।
+                // মোছার আগে handle বন্ধ।
                 drop(staging_file);
                 self.discard_staged_path(staging_path.clone());
                 return Err(e);
@@ -1525,7 +1528,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             let removed = self.staged_lock().remove(&staged_key(path));
             if let Some(staged) = removed {
-                let StagedFile { path, .. } = staged;
+                let StagedFile { path, file, .. } = staged;
+                drop(file);
                 self.discard_staged_path(path);
             }
             return Ok(());
@@ -1736,7 +1740,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             if destination_staged {
                 let old = self.staged_lock().remove(&staged_key(to));
                 if let Some(old) = old {
-                    let StagedFile { path, .. } = old;
+                    let StagedFile { path, file, .. } = old;
+                    drop(file);
                     self.discard_staged_path(path);
                 }
             }
@@ -1907,7 +1912,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
         let old = self.staged_lock().remove(&staged_key(to));
         if let Some(old) = old {
-            let StagedFile { path, .. } = old;
+            let StagedFile { path, file, .. } = old;
+            drop(file);
             self.discard_staged_path(path);
         }
         // Staged key নতুন path এ: file নিজে, আর folder হলে
@@ -2111,7 +2117,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     None => {
                         let removed = self.staged_lock().remove(&staged_key(path));
                         if let Some(staged) = removed {
-                            let StagedFile { path, .. } = staged;
+                            let StagedFile { path, file, .. } = staged;
+                            drop(file);
                             self.discard_staged_path(path);
                         }
                     }
@@ -2128,7 +2135,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             Err(EngineError::Unchanged(_)) => {
                 let removed = self.staged_lock().remove(&staged_key(path));
                 if let Some(staged) = removed {
-                    let StagedFile { path, .. } = staged;
+                    let StagedFile { path, file, .. } = staged;
+                    drop(file);
                     self.discard_staged_path(path);
                 }
                 Ok(())
