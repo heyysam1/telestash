@@ -76,3 +76,10 @@ the folder it picked in the app status.
    `.app` bundle or installer yet.
 
 Not tested on a real Mac yet.
+
+## Environment variables (advanced)
+
+These are trusted-environment knobs, not settings for normal use. Anyone who can set them for the app process can change where state lives or weaken a network guard, so only set them in an environment you control.
+
+- `TD_HOME`: absolute path for Tele Stash local state instead of the default profile folder. Relative paths are ignored.
+- `TD_ALLOW_INSECURE_PROXY_AUTH=1`: allows a credential-bearing proxy on a non-loopback host. Proxy credentials would cross that network in plaintext; only use it on a network you trust.
