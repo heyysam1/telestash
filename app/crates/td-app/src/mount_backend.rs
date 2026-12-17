@@ -10,7 +10,9 @@
 //! - Lock থাকলে সব ডাক ReadOnly, file তালিকাও নয়।
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -26,8 +28,19 @@ use td_mount::{constrained_write_len, Node, NodeKind, VfsError, ROOT_INO};
 use crate::engine::{now_unix, sync_dir, CacheDownloadStep, ChannelTransport, Engine, EngineError};
 
 struct StagedFile {
-    /// Staging file এর path, লেখা এখানেই জমে।
+    /// Staging file এর path: শুধু মোছা/cleanup আর বাইরের
+    /// বদল (symlink swap/মোছা) ধরার জন্য। Content পড়া/
+    /// লেখা/flush কখনো এই path আবার খুলে নয়।
     path: PathBuf,
+    /// তৈরি মুহূর্তের খোলা handle (create_private_file,
+    /// CREATE_NEW): সব staged plaintext read/write/truncate/
+    /// flush এই handle এর clone দিয়েই, অর্থাৎ একই inode এ।
+    /// মাঝখানে path বদলে symlink/অন্য file বসালেও লক্ষ্যের
+    /// content পড়া/লেখা/upload হবে না, আসল inode ই থাকবে।
+    /// মোছার আগে entry drop করে handle বন্ধ করতে হবে:
+    /// Windows এ share mode 0 বলে খোলা handle থাকলে
+    /// DeleteFile ব্যর্থ হতো।
+    file: std::fs::File,
     folder: FolderId,
     name: String,
     /// আগের file বদলানো হলে তার id, নতুন হলে None।
@@ -138,14 +151,41 @@ pub struct MountBackend<T: ChannelTransport> {
     flush_dirty_serial: Mutex<()>,
 }
 
-/// Staged file এর আসল mtime (unix second), জানা না গেলে 0।
-fn staged_modified_unix(path: &Path) -> i64 {
-    std::fs::metadata(path)
+/// Staged file এর আসল mtime (unix second), খোলা handle
+/// থেকেই, জানা না গেলে 0। Path দিয়ে নয়: swap করা
+/// symlink এর লক্ষ্যের mtime দেখানো হবে না।
+fn staged_modified_unix(file: &std::fs::File) -> i64 {
+    file.metadata()
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Staging path টা এখনো আসল regular file ই আছে কিনা:
+/// মোছা বা symlink/reparse swap হলে false। এটা tamper
+/// ধরার fail-closed যাচাই; content এর নিরাপত্তা এর ওপর
+/// নির্ভর করে না, সেটা খোলা handle ই দেয় (যাচাই আর
+/// কাজের মাঝে swap হলেও handle আসল inode এই থাকে)।
+/// Swap করা regular file এখানে ধরা পড়ে না, কিন্তু
+/// content ওই file এ যায়ও না, handle এই থাকে।
+fn staged_path_intact(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT (junction সহ)
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// `..` আক্ষরিক নাম হিসেবেই থাকে, ওপরের folder এ ভাঁজ হয়
@@ -421,7 +461,9 @@ impl<T: ChannelTransport> MountBackend<T> {
         for staged in staged {
             // এখানে ব্যর্থ হলে হিসাবেও থাকে, পরের clear/ডাকে
             // আবার চেষ্টা হবে; শুধু error ফিরিয়ে ভুলে যাওয়া নয়।
-            let path = staged.path.clone();
+            // Handle আগে বন্ধ: Windows share mode 0 তে খোলা
+            // handle থাকলে মোছা ব্যর্থ হতো।
+            let StagedFile { path, .. } = staged;
             match self.try_discard(&path) {
                 Ok(()) => {}
                 Err(e) => {
@@ -590,15 +632,24 @@ impl<T: ChannelTransport> MountBackend<T> {
         // থেকে যেতে পারে, map থেকে সরলেই সেটা orphan হয়ে
         // disk এ পড়ে থাকত। Metadata যাচাই staged lock এর
         // বাইরে, সরানোর আগে entry একই আছে কিনা মিলিয়ে।
-        let clean: Vec<(String, PathBuf, u64)> = self
+        // মাপ খোলা handle থেকে, path থেকে নয়: swap করা
+        // symlink এর লক্ষ্যের মাপ মিললেও staged টিকে যাবে না।
+        let clean: Vec<(String, PathBuf, u64, Option<u64>)> = self
             .staged_lock()
             .iter()
             .filter(|(_, staged)| !staged.dirty && staged.queued.is_none())
-            .map(|(key, staged)| (key.clone(), staged.path.clone(), staged.expected_len))
+            .map(|(key, staged)| {
+                (
+                    key.clone(),
+                    staged.path.clone(),
+                    staged.expected_len,
+                    staged.file.metadata().map(|m| m.len()).ok(),
+                )
+            })
             .collect();
         let mut dropped: Vec<PathBuf> = Vec::new();
-        for (key, path, expected_len) in clean {
-            if std::fs::metadata(&path).map(|m| m.len()).ok() == Some(expected_len) {
+        for (key, path, expected_len, handle_len) in clean {
+            if handle_len == Some(expected_len) && staged_path_intact(&path) {
                 continue;
             }
             let removed = {
@@ -616,7 +667,9 @@ impl<T: ChannelTransport> MountBackend<T> {
                 }
             };
             if let Some(staged) = removed {
-                dropped.push(staged.path);
+                // Handle এখানেই বন্ধ, মোছা তার পরে।
+                let StagedFile { path, .. } = staged;
+                dropped.push(path);
             }
         }
         for path in dropped {
@@ -672,9 +725,10 @@ impl<T: ChannelTransport> MountBackend<T> {
                         }
                     };
                     if let Some(staged) = removed {
-                        discarded.push(staged.path);
+                        let StagedFile { path, .. } = staged;
+                        discarded.push(path);
                     }
-                } else if !path.exists() && engine.cancel_upload(job_id) {
+                } else if !staged_path_intact(&path) && engine.cancel_upload(job_id) {
                     // Queued staged এর staging file বাইরে থেকে
                     // মোছা: job বাতিল (হারানো path নিয়ে চললে
                     // ব্যর্থতা চুপচাপ থাকত, একই নামে নতুন file
@@ -774,32 +828,38 @@ impl<T: ChannelTransport> MountBackend<T> {
     }
 
     fn node_for(&self, engine: &Engine<T>, path: &str) -> Result<Node, VfsError> {
+        // মাপ/mtime খোলা handle থেকে; path শুধু swap/মোছা
+        // ধরতে। Swap করা symlink এর লক্ষ্যের মাপ দেখানো নয়।
         let staged = self.staged_lock().get(&staged_key(path)).map(|staged| {
             (
                 staged.folder,
-                staged.path.clone(),
+                staged.file.metadata().map(|m| m.len()).ok(),
+                staged_path_intact(&staged.path),
                 staged.expected_len,
                 staged.dirty,
                 staged.ino,
                 staged.name.clone(),
+                staged_modified_unix(&staged.file),
             )
         });
-        if let Some((folder, staged_path, expected_len, dirty, ino, name)) = staged {
+        if let Some((folder, handle_len, intact, expected_len, dirty, ino, name, modified)) = staged
+        {
             Self::authorize(engine, DeviceAction::View, &folder)?;
-            let size = match std::fs::metadata(&staged_path) {
-                Ok(m) if m.len() == expected_len => m.len(),
-                // Dirty staged এর file নেই/কাটা মানে সম্পাদনা
-                // হারিয়েছে, মাপ ভান করে দেখানো নয়।
+            let size = match handle_len {
+                Some(len) if intact && len == expected_len => len,
+                // Dirty staged এর file নেই/কাটা/swap মানে
+                // সম্পাদনা বিশ্বাসযোগ্য নয়, মাপ ভান করে
+                // দেখানো নয়।
                 _ if dirty => return Err(VfsError::Io),
-                Ok(m) => m.len(),
-                Err(_) => 0,
+                Some(len) if intact => len,
+                _ => 0,
             };
             return Ok(Node {
                 ino,
                 kind: NodeKind::RegularFile,
                 size,
                 name,
-                modified_unix: staged_modified_unix(&staged_path),
+                modified_unix: modified,
             });
         }
         match self.resolve(engine, path)? {
@@ -875,16 +935,19 @@ impl<T: ChannelTransport> MountBackend<T> {
         if data.is_empty() {
             return Ok(0);
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staged.path)
-            .map_err(|_| VfsError::Io)?;
+        // Path আবার খোলা নয়: খোলা handle এর clone, একই
+        // inode। Path মোছা/symlink swap হলে fail-closed,
+        // লক্ষ্যে লেখা যাবে না। Positional লেখা: clone
+        // offset ভাগ করে, seek+write হলে সমান্তরাল read এর
+        // seek লেখার জায়গা সরিয়ে দিতে পারত।
+        if !staged_path_intact(&staged.path) {
+            return Err(VfsError::Io);
+        }
+        let file = staged.file.try_clone().map_err(|_| VfsError::Io)?;
         // আংশিক লেখা ব্যর্থ হলেও dirty: নইলে flush সফল বলে
         // অর্ধেক বদল চুপচাপ হারাত।
         staged.dirty = true;
-        let result = file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| file.write_all(data));
+        let result = write_all_at(&file, offset, data);
         match result {
             Ok(()) => {
                 staged.expected_len = staged
@@ -908,21 +971,23 @@ impl<T: ChannelTransport> MountBackend<T> {
         let existing_staged = self.staged_lock().get(&staged_key(path)).map(|staged| {
             (
                 staged.folder,
-                staged.path.clone(),
+                staged.file.metadata().map(|m| m.len()).ok(),
+                staged_path_intact(&staged.path),
                 staged.expected_len,
                 staged.dirty,
             )
         });
-        if let Some((folder, staged_path, expected_len, dirty)) = existing_staged {
+        if let Some((folder, actual, intact, expected_len, dirty)) = existing_staged {
             {
                 let engine = Self::lock_ready_engine(&self.engine)?;
                 Self::authorize(&engine, DeviceAction::Modify, &folder)?;
             }
-            // Staging file হারিয়েছে বা বাইরে থেকে কাটা:
-            // dirty হলে সম্পাদনা গেছে, খালি/কাটা file দিয়ে
+            // Staging path হারিয়েছে/symlink swap, বা handle
+            // এর file বাইরে থেকে কাটা: dirty হলে সম্পাদনা
+            // বিশ্বাসযোগ্য নয়, খালি/কাটা/লক্ষ্যের file দিয়ে
             // ভান নয়। Dirty না হলে আবার stage করা যায়।
-            let actual = std::fs::metadata(&staged_path).map(|m| m.len()).ok();
-            if actual == Some(expected_len) {
+            // মাপ handle থেকে, swap লক্ষ্যের মাপে মিল নয়।
+            if intact && actual == Some(expected_len) {
                 return Ok(());
             }
             // write_failed poison: মাপ মিললেও flush আটকাবে,
@@ -935,7 +1000,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             // বদলানো plaintext orphan হয়ে থাকত।
             let old = self.staged_lock().remove(&staged_key(path));
             if let Some(old) = old {
-                self.discard_staged_path(old.path);
+                let StagedFile { path, .. } = old;
+                self.discard_staged_path(path);
             }
         }
         let (parent, name) = parent_and_name(path)?;
@@ -1007,9 +1073,9 @@ impl<T: ChannelTransport> MountBackend<T> {
         // Data আগে fsync, তারপর dir sync: উল্টো হলে power
         // loss এ entry থাকলেও data কাটা থাকতে পারত।
         let sync_result = staging_file.sync_all();
-        // Handle বন্ধ তবেই পরের write path দিয়ে খুলতে পারবে
-        // (Windows এ share mode 0 ছিল)।
-        drop(staging_file);
+        // Handle বন্ধ নয়: entry তে থেকে যাবে, পরের সব
+        // read/write/flush এই handle এর clone দিয়েই হবে,
+        // path আবার খুলে নয়।
         // নতুন staging entry টেকসই করা: power loss এ entry
         // হারালে staged সম্পাদনার ভিত্তিটাই থাকত না।
         // Sync ব্যর্থ হলে সম্পাদনা গৃহীত বলে চালানো নয়।
@@ -1023,6 +1089,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             Ok(len) => len,
             Err(e) => {
                 // আংশিক plaintext staging পড়ে থাকবে না।
+                // মোছার আগে handle বন্ধ (Windows share 0)।
+                drop(staging_file);
                 self.discard_staged_path(staging_path.clone());
                 return Err(e);
             }
@@ -1034,6 +1102,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             let engine = match Self::lock_ready_engine(&self.engine) {
                 Ok(engine) => engine,
                 Err(e) => {
+                    drop(staging_file);
                     self.discard_staged_path(staging_path.clone());
                     return Err(e);
                 }
@@ -1049,6 +1118,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     None => true,
                 };
             if !still_valid {
+                drop(staging_file);
                 self.discard_staged_path(staging_path.clone());
                 return Err(VfsError::Io);
             }
@@ -1061,6 +1131,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             staged_key(path),
             StagedFile {
                 path: staging_path,
+                file: staging_file,
                 folder,
                 name,
                 existing,
@@ -1153,19 +1224,18 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             } else {
                 format!("{path}/{name}")
             };
-            let staged_path = self
-                .staged_lock()
-                .get(&staged_key(&staged_path))
-                .map(|s| s.path.clone());
-            let size = staged_path
-                .as_deref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(size);
-            let modified_unix = staged_path
-                .as_deref()
-                .map(staged_modified_unix)
-                .unwrap_or(0);
+            // মাপ/mtime খোলা handle থেকে, path swap লক্ষ্যের নয়।
+            let staged_info = self.staged_lock().get(&staged_key(&staged_path)).map(|s| {
+                (
+                    s.file.metadata().map(|m| m.len()).ok(),
+                    staged_modified_unix(&s.file),
+                )
+            });
+            let (size, modified_unix) = match staged_info {
+                Some((Some(len), modified)) => (len, modified),
+                Some((None, modified)) => (size, modified),
+                None => (size, 0),
+            };
             nodes.push(Node {
                 ino: self.ino_for(&id),
                 kind: NodeKind::RegularFile,
@@ -1179,7 +1249,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             let engine = Self::lock_ready_engine(&self.engine)?;
             engine.device_can_access_folder(&folder, now_unix())
         };
-        let staged_entries: Vec<(u64, String, PathBuf)> = self
+        let staged_nodes: Vec<Node> = self
             .staged_lock()
             .values()
             .filter(|staged| {
@@ -1188,18 +1258,12 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     && staged.existing.is_none()
                     && !nodes.iter().any(|n| names_collide(&n.name, &staged.name))
             })
-            .map(|staged| (staged.ino, staged.name.clone(), staged.path.clone()))
-            .collect();
-        let staged_nodes: Vec<Node> = staged_entries
-            .into_iter()
-            .map(|(ino, name, staged_path)| Node {
-                ino,
+            .map(|staged| Node {
+                ino: staged.ino,
                 kind: NodeKind::RegularFile,
-                size: std::fs::metadata(&staged_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0),
-                name,
-                modified_unix: staged_modified_unix(&staged_path),
+                size: staged.file.metadata().map(|m| m.len()).unwrap_or(0),
+                name: staged.name.clone(),
+                modified_unix: staged_modified_unix(&staged.file),
             })
             .collect();
         nodes.extend(staged_nodes);
@@ -1220,21 +1284,29 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 let engine = Self::lock_ready_engine(&self.engine)?;
                 Self::authorize(&engine, DeviceAction::Download, &folder)?;
             }
-            // Handle staged lock এর ভিতরে খোলা: entry
-            // বদলে গেলে পুরনো path নয়, আর handle খোলার
-            // পর lock ছেড়ে পড়া, সমান্তরাল prune finalize
-            // দেখে file মুছলেও খোলা handle থেকে পড়া
-            // ভাঙে না (Windows এ মোছা pending থাকে)।
-            // Staged Mutex ধরে I/O নয়, অন্য staged
-            // lookup/prune আটকায় না।
+            // Path আবার খোলা নয়: entry র খোলা handle এর
+            // clone staged lock এর ভিতরে, একই inode। Entry
+            // বদলে গেলে পুরনো clone নয়, path মোছা/symlink
+            // swap হলে fail-closed (লক্ষ্যের content ফেরত
+            // যাবে না)। Clone এর পর lock ছেড়ে positional
+            // পড়া, সমান্তরাল prune finalize দেখে entry
+            // সরালেও clone থেকে পড়া ভাঙে না। Staged Mutex
+            // ধরে I/O নয়, অন্য staged lookup/prune আটকায় না।
             let file = {
                 let staged_map = self.staged_lock();
                 let current = staged_map.get(&staged_key(path));
-                if !current.is_some_and(|s| s.path == staged_path && s.expected_len == expected_len)
-                {
+                if !current.is_some_and(|s| {
+                    s.path == staged_path
+                        && s.expected_len == expected_len
+                        && staged_path_intact(&s.path)
+                }) {
                     return Err(VfsError::Io);
                 }
-                let file = std::fs::File::open(&staged_path).map_err(|_| VfsError::Io)?;
+                let file = current
+                    .unwrap()
+                    .file
+                    .try_clone()
+                    .map_err(|_| VfsError::Io)?;
                 if file.metadata().map(|m| m.len()).ok() != Some(expected_len) {
                     return Err(VfsError::Io);
                 }
@@ -1415,7 +1487,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             let removed = self.staged_lock().remove(&staged_key(path));
             if let Some(staged) = removed {
-                self.discard_staged_path(staged.path);
+                let StagedFile { path, .. } = staged;
+                self.discard_staged_path(path);
             }
             return Ok(());
         }
@@ -1625,7 +1698,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             if destination_staged {
                 let old = self.staged_lock().remove(&staged_key(to));
                 if let Some(old) = old {
-                    self.discard_staged_path(old.path);
+                    let StagedFile { path, .. } = old;
+                    self.discard_staged_path(path);
                 }
             }
             let mut staged = self
@@ -1778,7 +1852,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
         let old = self.staged_lock().remove(&staged_key(to));
         if let Some(old) = old {
-            self.discard_staged_path(old.path);
+            let StagedFile { path, .. } = old;
+            self.discard_staged_path(path);
         }
         // Staged key নতুন path এ: file নিজে, আর folder হলে
         // তার ভিতরের সব staged file এর path prefix।
@@ -1815,9 +1890,15 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         let mut staged_map = self.staged_lock();
         let staged = staged_map.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
         staged.dirty = true;
-        let file = match std::fs::OpenOptions::new().write(true).open(&staged.path) {
-            Ok(file) => file,
-            Err(_) => {
+        // Path আবার খোলা নয়: খোলা handle এর clone, একই
+        // inode। Symlink swap হলে লক্ষ্য কাটা নয়,
+        // fail-closed।
+        let file = match staged_path_intact(&staged.path)
+            .then(|| staged.file.try_clone())
+            .transpose()
+        {
+            Ok(Some(file)) => file,
+            _ => {
                 staged.write_failed = true;
                 return Err(VfsError::Io);
             }
@@ -1846,7 +1927,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // content মাঝপথে বদলায় না।
         let _serial = self.flush_serial.lock().unwrap_or_else(|e| e.into_inner());
         let key = staged_key(path);
-        let (staging_path, folder, mut existing, name, queued, expected_len, _claim) = loop {
+        let (staging_file, folder, mut existing, name, queued, expected_len, _claim) = loop {
             let mut staged_map = self.staged_lock();
             match staged_map.get_mut(&key) {
                 None => return Ok(()),
@@ -1867,9 +1948,20 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                         // upload নয়।
                         return Err(VfsError::Io);
                     }
+                    // Path মোছা/symlink swap: লক্ষ্যের content
+                    // upload নয়, fail-closed। Clone খোলা
+                    // handle থেকেই, একই inode; hash/encrypt
+                    // engine ওই clone থেকেই positional পড়ে।
+                    if !staged_path_intact(&staged.path) {
+                        return Err(VfsError::Io);
+                    }
+                    let staging_file = match staged.file.try_clone() {
+                        Ok(file) => file,
+                        Err(_) => return Err(VfsError::Io),
+                    };
                     staged.flushing = true;
                     break (
-                        staged.path.clone(),
+                        staging_file,
                         staged.folder,
                         staged.existing,
                         staged.name.clone(),
@@ -1884,7 +1976,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
             }
         };
-        if std::fs::metadata(&staging_path).map(|m| m.len()).ok() != Some(expected_len) {
+        if staging_file.metadata().map(|m| m.len()).ok() != Some(expected_len) {
             return Err(VfsError::Io);
         }
         // Hash আর encrypt engine lock ছেড়ে: বড় file flush
@@ -1911,13 +2003,19 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                         }
                     }
                 }
+                // Handle variant: engine hash/encrypt এই
+                // clone থেকেই করে, staging path আবার খোলে
+                // না, মাঝখানে symlink swap হলেও বাইরের
+                // content queue তে যাবে না।
                 match existing {
-                    Some(id) => {
-                        engine.prepare_enqueue_replace_upload_file(id, &staging_path, now_unix())?
-                    }
-                    None => engine.prepare_enqueue_upload_file_as(
+                    Some(id) => engine.prepare_enqueue_replace_upload_file_handle(
+                        id,
+                        staging_file,
+                        now_unix(),
+                    )?,
+                    None => engine.prepare_enqueue_upload_file_as_handle(
                         folder,
-                        &staging_path,
+                        staging_file,
                         &name,
                         now_unix(),
                     )?,
@@ -1953,7 +2051,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     None => {
                         let removed = self.staged_lock().remove(&staged_key(path));
                         if let Some(staged) = removed {
-                            self.discard_staged_path(staged.path);
+                            let StagedFile { path, .. } = staged;
+                            self.discard_staged_path(path);
                         }
                     }
                 }
@@ -1969,7 +2068,8 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             Err(EngineError::Unchanged(_)) => {
                 let removed = self.staged_lock().remove(&staged_key(path));
                 if let Some(staged) = removed {
-                    self.discard_staged_path(staged.path);
+                    let StagedFile { path, .. } = staged;
+                    self.discard_staged_path(path);
                 }
                 Ok(())
             }
@@ -2006,7 +2106,40 @@ fn read_range(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, VfsError
     read_range_file(file, offset, size)
 }
 
-fn read_range_file(mut file: std::fs::File, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
+/// Positional লেখা (pwrite/seek_write): handle clone
+/// offset ভাগ করলেও লেখার জায়গা অন্য কাজের seek এ
+/// সরে না।
+fn write_all_at(file: &std::fs::File, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt as _;
+            file.write_at(data, offset)?
+        };
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt as _;
+            file.seek_write(data, offset)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            let mut handle = file;
+            handle.seek(SeekFrom::Start(offset))?;
+            handle.write(data)?
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "staged write zero",
+            ));
+        }
+        offset = offset.saturating_add(n as u64);
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+fn read_range_file(file: std::fs::File, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
     // File এর বাকি অংশের বেশি allocation নয়: EOF এর পরে বা
     // ছোট file এ বড় size চাইলেও buffer ছোটই থাকে।
     let remaining = file
@@ -2014,14 +2147,33 @@ fn read_range_file(mut file: std::fs::File, offset: u64, size: usize) -> Result<
         .map(|m| m.len().saturating_sub(offset))
         .map_err(|_| VfsError::Io)?;
     let size = (size.min(MAX_READ) as u64).min(remaining) as usize;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|_| VfsError::Io)?;
+    // Positional পড়া: staged handle এর clone offset ভাগ
+    // করে, seek+read হলে সমান্তরাল write এর জায়গা সরে
+    // যেতে পারত।
     let mut buf = Vec::new();
     buf.try_reserve_exact(size).map_err(|_| VfsError::Io)?;
     buf.resize(size, 0);
     let mut filled = 0;
     while filled < size {
-        match file.read(&mut buf[filled..]) {
+        let at = offset.saturating_add(filled as u64);
+        #[cfg(unix)]
+        let read = {
+            use std::os::unix::fs::FileExt as _;
+            file.read_at(&mut buf[filled..], at)
+        };
+        #[cfg(windows)]
+        let read = {
+            use std::os::windows::fs::FileExt as _;
+            file.seek_read(&mut buf[filled..], at)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            let mut handle = &file;
+            handle
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| handle.read(&mut buf[filled..]))
+        };
+        match read {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(_) => return Err(VfsError::Io),
@@ -3045,6 +3197,7 @@ mod tests {
             staged_key("/note.txt"),
             StagedFile {
                 path: staged_path.clone(),
+                file: std::fs::File::open(&staged_path).unwrap(),
                 folder: ROOT_FOLDER_ID,
                 name: "note.txt".into(),
                 existing: None,
@@ -3059,6 +3212,89 @@ mod tests {
         backend.prune_queued();
         assert!(backend.staged_lock().is_empty());
         assert!(!staged_path.exists(), "staged plaintext orphan থেকে গেছে");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_symlink_swap_never_touches_target_and_handle_identity_holds() {
+        // Regression (staged handle race): staging path বদলে
+        // symlink বসালে read/write/truncate/flush লক্ষ্যে
+        // যাবে না, fail-closed। Regular file swap এ content
+        // খোলা handle এর একই inode থেকেই পড়া/লেখা/flush
+        // হবে, swap file টা অক্ষত থাকবে।
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "td-staged-swap-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let mut backend = MountBackend::new(engine.clone(), dir.join("staging"));
+
+        // Symlink swap, লক্ষ্য হুবহু একই মাপের।
+        backend.create("/note.txt", false).unwrap();
+        backend.write("/note.txt", 0, b"staged secret").unwrap();
+        let (staged_path, handle_ino) = {
+            let staged_map = backend.staged_lock();
+            let staged = staged_map.get(&staged_key("/note.txt")).unwrap();
+            (staged.path.clone(), staged.file.metadata().unwrap().ino())
+        };
+        let target = dir.join("outside.txt");
+        std::fs::write(&target, b"outside data!").unwrap();
+        std::fs::remove_file(&staged_path).unwrap();
+        std::os::unix::fs::symlink(&target, &staged_path).unwrap();
+        // Handle পরিচয় একই inode, path এখন অন্য inode।
+        {
+            let staged_map = backend.staged_lock();
+            let staged = staged_map.get(&staged_key("/note.txt")).unwrap();
+            assert_eq!(staged.file.metadata().unwrap().ino(), handle_ino);
+            assert_ne!(
+                std::fs::symlink_metadata(&staged_path).unwrap().ino(),
+                handle_ino
+            );
+        }
+        assert!(backend.read("/note.txt", 0, 100).is_err());
+        assert!(backend.write("/note.txt", 0, b"PWNED SECRET!").is_err());
+        assert!(backend.truncate("/note.txt", 0).is_err());
+        assert!(backend.flush("/note.txt").is_err());
+        assert!(backend.lookup("/note.txt").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"outside data!");
+        assert_eq!(engine.lock().unwrap().run_queue(now_unix()).unwrap(), 0);
+        backend.remove("/note.txt", false).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"outside data!");
+
+        // Regular file swap: একই মাপের অন্য file বসলেও
+        // read/write/flush আসল inode এই, swap file অক্ষত।
+        backend.create("/swap.txt", false).unwrap();
+        backend.write("/swap.txt", 0, b"original").unwrap();
+        let swap_path = backend
+            .staged_lock()
+            .get(&staged_key("/swap.txt"))
+            .unwrap()
+            .path
+            .clone();
+        std::fs::remove_file(&swap_path).unwrap();
+        std::fs::write(&swap_path, b"attacker").unwrap();
+        assert_eq!(backend.read("/swap.txt", 0, 100).unwrap(), b"original");
+        backend.write("/swap.txt", 0, b"patched!").unwrap();
+        assert_eq!(backend.read("/swap.txt", 0, 100).unwrap(), b"patched!");
+        backend.flush("/swap.txt").unwrap();
+        assert_eq!(std::fs::read(&swap_path).unwrap(), b"attacker");
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert_eq!(backend.read("/swap.txt", 0, 100).unwrap(), b"patched!");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

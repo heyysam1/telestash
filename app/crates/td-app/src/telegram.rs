@@ -2207,6 +2207,10 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
     };
     let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
         let (host, tail) = stripped.split_once(']').ok_or_else(bad)?;
+        // Bracket এর ভিতরে সত্যিকারের IPv6 ই থাকবে।
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(bad());
+        }
         let port = tail
             .strip_prefix(':')
             .and_then(|p| p.parse().ok())
@@ -2214,6 +2218,13 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
         (host.to_string(), port)
     } else {
         let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
+        // Bracket ছাড়া IPv6 (`http://::1:3128`) URL নিয়মে
+        // অবৈধ আর অস্পষ্ট: port ছাড়া `http://::1` কে host
+        // `:` port 1 বলে পড়া হতো। IPv6 হলে `[::1]:3128`
+        // আকার লাগবে; বাকি host এ colon থাকবে না।
+        if host.contains(':') {
+            return Err(bad());
+        }
         (host.to_string(), port.parse().map_err(|_| bad())?)
     };
     if host.is_empty() || port == 0 || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -2664,6 +2675,14 @@ mod tests {
         let plain = parse_proxy_url("socks5://127.0.0.1:1080").unwrap();
         assert!(plain.username.is_none());
         assert!(parse_proxy_url("proxy.example:3128").is_err());
+        // Bracket ছাড়া IPv6 বাতিল, bracket সহ ঠিকঠাক।
+        assert!(parse_proxy_url("http://::1:3128").is_err());
+        assert!(parse_proxy_url("http://::1").is_err());
+        assert!(parse_proxy_url("socks5://2001:db8::1:1080").is_err());
+        let v6 = parse_proxy_url("http://[::1]:3128").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 3128);
+        assert!(parse_proxy_url("http://[not-an-ip]:3128").is_err());
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
         // Invalid UTF-8 বা ভাঙা percent escape credential এ
         // lossy বদল নয়, পুরো URL বাতিল। ঠিক UTF-8 চলবে।

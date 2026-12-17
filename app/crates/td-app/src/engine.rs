@@ -5673,16 +5673,19 @@ impl<T: ChannelTransport> Engine<T> {
     /// Unlock এর আগে channel এর সবচেয়ে নতুন descriptor টা
     /// আবার পড়া। অন্য device এ passphrase বদল বা recovery
     /// code খরচ হয়ে থাকলে পুরনো descriptor দিয়ে খোলা যাবে
-    /// না, সেটাই আসল অবস্থা। Scan ব্যর্থ হলে হাতে থাকাটাই
-    /// চলবে (offline এ পুরনো passphrase দিয়ে ঢোকা আটকাবে
-    /// না), কিন্তু নতুনটা পড়া গেলে সেটাই শেষ কথা। Drive
-    /// পরিচয় না মিললে বদলানো হয় না।
-    fn refresh_descriptor_from_channel(&mut self) {
+    /// না, সেটাই আসল অবস্থা। Scan ব্যর্থ হলে false: অবস্থা
+    /// অজানা, হাতে থাকা stale copy দিয়ে এগোনো যাবে না,
+    /// নইলে refresh একবার ব্যর্থ আর পরের load scan সফল
+    /// হলেই পুরনো passphrase/খরচ হওয়া code ফিরত। Caller
+    /// fail-closed থামবে, আবার চেষ্টা চলবে। Channel বা
+    /// descriptor ই না থাকলে true, ওটা caller এর নিজের
+    /// error পথ। Drive পরিচয় না মিললে বদলানো হয় না।
+    fn refresh_descriptor_from_channel(&mut self) -> bool {
         let (Some(channel), Some(current)) = (self.channel.clone(), self.descriptor.clone()) else {
-            return;
+            return true;
         };
         let Ok(messages) = self.transport().scan_channel(channel.id) else {
-            return;
+            return false;
         };
         let scan_truncated = messages
             .iter()
@@ -5698,7 +5701,7 @@ impl<T: ChannelTransport> Engine<T> {
             .filter(|(_, _, d)| !current_known || d.drive_id == current.drive_id)
             .collect();
         if candidates.is_empty() {
-            return;
+            return true;
         }
         // পড়া না যাওয়া নতুন descriptor থাকলে আগেরটাই ধরে
         // রাখা নয়, বাকি candidate (snapshot anchor সহ) দিয়েই
@@ -5735,13 +5738,16 @@ impl<T: ChannelTransport> Engine<T> {
             self.descriptor = Some(candidates[0].2.clone());
         }
         self.descriptor_candidates = candidates.into_iter().map(|(_, _, d)| d).collect();
+        true
     }
 
     /// Existing vault passphrase দিয়ে খোলা, তারপর channel থেকে
     /// index ফেরানো (snapshot, journal, না থাকলে caption)।
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
         let local_descriptor_encode = self.descriptor.as_ref().map(|d| d.encode());
-        self.refresh_descriptor_from_channel();
+        if !self.refresh_descriptor_from_channel() {
+            return Err(state_err("vault descriptor যাচাই হয়নি, আবার চেষ্টা করুন"));
+        }
         if self.descriptor.is_none() {
             return Err(state_err("vault descriptor নেই, আগে channel বাছুন"));
         }
@@ -6096,7 +6102,10 @@ impl<T: ChannelTransport> Engine<T> {
         // অন্য device এ code টা এরই মধ্যে খরচ হয়ে থাকলে
         // পুরনো descriptor দিয়ে আবার চলবে না।
         let local_descriptor_encode = self.descriptor.as_ref().map(|d| d.encode());
-        self.refresh_descriptor_from_channel();
+        if !self.refresh_descriptor_from_channel() {
+            // Code খরচ হয়নি, আবার চেষ্টা চলবে।
+            return Err(state_err("vault descriptor যাচাই হয়নি, আবার চেষ্টা করুন"));
+        }
         if self.descriptor.is_none() {
             return Err(state_err("vault descriptor নেই"));
         }
@@ -6523,7 +6532,11 @@ impl<T: ChannelTransport> Engine<T> {
             .descriptor
             .clone()
             .ok_or_else(|| state_err("vault নেই"))?;
-        self.refresh_descriptor_from_channel();
+        if !self.refresh_descriptor_from_channel() {
+            // Stale ভিত্তি থেকে descriptor বদল নয়: অন্য
+            // device এর বদল দেখা না গেলে fork/revival হতো।
+            return Err(state_err("vault descriptor যাচাই হয়নি, আবার চেষ্টা করুন"));
+        }
         let candidates = self.descriptor_candidate_list();
         if let Some(newer) = candidates
             .iter()
@@ -10539,11 +10552,31 @@ impl<T: ChannelTransport> Engine<T> {
                 "channel scan অসম্পূর্ণ, purge হয়নি, sync করে আবার চেষ্টা করুন",
             ));
         }
+        // মোছার একমাত্র ভিত্তি caption যাচাই: কোন message
+        // সত্যিই কোন file/revision/part এর, DMK দিয়ে খোলা
+        // caption ই তা বলে। Entry/version এর ঠিকানা দাবি
+        // মাত্র, সেটা ধরে সরাসরি মোছা নয়: ভুয়া/বদলানো
+        // ঠিকানা descriptor/journal/অন্য file এর message এর
+        // দিকে থাকলে আগের code সেটাই মুছে দিত। Scan এ থাকা
+        // সব message id ও রাখা হয়, দাবি করা ঠিকানা channel
+        // এ আছে অথচ যাচাই মেলে না কিনা বোঝার জন্য।
+        let drive_id = self.descriptor.as_ref().map(|d| d.drive_id);
+        let scanned_ids: std::collections::BTreeSet<i64> =
+            messages.iter().map(|m| m.message_id).collect();
+        let mut verified_parts: std::collections::BTreeMap<i64, (FileId, u64, u32)> =
+            Default::default();
         for m in messages.iter().filter(|m| m.caption.starts_with("TD1.")) {
             if m.message_id <= 0 || m.message_id > i64::from(i32::MAX) {
                 continue;
             }
             if let Ok(caption) = parse_caption(&dmk, &m.caption) {
+                if drive_id.is_some_and(|drive| caption.drive_id != drive) {
+                    continue;
+                }
+                verified_parts.insert(
+                    m.message_id,
+                    (caption.file_id, caption.revision, caption.part.index),
+                );
                 if candidate_set.contains(&caption.file_id) {
                     caption_parts
                         .entry(caption.file_id)
@@ -10605,6 +10638,51 @@ impl<T: ChannelTransport> Engine<T> {
                 errors.push("নতুন revision পাওয়া গেছে, purge বন্ধ, sync করে আবার চেষ্টা করুন".to_string());
                 continue;
             }
+            // Entry/version দাবি করা প্রতিটা ঠিকানা যাচাই:
+            // message টা scan এ আছে অথচ caption বলে সেটা এই
+            // file এর purge-যোগ্য revision এর part নয় (অন্য
+            // file, record message, বা পড়া যায় না এমন
+            // caption), তাহলে intent এর আগেই থামা। ওই
+            // message মোছাও নয়, completion ও নয়: দাবি করা
+            // part টা আসলে কোথায় জানা নেই। Scan এ নেই এমন
+            // ঠিকানা আগেই মোছা ধরা হয়, সেটা আটকায় না।
+            // Caption যাচাইয়ে এই file/revision/part মিললেই
+            // শুধু ঠিকানা গ্রহণযোগ্য, নইলে ওপরে বলা
+            // caption-ভিত্তিক মোছাতেও সেটা আসবে না।
+            let mut claimed: Vec<(u64, u32, i64)> = Vec::new();
+            if let Some(e) = &entry {
+                claimed.extend(
+                    e.part_addresses
+                        .iter()
+                        .map(|(index, m)| (e.revision, *index, *m)),
+                );
+            }
+            for v in self.versions.versions_of(&id) {
+                if v.revision <= base_revision {
+                    claimed.extend(
+                        v.part_addresses
+                            .iter()
+                            .map(|(index, m)| (v.revision, *index, *m)),
+                    );
+                }
+            }
+            let unverified_claim = claimed.iter().any(|(revision, index, m)| {
+                scanned_ids.contains(m)
+                    && verified_parts.get(m)
+                        != Some(&(id, *revision, *index))
+                    // Caption নিজেই বলে এটা এই file এর
+                    // purge-যোগ্য part, শুধু দাবির
+                    // revision/index মেলেনি: caption ধরে
+                    // মোছা হবে, আটকানোর কারণ নেই।
+                    && !verified_parts
+                        .get(m)
+                        .is_some_and(|(file, rev, _)| *file == id && *rev <= base_revision)
+            });
+            if unverified_claim {
+                errors
+                    .push("part এর ঠিকানা যাচাই মেলেনি, purge হয়নি, sync করে আবার চেষ্টা করুন".to_string());
+                continue;
+            }
             // ধাপ ১: intent record আগে। এটা গেলেই file তালিকা
             // থেকে সরে, restore বন্ধ। এটা ব্যর্থ হলে part ছোঁয়া
             // হয় না, file আগের মতোই trash এ থাকে।
@@ -10620,18 +10698,13 @@ impl<T: ChannelTransport> Engine<T> {
                 // entry র ঠিকানা snapshot এ থেকে যায়।
                 self.index.files.remove(&id);
             }
-            // ধাপ ২: আসল part মোছা। Entry, version আর caption
-            // scan তিন জায়গার ঠিকানাই, যাতে কোনো copy orphan
-            // না থাকে।
+            // ধাপ ২: আসল part মোছা। শুধু caption যাচাইয়ে এই
+            // file এর বলে প্রমাণিত message ই মোছা হয়।
+            // Entry/version এর দাবি করা ঠিকানা ওপরে যাচাই
+            // হয়েছে: যাচাই মেলা ঠিকানা caption তালিকাতেই
+            // আছে, scan এ না থাকা ঠিকানা আগেই মোছা, আর
+            // যাচাই না মেলা ঠিকানা থাকলে এখানে আসাই হয়নি।
             let mut message_ids: Vec<i64> = Vec::new();
-            if let Some(e) = &entry {
-                message_ids.extend(e.part_addresses.iter().map(|(_, m)| *m));
-            }
-            for v in self.versions.versions_of(&id) {
-                if v.revision <= base_revision {
-                    message_ids.extend(v.part_addresses.iter().map(|(_, m)| *m));
-                }
-            }
             if let Some(parts) = caption_parts.get(&id) {
                 // শুধু purge হওয়া revision পর্যন্ত part।
                 // base জানা না থাকলে ওপরে আগেই বন্ধ।
@@ -14790,6 +14863,88 @@ mod tests {
             !crate::diag::sanitize(&last_error).contains("new"),
             "{last_error}"
         );
+    }
+
+    #[test]
+    fn purge_forged_part_address_does_not_delete_other_message() {
+        // Entry র part ঠিকানা ভুয়া/বদলানো হলে (এখানে vault
+        // descriptor message এর দিকে) purge ওই message মুছবে
+        // না, completion ও দেবে না: মোছা শুধু caption দিয়ে
+        // যাচাই হওয়া ওই file/revision এর part ই। ঠিকানা
+        // ঠিক হলে আবার purge চলবে, intent আগেই বসেনি বলে
+        // file trash এই থাকে।
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "doc.txt", b"hello", 100)
+            .unwrap();
+        engine.run_queue(100).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        let real_part = engine.index.files[&file_id].part_addresses[0].1;
+        let descriptor_id = engine
+            .transport()
+            .messages
+            .iter()
+            .filter(|(_, _, caption, _)| caption == &format!("{RECORD_CAPTION_PREFIX}descriptor"))
+            .map(|(_, id, _, _)| *id)
+            .max()
+            .unwrap();
+        engine.trash_file(file_id, 101).unwrap();
+        engine.index.files.get_mut(&file_id).unwrap().part_addresses[0].1 = descriptor_id;
+        let purged = engine.purge_trash(101 + 31 * 86_400, true).unwrap();
+        assert_eq!(purged, 0);
+        assert!(engine.index.files.contains_key(&file_id));
+        assert!(!engine.pending_purges.contains_key(&file_id));
+        for id in [descriptor_id, real_part] {
+            assert!(
+                engine
+                    .transport()
+                    .messages
+                    .iter()
+                    .any(|(_, message_id, _, _)| *message_id == id),
+                "ভুয়া ঠিকানায় purge অন্য message মুছেছে"
+            );
+        }
+        // আসল ঠিকানা ফিরলে purge শেষ হয়, descriptor থাকে।
+        engine.index.files.get_mut(&file_id).unwrap().part_addresses[0].1 = real_part;
+        let purged = engine.purge_trash(101 + 31 * 86_400, true).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!engine
+            .transport()
+            .messages
+            .iter()
+            .any(|(_, message_id, _, _)| *message_id == real_part));
+        assert!(engine
+            .transport()
+            .messages
+            .iter()
+            .any(|(_, message_id, _, _)| *message_id == descriptor_id));
+    }
+
+    #[test]
+    fn old_passphrase_not_revived_when_descriptor_refresh_scan_fails() {
+        // অন্য device এ passphrase বদলের পর এই PC র হাতে
+        // পুরনো descriptor। Unlock এর refresh scan একবার
+        // ব্যর্থ হলেও পুরনো passphrase চলবে না: refresh
+        // ব্যর্থ মানে অবস্থা অজানা, stale copy দিয়ে এগোনো
+        // নয় (load scan সফল হলেও)। আবার চেষ্টায় নতুন
+        // passphrase ই চলবে।
+        let (mut engine, _codes) = setup_engine();
+        let channel = engine.channel.clone().unwrap();
+        let transport = engine.transport_handle();
+        let mut fresh = fresh_engine(transport, channel);
+        engine
+            .change_passphrase(
+                "river lantern mango bridge cloud",
+                "ocean velvet harbor meadow stone",
+            )
+            .unwrap();
+        fresh.transport().scan_failures_remaining = 1;
+        assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
+        assert!(!fresh.is_unlocked());
+        assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
+        assert!(!fresh.is_unlocked());
+        fresh.unlock("ocean velvet harbor meadow stone").unwrap();
+        assert!(fresh.is_unlocked());
     }
 
     #[cfg(unix)]
