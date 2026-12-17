@@ -238,8 +238,11 @@ jobs:
           # (sdset). The Explorer logo follows the current letter
           # from code, never a hard-coded DriveIcons\T entry.
           # DriveLetter/DriveEnabled defaults are written by
-          # EnsureDriveStateDefaults only when missing, so an
-          # upgrade preserves the user's letter/on-off choice;
+          # EnsureDriveStateDefaults only when missing or
+          # invalid: a fresh install gets the first free letter
+          # (T: unless taken) with the drive disabled until
+          # setup adds it, and an upgrade preserves the user's
+          # letter/on-off choice;
           # there is no [Registry] flag for that in CI's Inno
           # Setup, and a plain value entry would overwrite.
           foreach ($phrase in @(
@@ -247,9 +250,10 @@ jobs:
             "procedure EnsureDriveStateDefaults",
             "EnsureDriveStateDefaults;",
             "RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then",
-            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', 'T')",
+            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter',",
+            "FirstFreeDriveLetter);",
             "RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then",
-            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1')",
+            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '0')",
             "Permissions: users-modify",
             "{app}\TeleStash.ico",
             "RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash')",
@@ -306,8 +310,8 @@ jobs:
           # Start with Windows Run key, and ie4uinit via its real
           # SysWOW64 path so finishing never errors on Code 2.
           foreach ($phrase in @(
-            "english.WelcomeLabel2=Tele Stash adds an encrypted T: drive",
-            "english.FinishedLabel=Open Tele Stash to sign in and set up your T: drive.",
+            "english.WelcomeLabel2=Tele Stash adds an encrypted drive to File Explorer",
+            "english.FinishedLabel=Open Tele Stash to sign in and set up your drive.",
             'Description: "Create desktop shortcut"; GroupDescription: "Shortcuts:"',
             'Description: "Create Start menu shortcut"; GroupDescription: "Shortcuts:"',
             'Description: "Start with Windows"; GroupDescription: "Startup:"',
