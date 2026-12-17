@@ -299,8 +299,14 @@ jobs:
             }
           }
           $installRs = Get-Content app\crates\td-app\src\install.rs -Raw
-          if ($installRs -notmatch 'INetworkCostManager') {
-            throw "install.rs lost the metered connection check"
+          foreach ($phrase in @(
+            'fn connection_is_metered',
+            'fn windows_connection_cost',
+            'IID_NETWORK_COST_MANAGER'
+          )) {
+            if ($installRs -notmatch [regex]::Escape($phrase)) {
+              throw "install.rs lost the metered connection check: $phrase"
+            }
           }
           if ($installRs -notmatch 'change_drive_letter') {
             throw "install.rs lost the drive letter change path"
