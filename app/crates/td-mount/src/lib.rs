@@ -86,6 +86,7 @@ pub enum VfsError {
     InvalidName,
     DirectoryNotEmpty,
     ReadOnly,
+    PermissionDenied,
     Io,
 }
 
@@ -267,7 +268,7 @@ pub struct OpenPaths {
 /// হলে backend যেই নামদুটোকে একই ধরে (K/K, ß/SS,
 /// NFC/NFD), registry সেগুলোকে আলাদা ভেবে handle সরাত
 /// না, পুরনো path এ আটকে থাকত।
-fn fold_component(name: &str) -> String {
+pub(crate) fn fold_component(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let folded: String = name
         .nfc()

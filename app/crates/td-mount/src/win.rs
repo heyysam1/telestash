@@ -999,6 +999,7 @@ fn fsp_error(err: VfsError) -> FspError {
         VfsError::InvalidName => io::ErrorKind::InvalidFilename,
         VfsError::DirectoryNotEmpty => io::ErrorKind::DirectoryNotEmpty,
         VfsError::ReadOnly => io::ErrorKind::PermissionDenied,
+        VfsError::PermissionDenied => io::ErrorKind::PermissionDenied,
         VfsError::Io => io::ErrorKind::Other,
     };
     FspError::IO(kind)

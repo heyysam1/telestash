@@ -19,12 +19,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, WriteFlags,
+    INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
+    Request, TimeOrNow, WriteFlags,
 };
 
 use crate::ipc::{AppOffBackend, AppState, DriveBackend};
-use crate::{Node, NodeKind, VfsError, ROOT_INO};
+use crate::{fold_component, Node, NodeKind, VfsError, ROOT_INO};
 
 const TTL: Duration = Duration::from_secs(1);
 
@@ -37,6 +38,7 @@ fn errno(err: VfsError) -> Errno {
         VfsError::InvalidName => Errno::EINVAL,
         VfsError::DirectoryNotEmpty => Errno::ENOTEMPTY,
         VfsError::ReadOnly => Errno::EROFS,
+        VfsError::PermissionDenied => Errno::EACCES,
         VfsError::Io => Errno::EIO,
     }
 }
@@ -189,6 +191,14 @@ struct PathEntry {
     path: String,
     lookups: u64,
     opens: u64,
+    /// setattr এ বসানো perm/সময়, এই mount session এর জন্য।
+    /// Index এ এই metadata রাখার জায়গা নেই, কিন্তু চুপচাপ
+    /// ফেলে সফল বলার বদলে session জুড়ে হুবহু ফেরত দেওয়া
+    /// হয়, যাতে copy tool যাচাইয়ে মিল পায়।
+    perm: Option<u16>,
+    atime: Option<SystemTime>,
+    mtime: Option<SystemTime>,
+    crtime: Option<SystemTime>,
     /// Unlink/replace এর সময় খোলা থাকায় backing লুকানো
     /// নামে সরানো হয়েছে: আসল নামটা এখানে, শেষ handle
     /// বন্ধ আর forget এলে backing মুছে যায়। POSIX এ খোলা
@@ -198,8 +208,61 @@ struct PathEntry {
 
 const DETACHED_PREFIX: &str = ".telestash-open-";
 
-fn is_detached_name(name: &str) -> bool {
-    name.starts_with(DETACHED_PREFIX)
+/// setattr এর অনুরোধ একসাথে।
+struct SetAttr {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    size: Option<u64>,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+    crtime: Option<SystemTime>,
+    chgtime: Option<SystemTime>,
+    bkuptime: Option<SystemTime>,
+    flags: Option<fuser::BsdFileFlags>,
+}
+
+/// Path এর প্রতিটা অংশ backend folding এ, তুলনার জন্য।
+fn fold_path(path: &str) -> String {
+    path.split('/')
+        .map(fold_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn fold_eq(a: &str, b: &str) -> bool {
+    fold_path(a) == fold_path(b)
+}
+
+/// Path এর শুরুটা (অংশ ধরে, folding মিলিয়ে) `from` হলে
+/// সেটা `to` দিয়ে বদলে দেওয়া। Byte prefix দিয়ে নয়:
+/// folding এ byte দৈর্ঘ্য বদলায়, কাটলে ভুল হতো।
+fn replace_folded_prefix(path: &str, from: &str, to: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let from_parts: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() < from_parts.len()
+        || !parts
+            .iter()
+            .zip(from_parts.iter())
+            .all(|(a, b)| fold_component(a) == fold_component(b))
+    {
+        return None;
+    }
+    let rest = &parts[from_parts.len()..];
+    if rest.is_empty() {
+        Some(to.to_string())
+    } else if to == "/" {
+        Some(format!("/{}", rest.join("/")))
+    } else {
+        Some(format!("{to}/{}", rest.join("/")))
+    }
+}
+
+fn time_or_now(value: TimeOrNow) -> SystemTime {
+    match value {
+        TimeOrNow::SpecificTime(time) => time,
+        TimeOrNow::Now => SystemTime::now(),
+    }
 }
 
 /// Readdir এ দেখা কিন্তু kernel কখনো lookup করেনি এমন entry
@@ -230,6 +293,10 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                     path: "/".to_string(),
                     lookups: 0,
                     opens: 0,
+                    perm: None,
+                    atime: None,
+                    mtime: None,
+                    crtime: None,
                     detached_name: None,
                 },
             )])),
@@ -292,6 +359,83 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             == AppState::Locked
     }
 
+    /// এই path টা আসলেই খোলা-অবস্থায় unlink/replace হওয়া
+    /// file এর লুকানো backing কিনা। শুধু prefix দেখে লুকানো
+    /// নয়: user এর নিজের `.telestash-open-notes.txt` জাতীয়
+    /// বৈধ নামও ওই prefix এ শুরু হতে পারে, সেটা দেখা যাবে,
+    /// বানানো যাবে। Crash এর পর পড়ে থাকা orphan backing ও
+    /// তালিকায় দেখা যাবে, user নিজে মুছতে পারবে।
+    fn is_tracked_detached(&self, path: &str) -> bool {
+        // Backend এর name_key folding দিয়েই তুলনা: শুধু ASCII
+        // case মেলালে ſ জাতীয় fold-variant নামে লুকানো
+        // backing এ পৌঁছে যাওয়া যেত।
+        let folded = fold_path(path);
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|entry| entry.detached_name.is_some() && fold_path(&entry.path) == folded)
+    }
+
+    /// Folder এ লেখা/খোঁজার perm যাচাই: setattr এ বসানো
+    /// perm থাকলে সেটাই মানা হয়, access যা বলে কাজও তাই।
+    fn check_dir_perm(&self, ino: u64, need: u16) -> Result<(), VfsError> {
+        if let Some(perm) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ino)
+            .and_then(|entry| entry.perm)
+        {
+            if perm & need != need {
+                return Err(VfsError::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+
+    /// Node এর কার্যকর perm: setattr এ বসানো থাকলে সেটা,
+    /// নইলে ধরন অনুযায়ী default।
+    fn perm_of(&self, node: &Node) -> u16 {
+        if let Some(perm) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node.ino)
+            .and_then(|entry| entry.perm)
+        {
+            return perm;
+        }
+        match node.kind {
+            NodeKind::Directory => 0o755,
+            NodeKind::RegularFile if node.ino == NOTICE_INO => 0o444,
+            NodeKind::RegularFile => 0o644,
+        }
+    }
+
+    /// Kernel কে দেওয়ার attr, session এ বসানো perm/সময়সহ।
+    fn attr_for(&self, node: &Node) -> FileAttr {
+        let mut out = attr(node);
+        out.perm = self.perm_of(node);
+        if let Some(entry) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node.ino)
+        {
+            if let Some(atime) = entry.atime {
+                out.atime = atime;
+            }
+            if let Some(mtime) = entry.mtime {
+                out.mtime = mtime;
+            }
+            if let Some(crtime) = entry.crtime {
+                out.crtime = crtime;
+            }
+        }
+        out
+    }
+
     fn path_of(&self, ino: u64) -> Result<String, VfsError> {
         if ino == ROOT_INO {
             return Ok("/".to_string());
@@ -311,7 +455,17 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     /// `counted` মানে kernel কে entry reply যাচ্ছে (lookup/
     /// create/mkdir), তার lookup count বাড়বে আর forget এ
     /// কমবে। Readdir এর entry counted নয়।
-    fn remember(&self, mut node: Node, path: &str, counted: bool) -> Node {
+    fn remember(&self, node: Node, path: &str, counted: bool) -> Node {
+        self.remember_inner(node, path, counted, true)
+    }
+
+    fn remember_inner(
+        &self,
+        mut node: Node,
+        path: &str,
+        counted: bool,
+        inherit_metadata: bool,
+    ) -> Node {
         if node.ino == 0 {
             node.ino = NOTICE_INO;
         }
@@ -320,10 +474,53 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             if !paths.contains_key(&node.ino) && paths.len() >= MAX_PATH_ENTRIES {
                 paths.retain(|ino, entry| *ino == ROOT_INO || entry.lookups > 0 || entry.opens > 0);
             }
+            // একই path এর পুরনো entry (staged ino) তে session
+            // metadata থাকলে নতুন ino (upload finalize এর পর
+            // index ino) তে স্থানান্তর: নইলে copy তে বসানো
+            // perm/mtime finalize এর পর হারিয়ে যেত।
+            // Create পথে inheritance নয়: নতুন file পুরনো
+            // একই নামের file এর perm/mtime নিয়ে জন্মাবে না।
+            // শুধু lookup/readdir (finalize এর পরের ino বদল)
+            // এ স্থানান্তর। খোঁজায় metadata যাচাই fold এর
+            // আগে, নইলে বড় folder এর প্রতিটা readdir এ
+            // সব entry fold হয়ে quadratic হতো।
+            let inherited = if !inherit_metadata
+                || paths
+                    .get(&node.ino)
+                    .is_some_and(|e| e.perm.is_some() || e.mtime.is_some())
+            {
+                None
+            } else {
+                let folded = fold_path(path);
+                paths
+                    .iter_mut()
+                    .find(|(ino, e)| {
+                        **ino != node.ino
+                            && e.detached_name.is_none()
+                            && (e.perm.is_some()
+                                || e.atime.is_some()
+                                || e.mtime.is_some()
+                                || e.crtime.is_some())
+                            && fold_path(&e.path) == folded
+                    })
+                    .map(|(ino, e)| {
+                        (
+                            *ino,
+                            e.perm.take(),
+                            e.atime.take(),
+                            e.mtime.take(),
+                            e.crtime.take(),
+                        )
+                    })
+            };
             let entry = paths.entry(node.ino).or_insert_with(|| PathEntry {
                 path: path.to_string(),
                 lookups: 0,
                 opens: 0,
+                perm: None,
+                atime: None,
+                mtime: None,
+                crtime: None,
                 detached_name: None,
             });
             // Detached entry র লুকানো path বাইরের lookup এ
@@ -331,8 +528,26 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             if entry.detached_name.is_none() {
                 entry.path = path.to_string();
             }
+            let mut source_ino = None;
+            if let Some((source, perm, atime, mtime, crtime)) = inherited {
+                entry.perm = entry.perm.or(perm);
+                entry.atime = entry.atime.or(atime);
+                entry.mtime = entry.mtime.or(mtime);
+                entry.crtime = entry.crtime.or(crtime);
+                source_ino = Some(source);
+            }
             if counted {
                 entry.lookups += 1;
+            }
+            let _ = entry;
+            // স্থানান্তরের পর source entry zombie হয়ে থাকবে না।
+            if let Some(source) = source_ino {
+                if paths
+                    .get(&source)
+                    .is_some_and(|e| e.opens == 0 && e.lookups == 0 && e.detached_name.is_none())
+                {
+                    paths.remove(&source);
+                }
             }
         }
         node
@@ -374,11 +589,18 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 // হারিয়ে detached file orphan হয়ে থাকত।
                 paths.get(&ino).map(|entry| entry.path.clone())
             } else {
-                // সাধারণ entry: দুটোই শূন্য হলে map থেকে সরবে।
-                if paths
-                    .get(&ino)
-                    .is_some_and(|e| e.opens == 0 && e.lookups == 0)
-                {
+                // সাধারণ entry: দুটোই শূন্য হলে map থেকে সরবে,
+                // তবে session metadata থাকলে থাকবে: staged
+                // ino থেকে index ino তে স্থানান্তরের জন্য
+                // remember এর ওই entry টা দরকার।
+                if paths.get(&ino).is_some_and(|e| {
+                    e.opens == 0
+                        && e.lookups == 0
+                        && e.perm.is_none()
+                        && e.atime.is_none()
+                        && e.mtime.is_none()
+                        && e.crtime.is_none()
+                }) {
                     paths.remove(&ino);
                 }
                 None
@@ -462,12 +684,12 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
 
     fn lookup_ino_counted(&self, parent: u64, name: &str, counted: bool) -> Result<Node, VfsError> {
         self.sweep_detached();
-        if is_detached_name(name) {
-            return Err(VfsError::NotFound);
-        }
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
             return Err(VfsError::NotFound);
+        }
+        if name != "." && name != ".." {
+            self.check_dir_perm(parent, 0o100)?;
         }
         let parent = self.path_of(parent)?;
         let path = match name {
@@ -475,6 +697,12 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             ".." => parent_path(&parent),
             _ => join_path(&parent, name),
         };
+        // লুকানো backing এর নামে lookup নয়, কিন্তু একই
+        // prefix এর বৈধ user file চলবে। "."/".." detached
+        // folder এর ভিতর থেকে আসতে পারে, সেগুলো আটকানো নয়।
+        if name != "." && name != ".." && self.is_tracked_detached(&path) {
+            return Err(VfsError::NotFound);
+        }
         let node = self.with_read(|b| b.lookup(&path))?;
         Ok(self.remember(node, &path, counted))
     }
@@ -502,12 +730,22 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         self.sweep_detached();
         let path = self.path_of(ino)?;
         let entries = self.with_read(|b| b.readdir(&path))?;
+        let tracked: std::collections::HashSet<String> = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| entry.detached_name.is_some())
+            .map(|entry| fold_path(&entry.path))
+            .collect();
         Ok(entries
             .into_iter()
+            // শুধু আসল লুকানো backing লুকানো থাকে, একই
+            // prefix এর বৈধ user file নয়।
+            .filter(|node| !tracked.contains(&fold_path(&join_path(&path, &node.name))))
             // আগের/অন্য platform থেকে index এ ঢুকে থাকা Mac
             // জঞ্জাল Finder এ দেখানো নয়, lookup ও ENOENT
             // দেয় বলে ghost entry হয়ে থাকত।
-            .filter(|node| !is_detached_name(&node.name))
             .filter(|node| {
                 #[cfg(target_os = "macos")]
                 {
@@ -526,17 +764,43 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             .collect())
     }
 
-    fn create_ino(&self, parent: u64, name: &str, directory: bool) -> Result<Node, VfsError> {
-        if is_detached_name(name) {
-            return Err(VfsError::InvalidName);
-        }
+    fn create_ino(
+        &self,
+        parent: u64,
+        name: &str,
+        directory: bool,
+        mode: u32,
+    ) -> Result<Node, VfsError> {
+        self.check_dir_perm(parent, 0o300)?;
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
             return Err(VfsError::ReadOnly);
         }
         let path = join_path(&self.path_of(parent)?, name);
+        if self.is_tracked_detached(&path) {
+            return Err(VfsError::AlreadyExists);
+        }
         let node = self.with(|b| b.create(&path, directory))?;
-        let node = self.remember(node, &path, true);
+        let node = self.remember_inner(node, &path, true, false);
+        // Create/mkdir এর mode সঙ্গে সঙ্গে কার্যকর: mkdir 700
+        // বা create 400 পরে setattr না এলেও ঠিক দেখাবে।
+        // Default perm হলে আলাদা করে রাখার দরকার নেই, নইলে
+        // প্রতিটা entry metadata ধরে map এ থেকে যেত।
+        let perm = (mode & 0o777) as u16;
+        let default_perm = if directory { 0o755 } else { 0o644 };
+        if let Some(entry) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&node.ino)
+        {
+            // নতুন file: আগের একই নামের metadata কিছুই
+            // থাকবে না, perm শুধু create mode থেকে।
+            entry.perm = (perm != default_perm).then_some(perm);
+            entry.atime = None;
+            entry.mtime = None;
+            entry.crtime = None;
+        }
         if !directory {
             // Create মানেই খোলা handle ও: forget আগে এলেও
             // release পর্যন্ত entry থাকবে।
@@ -546,8 +810,12 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn remove_ino(&self, parent: u64, name: &str, directory: bool) -> Result<(), VfsError> {
+        self.check_dir_perm(parent, 0o300)?;
         let parent_path = self.path_of(parent)?;
         let path = join_path(&parent_path, name);
+        if self.is_tracked_detached(&path) {
+            return Err(VfsError::NotFound);
+        }
         // খোলা handle থাকলে backing লুকানো নামে সরিয়ে
         // বাঁচিয়ে রাখা: unlink এর পরও handle পড়া/লেখা
         // চলবে, শেষ release+forget এ আসল remove হবে।
@@ -558,7 +826,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|(_, entry)| entry.path.eq_ignore_ascii_case(&path) && entry.opens > 0)
+                .find(|(_, entry)| fold_eq(&entry.path, &path) && entry.opens > 0)
                 .map(|(ino, _)| *ino)
         };
         if let Some(ino) = open_ino {
@@ -566,19 +834,19 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             self.with(|b| b.rename(&path, &hidden, false))?;
             let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
             for entry in paths.values_mut() {
-                if entry.path.eq_ignore_ascii_case(&path) && entry.opens > 0 {
+                if fold_eq(&entry.path, &path) && entry.opens > 0 {
                     entry.path = hidden.clone();
                     entry.detached_name = Some(name.to_string());
                 }
             }
-            paths.retain(|_, entry| entry.path != path);
+            paths.retain(|_, entry| !fold_eq(&entry.path, &path));
             return Ok(());
         }
         self.with(|b| b.remove(&path, directory))?;
         self.paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, entry| entry.path != path);
+            .retain(|_, entry| !fold_eq(&entry.path, &path));
         Ok(())
     }
 
@@ -590,9 +858,6 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         new_name: &str,
         replace: bool,
     ) -> Result<(), VfsError> {
-        if is_detached_name(new_name) {
-            return Err(VfsError::InvalidName);
-        }
         #[cfg(target_os = "macos")]
         if is_mac_junk(new_name) {
             return Err(VfsError::ReadOnly);
@@ -600,17 +865,29 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         let from = join_path(&self.path_of(parent)?, name);
         let to_parent_path = self.path_of(new_parent)?;
         let to = join_path(&to_parent_path, new_name);
+        self.check_dir_perm(parent, 0o300)?;
+        self.check_dir_perm(new_parent, 0o300)?;
+        if self.is_tracked_detached(&from) {
+            return Err(VfsError::NotFound);
+        }
+        // লুকানো backing এর ওপর rename বসিয়ে সেটা replace
+        // করা যাবে না, খোলা handle এর content হারাত।
+        if self.is_tracked_detached(&to) {
+            return Err(VfsError::AlreadyExists);
+        }
         // গন্তব্য খোলা থাকলে আগে লুকানো নামে সরানো: replace
         // এর পরও পুরনো handle পুরনো content ই পড়বে, নতুন
         // file নয়। ব্যর্থ হলে গন্তব্য ফিরিয়ে আনা হয়।
-        let dest_prefix0 = format!("{to}/");
-        let dest_open_ino = if replace && from != to {
+        // শুধু case/fold বদলের rename এ dest আসলে source
+        // নিজেই, সরিয়ে রাখা নয়।
+        let same_folded = fold_eq(&from, &to);
+        let dest_open_ino = if replace && !same_folded {
             self.paths
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .find(|(_, entry)| {
-                    (entry.path == to || entry.path.starts_with(&dest_prefix0)) && entry.opens > 0
+                    replace_folded_prefix(&entry.path, &to, &to).is_some() && entry.opens > 0
                 })
                 .map(|(ino, _)| *ino)
         } else {
@@ -647,14 +924,9 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 Ok(()) => {
                     let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
                     for entry in paths.values_mut() {
-                        if entry.path == to && entry.opens > 0 {
-                            entry.path = hidden.clone();
-                            entry.detached_name = Some(new_name.to_string());
-                        } else if let Some(rest) =
-                            entry.path.strip_prefix(&dest_prefix0).map(str::to_string)
-                        {
-                            if entry.opens > 0 {
-                                entry.path = format!("{hidden}/{rest}");
+                        if entry.opens > 0 {
+                            if let Some(moved) = replace_folded_prefix(&entry.path, &to, &hidden) {
+                                entry.path = moved;
                                 entry.detached_name = Some(new_name.to_string());
                             }
                         }
@@ -670,11 +942,11 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 let _ = self.with(|b| b.rename(&hidden, &to, false));
                 let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
                 for entry in paths.values_mut() {
-                    if entry.detached_name.is_some()
-                        && (entry.path == hidden || entry.path.starts_with(&format!("{hidden}/")))
-                    {
-                        entry.path = format!("{}{}", to, &entry.path[hidden.len()..]);
-                        entry.detached_name = None;
+                    if entry.detached_name.is_some() {
+                        if let Some(restored) = replace_folded_prefix(&entry.path, &hidden, &to) {
+                            entry.path = restored;
+                            entry.detached_name = None;
+                        }
                     }
                 }
             }
@@ -685,21 +957,17 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         // এর পর ওই ino একই path দেখালে পুরনো handle নতুন
         // file পড়ত/মুছত। Source subtree এর entry বাদে
         // গন্তব্য path এর সব entry সরানো হয় আগে।
-        let prefix = format!("{from}/");
-        let dest_prefix = format!("{to}/");
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        if from != to {
+        if !same_folded {
             paths.retain(|_, entry| {
-                let in_source = entry.path == from || entry.path.starts_with(&prefix);
-                let in_dest = entry.path == to || entry.path.starts_with(&dest_prefix);
+                let in_source = replace_folded_prefix(&entry.path, &from, &from).is_some();
+                let in_dest = replace_folded_prefix(&entry.path, &to, &to).is_some();
                 in_source || !in_dest
             });
         }
         for entry in paths.values_mut() {
-            if entry.path == from {
-                entry.path = to.clone();
-            } else if let Some(rest) = entry.path.strip_prefix(&prefix).map(str::to_string) {
-                entry.path = format!("{to}/{rest}");
+            if let Some(moved) = replace_folded_prefix(&entry.path, &from, &to) {
+                entry.path = moved;
             }
         }
         Ok(())
@@ -712,12 +980,152 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
 
     fn write_ino(&self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         let path = self.path_of(ino)?;
-        self.with(|b| b.write(&path, offset, data))
+        let written = self.with(|b| b.write(&path, offset, data))?;
+        self.touch_mtime(ino);
+        Ok(written)
     }
 
     fn truncate_ino(&self, ino: u64, size: u64) -> Result<(), VfsError> {
         let path = self.path_of(ino)?;
-        self.with(|b| b.truncate(&path, size))
+        self.with(|b| b.truncate(&path, size))?;
+        self.touch_mtime(ino);
+        Ok(())
+    }
+
+    /// লেখার পর session mtime এখন: cp -p তে বসানো পুরনো
+    /// সময় edit এর পরও দেখালে backup tool একই size এর
+    /// বদল বাদ দিয়ে দিত।
+    fn touch_mtime(&self, ino: u64) {
+        if let Some(entry) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&ino)
+        {
+            if entry.mtime.is_some() {
+                entry.mtime = Some(SystemTime::now());
+            }
+        }
+    }
+
+    /// setattr: বসানো যায় এমন metadata (perm, atime, mtime,
+    /// crtime) session এ থাকে আর getattr এ হুবহু ফেরে।
+    /// বসানো যায় না এমনটা (অন্য uid/gid, setuid/sticky,
+    /// chgtime/bkuptime, BSD flags) চুপচাপ ফেলে সফল বলা
+    /// নয়, স্পষ্ট error। Lock অবস্থায় যেকোনো বদল EROFS।
+    fn setattr_ino(&self, ino: u64, change: SetAttr) -> Result<Node, Errno> {
+        let node = self.getattr_ino(ino).map_err(errno)?;
+        let any_change = change.mode.is_some()
+            || change.uid.is_some()
+            || change.gid.is_some()
+            || change.size.is_some()
+            || change.atime.is_some()
+            || change.mtime.is_some()
+            || change.crtime.is_some()
+            || change.chgtime.is_some()
+            || change.bkuptime.is_some()
+            || change.flags.is_some();
+        if any_change && self.locked() {
+            return Err(Errno::EROFS);
+        }
+        if change.chgtime.is_some()
+            || change.bkuptime.is_some()
+            || change.flags.is_some_and(|flags| !flags.is_empty())
+        {
+            return Err(Errno::ENOTSUP);
+        }
+        if let Some(mode) = change.mode {
+            // setuid/setgid/sticky এই mount এ (NoSuid) অর্থহীন,
+            // ফেলে দিয়ে সফল বলা নয়।
+            if mode & 0o7000 != 0 {
+                return Err(Errno::ENOTSUP);
+            }
+        }
+        let (uid, gid) = owner_ids();
+        if change.uid.is_some_and(|value| value != uid)
+            || change.gid.is_some_and(|value| value != gid)
+        {
+            return Err(Errno::EPERM);
+        }
+        if let Some(size) = change.size {
+            // chmod 400 file truncate দিয়েও কাটা যাবে না।
+            if self.perm_of(&node) & 0o200 == 0 {
+                return Err(Errno::EACCES);
+            }
+            self.truncate_ino(ino, size).map_err(errno)?;
+        }
+        {
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = paths.get_mut(&ino) {
+                if let Some(mode) = change.mode {
+                    entry.perm = Some((mode & 0o777) as u16);
+                }
+                if let Some(atime) = change.atime {
+                    entry.atime = Some(time_or_now(atime));
+                }
+                if let Some(mtime) = change.mtime {
+                    entry.mtime = Some(time_or_now(mtime));
+                }
+                if let Some(crtime) = change.crtime {
+                    entry.crtime = Some(crtime);
+                }
+            }
+        }
+        let _ = node;
+        self.getattr_ino(ino).map_err(errno)
+    }
+
+    /// access(2): আসল perm আর lock অবস্থা দিয়ে যাচাই।
+    /// আগে শুধু lock এ W_OK আটকাত, exec নয় এমন file এ
+    /// X_OK ও সফল বলত।
+    fn access_ino(&self, ino: u64, mask: AccessFlags) -> Result<(), Errno> {
+        let node = self.getattr_ino(ino).map_err(errno)?;
+        let perm = self.perm_of(&node);
+        if mask.contains(AccessFlags::R_OK) && perm & 0o400 == 0 {
+            return Err(Errno::EACCES);
+        }
+        if mask.contains(AccessFlags::W_OK) {
+            if self.locked() {
+                return Err(Errno::EROFS);
+            }
+            if perm & 0o200 == 0 {
+                return Err(Errno::EACCES);
+            }
+        }
+        if mask.contains(AccessFlags::X_OK) && perm & 0o100 == 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
+    /// open এর access mode যাচাই: লেখার mode এ lock অবস্থায়
+    /// বা perm এ লেখা না থাকলে খোলাই আটকাবে, পরে write এ
+    /// গিয়ে অবাক করা নয়। Folder লেখার mode এ খোলা EISDIR।
+    fn check_open(&self, ino: u64, flags: OpenFlags) -> Result<Node, Errno> {
+        let node = self.getattr_ino(ino).map_err(errno)?;
+        let perm = self.perm_of(&node);
+        match flags.acc_mode() {
+            OpenAccMode::O_RDONLY => {
+                if perm & 0o400 == 0 {
+                    return Err(Errno::EACCES);
+                }
+            }
+            OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => {
+                if self.locked() {
+                    return Err(Errno::EROFS);
+                }
+                if node.kind == NodeKind::Directory {
+                    return Err(Errno::EISDIR);
+                }
+                if perm & 0o200 == 0 {
+                    return Err(Errno::EACCES);
+                }
+                if flags.acc_mode() == OpenAccMode::O_RDWR && perm & 0o400 == 0 {
+                    return Err(Errno::EACCES);
+                }
+            }
+        }
+        Ok(node)
     }
 
     fn flush_ino(&self, ino: u64) -> Result<(), VfsError> {
@@ -745,14 +1153,14 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
             return;
         };
         match self.lookup_ino(u64::from(parent), name) {
-            Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
+            Ok(node) => reply.entry(&TTL, &self.attr_for(&node), Generation(0)),
             Err(e) => reply.error(errno(e)),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         match self.getattr_ino(u64::from(ino)) {
-            Ok(node) => reply.attr(&TTL, &attr(&node)),
+            Ok(node) => reply.attr(&TTL, &self.attr_for(&node)),
             Err(e) => reply.error(errno(e)),
         }
     }
@@ -761,30 +1169,38 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
+        crtime: Option<SystemTime>,
+        chgtime: Option<SystemTime>,
+        bkuptime: Option<SystemTime>,
+        flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let ino = u64::from(ino);
-        if let Some(size) = size {
-            if let Err(e) = self.truncate_ino(ino, size) {
-                reply.error(errno(e));
-                return;
-            }
-        }
-        match self.getattr_ino(ino) {
-            Ok(node) => reply.attr(&TTL, &attr(&node)),
-            Err(e) => reply.error(errno(e)),
+        // ctime kernel নিজে বসায়, user বসাতে পারে না; এলে
+        // উপেক্ষা করাই POSIX আচরণ, বাকি সব যাচাই হয়।
+        let _ = ctime;
+        let change = SetAttr {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+            crtime,
+            chgtime,
+            bkuptime,
+            flags,
+        };
+        match self.setattr_ino(u64::from(ino), change) {
+            Ok(node) => reply.attr(&TTL, &self.attr_for(&node)),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -793,7 +1209,7 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
         reply: ReplyEntry,
     ) {
@@ -801,8 +1217,8 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.create_ino(u64::from(parent), name, true) {
-            Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
+        match self.create_ino(u64::from(parent), name, true, mode) {
+            Ok(node) => reply.entry(&TTL, &self.attr_for(&node), Generation(0)),
             Err(e) => reply.error(errno(e)),
         }
     }
@@ -878,13 +1294,22 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         self.forget_ino(u64::from(ino), nlookup);
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.getattr_ino(u64::from(ino)) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let ino = u64::from(ino);
+        match self.check_open(ino, flags) {
             Ok(_) => {
-                self.open_ino(u64::from(ino));
+                // O_TRUNC লেখার mode এ খোলার সময়ই file খালি
+                // করে, kernel setattr আলাদা করে নাও পাঠাতে পারে।
+                if flags.0 & libc::O_TRUNC != 0 && flags.acc_mode() != OpenAccMode::O_RDONLY {
+                    if let Err(e) = self.truncate_ino(ino, 0) {
+                        reply.error(errno(e));
+                        return;
+                    }
+                }
+                self.open_ino(ino);
                 reply.opened(FileHandle(0), FopenFlags::empty())
             }
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -978,7 +1403,7 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
+        mode: u32,
         _umask: u32,
         _flags: i32,
         reply: ReplyCreate,
@@ -987,10 +1412,10 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.create_ino(u64::from(parent), name, false) {
+        match self.create_ino(u64::from(parent), name, false, mode) {
             Ok(node) => reply.created(
                 &TTL,
-                &attr(&node),
+                &self.attr_for(&node),
                 Generation(0),
                 FileHandle(0),
                 FopenFlags::empty(),
@@ -1046,12 +1471,9 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        if self.getattr_ino(u64::from(ino)).is_err() {
-            reply.error(Errno::ENOENT);
-        } else if mask.contains(AccessFlags::W_OK) && self.locked() {
-            reply.error(Errno::EROFS);
-        } else {
-            reply.ok();
+        match self.access_ino(u64::from(ino), mask) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -1139,7 +1561,12 @@ mod backend_tests {
                     modified_unix: 0,
                 });
             }
-            let size = self.files.get(path).ok_or(VfsError::NotFound)?.len() as u64;
+            let size = self
+                .files
+                .iter()
+                .find(|(key, _)| fold_eq(key, path))
+                .map(|(_, data)| data.len() as u64)
+                .ok_or(VfsError::NotFound)?;
             let ino = self.ino_for(path);
             Ok(Node {
                 ino,
@@ -1199,18 +1626,31 @@ mod backend_tests {
                 self.dirs.retain(|d| d != path);
                 Ok(())
             } else {
-                self.inos.lock().unwrap().remove(path);
+                // আসল backend folding এ নাম মেলায়, fake ও তাই।
+                let key = self
+                    .files
+                    .keys()
+                    .find(|key| fold_eq(key, path))
+                    .cloned()
+                    .ok_or(VfsError::NotFound)?;
+                self.inos.lock().unwrap().remove(&key);
                 self.files
-                    .remove(path)
+                    .remove(&key)
                     .map(|_| ())
                     .ok_or(VfsError::NotFound)
             }
         }
         fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
-            let data = self.files.remove(from).ok_or(VfsError::NotFound)?;
+            let key = self
+                .files
+                .keys()
+                .find(|key| fold_eq(key, from))
+                .cloned()
+                .ok_or(VfsError::NotFound)?;
+            let data = self.files.remove(&key).ok_or(VfsError::NotFound)?;
             {
                 let mut inos = self.inos.lock().unwrap();
-                if let Some(ino) = inos.remove(from) {
+                if let Some(ino) = inos.remove(&key) {
                     inos.insert(to.to_string(), ino);
                 }
             }
@@ -1239,7 +1679,7 @@ mod backend_tests {
     fn backend_fs_create_write_flush_rename() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend.clone());
-        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"hello mac").unwrap();
         assert_eq!(fs.read_ino(file.ino, 6, 3).unwrap(), b"mac");
         fs.flush_ino(file.ino).unwrap();
@@ -1261,9 +1701,9 @@ mod backend_tests {
     fn backend_fs_rename_replace_preserves_open_dest_ino() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend);
-        let src = fs.create_ino(ROOT_INO, "a.txt", false).unwrap();
+        let src = fs.create_ino(ROOT_INO, "a.txt", false, 0o644).unwrap();
         fs.write_ino(src.ino, 0, b"new").unwrap();
-        let dst = fs.create_ino(ROOT_INO, "b.txt", false).unwrap();
+        let dst = fs.create_ino(ROOT_INO, "b.txt", false, 0o644).unwrap();
         fs.write_ino(dst.ino, 0, b"old").unwrap();
         assert_ne!(src.ino, dst.ino);
         fs.rename_ino(ROOT_INO, "a.txt", ROOT_INO, "b.txt", true)
@@ -1287,7 +1727,7 @@ mod backend_tests {
     fn backend_fs_unlink_preserves_open_handle() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend.clone());
-        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"hello").unwrap();
         fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
         // নাম গেছে, তালিকায় নেই, কিন্তু খোলা handle চলবে।
@@ -1300,7 +1740,7 @@ mod backend_tests {
         fs.flush_ino(file.ino).unwrap();
         assert!(backend.lock().unwrap().flushed.lock().unwrap().is_empty());
         // একই নামে নতুন file বানানো যাবে।
-        let again = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        let again = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(again.ino, 0, b"new").unwrap();
         assert_eq!(fs.read_ino(again.ino, 0, 3).unwrap(), b"new");
         assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"HELLO");
@@ -1315,7 +1755,7 @@ mod backend_tests {
     fn detached_cleanup_failure_keeps_retry_record() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend.clone());
-        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"hello").unwrap();
         fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
         // শেষ handle বন্ধের সময় remove ব্যর্থ: backing ও
@@ -1355,7 +1795,7 @@ mod backend_tests {
         let text = fs.read_ino(NOTICE_INO, 0, 4096).unwrap();
         assert!(String::from_utf8_lossy(&text).contains("locked"));
         assert_eq!(
-            fs.create_ino(ROOT_INO, "x.txt", false),
+            fs.create_ino(ROOT_INO, "x.txt", false, 0o644),
             Err(VfsError::ReadOnly)
         );
         assert_eq!(
@@ -1368,7 +1808,7 @@ mod backend_tests {
     fn forget_removes_inode_but_not_while_open() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend);
-        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"hello").unwrap();
         // Create = lookup + open। Forget এলেও open থাকায়
         // entry থাকে, flush/release চলবে।
@@ -1391,6 +1831,253 @@ mod backend_tests {
         // Root forget এ সরে না।
         fs.forget_ino(ROOT_INO, 99);
         assert!(fs.readdir_ino(ROOT_INO).is_ok());
+    }
+
+    #[test]
+    fn detached_prefix_user_file_is_visible() {
+        // Prefix মিললেই লুকানো নয়: user এর বৈধ নাম বানানো,
+        // lookup আর তালিকা, সব চলবে। আসল detached backing
+        // তবু লুকানো থাকে (unlink test এ যাচাই আছে)।
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        for name in [".telestash-open-notes.txt", ".telestash-open-123-4"] {
+            let file = fs.create_ino(ROOT_INO, name, false, 0o644).unwrap();
+            fs.write_ino(file.ino, 0, b"mine").unwrap();
+            assert_eq!(fs.lookup_ino(ROOT_INO, name).unwrap().ino, file.ino);
+            assert_eq!(fs.read_ino(file.ino, 0, 4).unwrap(), b"mine");
+        }
+        let listed = fs.readdir_ino(ROOT_INO).unwrap();
+        assert_eq!(listed.len(), 2);
+        // Rename করেও ওই prefix নামে যাওয়া যাবে।
+        fs.rename_ino(
+            ROOT_INO,
+            ".telestash-open-notes.txt",
+            ROOT_INO,
+            ".telestash-open-renamed.txt",
+            true,
+        )
+        .unwrap();
+        assert!(fs
+            .lookup_ino(ROOT_INO, ".telestash-open-renamed.txt")
+            .is_ok());
+    }
+
+    #[test]
+    fn setattr_access_and_open_are_honest() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        // Default perm 644: পড়া/লেখা চলবে, exec নয়।
+        assert!(fs.access_ino(file.ino, AccessFlags::R_OK).is_ok());
+        assert!(fs.access_ino(file.ino, AccessFlags::W_OK).is_ok());
+        assert_eq!(
+            fs.access_ino(file.ino, AccessFlags::X_OK),
+            Err(Errno::EACCES)
+        );
+        // chmod 400 বসালে attr এ ফেরে, লেখা আটকায়।
+        let node = fs
+            .setattr_ino(
+                file.ino,
+                SetAttr {
+                    mode: Some(0o400),
+                    uid: None,
+                    gid: None,
+                    size: None,
+                    atime: None,
+                    mtime: Some(TimeOrNow::SpecificTime(
+                        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                    )),
+                    crtime: None,
+                    chgtime: None,
+                    bkuptime: None,
+                    flags: None,
+                },
+            )
+            .unwrap();
+        let attr = fs.attr_for(&node);
+        assert_eq!(attr.perm, 0o400);
+        assert_eq!(attr.mtime, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        assert_eq!(
+            fs.access_ino(file.ino, AccessFlags::W_OK),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            fs.check_open(file.ino, OpenFlags(libc::O_WRONLY))
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert!(fs.check_open(file.ino, OpenFlags(libc::O_RDONLY)).is_ok());
+        // বসানো যায় না এমন metadata চুপচাপ সফল নয়।
+        let unsupported = |change: SetAttr| fs.setattr_ino(file.ino, change).unwrap_err();
+        let base = || SetAttr {
+            mode: None,
+            uid: None,
+            gid: None,
+            size: None,
+            atime: None,
+            mtime: None,
+            crtime: None,
+            chgtime: None,
+            bkuptime: None,
+            flags: None,
+        };
+        let mut change = base();
+        change.bkuptime = Some(UNIX_EPOCH);
+        assert_eq!(unsupported(change), Errno::ENOTSUP);
+        let mut change = base();
+        change.mode = Some(0o4755);
+        assert_eq!(unsupported(change), Errno::ENOTSUP);
+        let mut change = base();
+        change.uid = Some(owner_ids().0.wrapping_add(1));
+        assert_eq!(unsupported(change), Errno::EPERM);
+        // নিজের uid/gid বসানো no-op হিসেবে চলবে।
+        let mut change = base();
+        change.uid = Some(owner_ids().0);
+        change.gid = Some(owner_ids().1);
+        assert!(fs.setattr_ino(file.ino, change).is_ok());
+    }
+
+    #[test]
+    fn session_metadata_survives_ino_change_and_write_updates_mtime() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        // Create mode সঙ্গে সঙ্গে কার্যকর।
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o640).unwrap();
+        assert_eq!(fs.attr_for(&file).perm, 0o640);
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs.setattr_ino(
+            file.ino,
+            SetAttr {
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                size: None,
+                atime: None,
+                mtime: Some(TimeOrNow::SpecificTime(old)),
+                crtime: None,
+                chgtime: None,
+                bkuptime: None,
+                flags: None,
+            },
+        )
+        .unwrap();
+        // Upload finalize এর পর index ino আলাদা: একই path এর
+        // নতুন ino তে metadata স্থানান্তর হবে।
+        let moved = fs.remember(
+            Node {
+                ino: 999,
+                kind: NodeKind::RegularFile,
+                size: 5,
+                name: "note.txt".to_string(),
+                modified_unix: 0,
+            },
+            "/note.txt",
+            true,
+        );
+        let attr = fs.attr_for(&moved);
+        assert_eq!(attr.perm, 0o600);
+        assert_eq!(attr.mtime, old);
+        // Edit এর পর পুরনো mtime থাকবে না।
+        fs.write_ino(999, 0, b"HELLO").unwrap();
+        assert!(fs.attr_for(&moved).mtime > old);
+        // chmod 400 file setattr truncate দিয়েও কাটা যাবে না।
+        fs.setattr_ino(
+            999,
+            SetAttr {
+                mode: Some(0o400),
+                uid: None,
+                gid: None,
+                size: None,
+                atime: None,
+                mtime: None,
+                crtime: None,
+                chgtime: None,
+                bkuptime: None,
+                flags: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs.setattr_ino(
+                999,
+                SetAttr {
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: Some(0),
+                    atime: None,
+                    mtime: None,
+                    crtime: None,
+                    chgtime: None,
+                    bkuptime: None,
+                    flags: None,
+                },
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+    }
+
+    #[test]
+    fn detached_fold_variant_and_dir_perm_are_enforced() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
+        // ſ fold হয়ে s: variant নামেও backing ধরা পড়বে।
+        let hidden = format!("/{DETACHED_PREFIX}{}-0", file.ino);
+        let variant = hidden.replace("telestash", "tele\u{17f}tash");
+        assert!(fs.is_tracked_detached(&variant));
+        // Folder perm 500: ভিতরে create আটকাবে।
+        let dir = fs.create_ino(ROOT_INO, "folder", true, 0o500).unwrap();
+        assert_eq!(fs.attr_for(&dir).perm, 0o500);
+        assert_eq!(
+            fs.create_ino(dir.ino, "x.txt", false, 0o644),
+            Err(VfsError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn fold_variant_unlink_detaches_and_create_does_not_inherit() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        // ſ দিয়ে বানানো file s দিয়ে unlink: backend folding
+        // এ একই file, খোলা handle detached হয়ে বাঁচবে।
+        let file = fs
+            .create_ino(ROOT_INO, "\u{17f}ecret.txt", false, 0o644)
+            .unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        fs.setattr_ino(
+            file.ino,
+            SetAttr {
+                mode: Some(0o400),
+                uid: None,
+                gid: None,
+                size: None,
+                atime: None,
+                mtime: Some(TimeOrNow::SpecificTime(
+                    UNIX_EPOCH + Duration::from_secs(1_600_000_000),
+                )),
+                crtime: None,
+                chgtime: None,
+                bkuptime: None,
+                flags: None,
+            },
+        )
+        .unwrap();
+        fs.remove_ino(ROOT_INO, "secret.txt", false).unwrap();
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"hello");
+        assert!(fs.readdir_ino(ROOT_INO).unwrap().is_empty());
+        // একই নামে নতুন file: পুরনো perm/mtime পাবে না।
+        let fresh = fs.create_ino(ROOT_INO, "secret.txt", false, 0o644).unwrap();
+        let attr = fs.attr_for(&fresh);
+        assert_eq!(attr.perm, 0o644);
+        assert_ne!(attr.mtime, UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+        fs.write_ino(fresh.ino, 0, b"new").unwrap();
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"hello");
     }
 
     #[test]

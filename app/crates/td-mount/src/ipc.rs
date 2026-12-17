@@ -223,6 +223,7 @@ fn error_code(err: VfsError) -> u8 {
         VfsError::DirectoryNotEmpty => 6,
         VfsError::ReadOnly => 7,
         VfsError::Io => 8,
+        VfsError::PermissionDenied => 9,
     }
 }
 
@@ -235,6 +236,7 @@ fn error_from_code(code: u8) -> VfsError {
         5 => VfsError::InvalidName,
         6 => VfsError::DirectoryNotEmpty,
         7 => VfsError::ReadOnly,
+        9 => VfsError::PermissionDenied,
         _ => VfsError::Io,
     }
 }
