@@ -1,36 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Tele Stash ছোট service।
-//!
-//! দায়িত্ব একটাই: drive টা Explorer এ সবসময় ধরে রাখা, খুব কম
-//! RAM এ। মূল app চললে named pipe IPC দিয়ে আসল file দেখায়,
-//! মূল app বন্ধ বা lock থাকলে ভিতরে একটাই "app বন্ধ আছে" লেখা
-//! file। UI, Telegram, encryption কিছুই এতে নেই, সব মূল app এ।
-//!
-//! কোন letter এ mount হবে আর drive চালু আছে কিনা, তার আসল
-//! জায়গা HKLM\SOFTWARE\TeleStash registry key (DriveLetter,
-//! DriveEnabled), app Settings থেকে ওখানেই লেখে। Service
-//! প্রতিবার start এ ওখান থেকে পড়ে, তাই letter বদল মানে
-//! service restart, binPath বদল নয়। Registry তে কিছু না
-//! থাকলে `--mount` এর মান, সেটাও না থাকলে T:। DriveEnabled
-//! 0 থাকলে service সঙ্গে সঙ্গে পরিষ্কারভাবে বন্ধ হয়ে যায়,
-//! যাতে Settings এ Remove drive করার পর reboot এ auto-start
-//! drive ফিরিয়ে না আনে।
-//!
-//! চালানো: `td-service [--mount T:]`। Installer এটাকে আসল
-//! Windows service হিসেবে বসায় (SCM dispatcher সহ, RUNNING
-//! report করে), যাতে `sc start` সঙ্গে সঙ্গে ফেরে আর installer
-//! আটকে না থাকে। হাতে চালালে console mode এ চলে, তখন
-//! DriveEnabled উপেক্ষা করা হয় (পরীক্ষার জন্য)।
-
-/// Drive letter এর কঠোর আকার: বাইরের ফাঁক trim করে ঠিক
-/// "X" বা "X:", একটা ASCII অক্ষর, তার বেশি কিছু নয়।
-/// Trim app/installer/settings সব জায়গায় একই, নইলে
-/// registry তে " X" থাকলে একেক জায়গায় একেক letter হতো
-/// (installer upgrade এ T বসিয়ে repair করে দিত)।
-/// "T::", "XY" trim এর পরও বাতিল। Registry পড়ার পথ আর
-/// test দুটোই এটা ব্যবহার করে, যাতে Windows ছাড়াও
-/// যাচাই হয়।
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_drive_letter(text: &str) -> Option<String> {
     let bytes = text.trim().as_bytes();
@@ -47,10 +16,21 @@ fn parse_drive_letter(text: &str) -> Option<String> {
     }
 }
 
-/// RegGetValueW ধরন পতাকা: REG_SZ আর REG_EXPAND_SZ দুটোই,
-/// নইলে expand ধরনের DriveLetter/DriveEnabled পড়াই হতো না
-/// আর service fallback letter এ mount করত। RRF_NOEXPAND না
-/// দিলে RegGetValueW নিজেই env var খুলে দেয়।
+/// The DriveEnabled registry value: the same accepted set as
+/// the app and the installer ("0"/"1"/"true"/"false",
+/// case-insensitive), so a hand-edited "FALSE" is off here
+/// too. Missing or unrecognized keeps the historical default
+/// of enabled; the installer repairs such values to "0" on
+/// install, and the app treats them as unknown.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_drive_enabled(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
+}
+
 #[cfg(any(windows, test))]
 const RRF_RT_REG_SZ: u32 = 0x0000_0002;
 #[cfg(any(windows, test))]
@@ -60,8 +40,6 @@ const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
 mod registry {
     use std::ffi::c_void;
 
-    // windows-sys এর Registry feature এই crate এ নেই, আর শুধু
-    // দুটো string পড়তে নতুন dependency নয়: advapi32 সরাসরি।
     #[link(name = "advapi32")]
     extern "system" {
         fn RegGetValueW(
@@ -116,8 +94,6 @@ mod registry {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// HKLM\SOFTWARE\TeleStash এর একটা string মান
-    /// (REG_SZ বা REG_EXPAND_SZ, env var খোলা)।
     pub fn read_string(value_name: &str) -> Option<String> {
         read_string_from(r"SOFTWARE\TeleStash", value_name)
     }
@@ -125,8 +101,6 @@ mod registry {
     fn read_string_from(subkey: &str, value_name: &str) -> Option<String> {
         let sub_key = wide(subkey);
         let value = wide(value_name);
-        // Owner SID লম্বা হতে পারে, DriveLetter ছোট: দুটোর
-        // জন্যই যথেষ্ট বড় buffer।
         let mut buf = [0u16; 256];
         let mut len = (buf.len() * 2) as u32;
         let status = unsafe {
@@ -153,26 +127,14 @@ mod registry {
         }
     }
 
-    /// Registry তে বসানো letter, যেমন "X"। অবৈধ মান হলে None,
-    /// caller fallback letter ব্যবহার করবে।
     pub fn drive_letter() -> Option<String> {
-        // read_string আগেই trim করে, তারপর কঠোর আকার যাচাই:
-        // "T::" জাতীয় মান fallback এ যাবে, T: হয়ে নয়।
         super::parse_drive_letter(&read_string("DriveLetter")?)
     }
 
-    /// Drive চালু আছে কিনা। মান না থাকলে চালু ধরা হয়
-    /// (পুরনো install এ key টাই ছিল না)।
     pub fn drive_enabled() -> bool {
-        match read_string("DriveEnabled").as_deref() {
-            Some("0") | Some("false") => false,
-            _ => true,
-        }
+        super::parse_drive_enabled(read_string("DriveEnabled").as_deref())
     }
 
-    /// মানটা registry তে আদৌ আছে কিনা, ধরন যাই হোক।
-    /// Owner pin এর ক্ষেত্রে "নেই" আর "আছে কিন্তু নষ্ট"
-    /// আলাদা: নষ্ট pin first-claim এ ফিরবে না।
     fn value_present(subkey: &str, value_name: &str) -> bool {
         let sub_key = wide(subkey);
         let value = wide(value_name);
@@ -189,9 +151,6 @@ mod registry {
             if status != 0 || key.is_null() {
                 return false;
             }
-            // Existence-only query তেও data_len pointer লাগে:
-            // দুটোই NULL হলে ERROR_INVALID_PARAMETER ফেরে,
-            // present-but-invalid pin ও "নেই" হয়ে যেত।
             let mut data_len: u32 = 0;
             let status = RegQueryValueExW(
                 key,
@@ -206,32 +165,16 @@ mod registry {
         }
     }
 
-    /// Drive owner pin এর অবস্থা (M2)। আলাদা key
-    /// HKLM\SOFTWARE\TeleStashService এ থাকে, যেখানে
-    /// সাধারণ user এর modify নেই (installer default ACL
-    /// রাখে): DriveLetter এর users-modify key তে রাখলে
-    /// যেকেউ owner বদলে drive দখল করতে পারত। Service
-    /// SYSTEM বলে লিখতে পারে, app/user শুধু পড়তে পারে।
-    /// Owner বদল admin এর কাজ: মান মুছে service restart।
-    /// মান আছে কিন্তু আকার মেলেনি/পড়া যায়নি (ভুল ধরন,
-    /// ফাঁকা, অতিরিক্ত লম্বা) হলে Invalid: সেটাকে "pin
-    /// নেই" ধরে first-claim খুললে নষ্ট pin ই দখলের পথ
-    /// হতো, তাই fail-closed।
     pub fn owner_pin() -> td_mount::ipc::OwnerPin {
         let raw = read_string_from(r"SOFTWARE\TeleStashService", "OwnerSid");
         let present = raw.is_some() || value_present(r"SOFTWARE\TeleStashService", "OwnerSid");
         td_mount::ipc::OwnerPin::from_stored(raw.as_deref(), present)
     }
 
-    /// প্রথম owner দাবি স্থায়ী করা। ব্যর্থ হলে false,
-    /// caller দাবি গ্রহণ করবে না (fail-closed)।
     pub fn write_owner_sid(sid: &str) -> bool {
         if td_mount::ipc::pipe_name_for_sid(sid).is_none() {
             return false;
         }
-        // আগেই বৈধ owner থাকলে বদলানো নয়: দাবি একবারই।
-        // নষ্ট pin থাকলেও ওপরে লেখা নয়: সেটা সারানো
-        // installer/admin এর কাজ, first-claim এর নয়।
         match owner_pin() {
             td_mount::ipc::OwnerPin::Pinned(existing) => return existing == sid,
             td_mount::ipc::OwnerPin::Invalid => return false,
@@ -286,11 +229,6 @@ mod win_service {
     };
 
     static STOP: AtomicBool = AtomicBool::new(false);
-    /// Windows shutdown থেকে stop এসেছে কিনা। Shutdown এ SCM
-    /// checkpoint/wait hint দিয়ে সময় বাড়ে না, Windows
-    /// অল্প কয়েক second পর process মেরে দেয়, তাই host
-    /// drop এর অপেক্ষাও সেখানে ছোট হতে হয়, নইলে মাঝপথে
-    /// kill হয়ে unmount আধা থাকে আর shutdown ও আটকায়।
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     static STATUS_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
@@ -309,9 +247,6 @@ mod win_service {
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
-            // Start pending অবস্থাতেও stop/shutdown নেওয়া হয়:
-            // mount আটকে থাকলে SCM যেন অন্তত stop পাঠাতে
-            // পারে, RUNNING হওয়ার অপেক্ষায় বসে না থাকে।
             dwControlsAccepted: if state == SERVICE_RUNNING || state == SERVICE_START_PENDING {
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
             } else {
@@ -352,29 +287,17 @@ mod win_service {
         let name = wide("TeleStashService");
         let handle = RegisterServiceCtrlHandlerW(name.as_ptr(), Some(control_handler));
         if handle.is_null() {
-            // Handler ছাড়া STOPPED report করা যায় না; চুপচাপ
-            // ফিরলে process exit code 0 নিয়ে শেষ হতো আর SCM
-            // ভাবত পরিষ্কার বন্ধ, recovery ও চলত না। Non-zero
-            // exit এ failureflag recovery restart চালায়।
             std::process::exit(1);
         }
         STATUS_HANDLE.store(handle as _, Ordering::SeqCst);
         report(SERVICE_START_PENDING);
-        // Settings এ drive সরানো থাকলে mount নয়, পরিষ্কার
-        // বন্ধ। Exit code 0, তাই recovery action ও চলবে না।
         if !super::registry::drive_enabled() {
             report(SERVICE_STOPPED);
             return;
         }
-        // Registry র letter ই আসল; binPath এর --mount শুধু
-        // registry খালি থাকলে fallback (upgrade এ installer
-        // binPath আবার T: লিখে দিলেও letter বদল টিকে থাকে)।
         let mount_point = super::registry::drive_letter()
             .or_else(|| MOUNT_POINT.get().cloned())
             .unwrap_or_else(|| "T:".to_string());
-        // Registry তে system drive এর letter বসানো থাকলে
-        // mount চেষ্টাই নয় (Users modify থাকা key থেকে কেউ C:
-        // বসিয়ে দিলেও আসল drive এর ওপর বসবে না)।
         let system_letter = std::env::var("SystemDrive")
             .ok()
             .and_then(|v| v.chars().next())
@@ -392,8 +315,6 @@ mod win_service {
         );
         match host {
             Ok(host) => {
-                // Mount চলার মাঝেই stop/shutdown এসে থাকলে
-                // RUNNING report নয়, সরাসরি বন্ধের পথে।
                 if STOP.load(Ordering::SeqCst) {
                     report(SERVICE_STOP_PENDING);
                 } else {
@@ -402,15 +323,6 @@ mod win_service {
                 while !STOP.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                // Host drop WinFsp dispatcher থামায়; app আটকে
-                // থাকলে IPC ডাকও আটকে থাকতে পারে, তখন drop
-                // অনির্দিষ্টকাল ঝুলত আর shutdown আটকে যেত।
-                // আলাদা thread এ drop, checkpoint দিয়ে অপেক্ষা,
-                // deadline পেরোলে নিজে exit। সাধারণ stop এ
-                // 20 second, কিন্তু Windows shutdown এ মাত্র
-                // 3 second: ওখানে Windows নিজেই অল্প সময়ে
-                // process মেরে দেয়, তার আগেই STOPPED report
-                // করে পরিষ্কার exit করতে হয়।
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     drop(host);
@@ -437,19 +349,10 @@ mod win_service {
                 }
                 report(SERVICE_STOPPED);
             }
-            // Mount ব্যর্থ হলে exit code শূন্য নয়। Installer
-            // failureflag বসায়, তাই SCM recovery restart চালায়
-            // (letter ফাঁকা হলেই drive নিজে ফিরে আসে)।
             Err(_) => report_exit(SERVICE_STOPPED, 1),
         }
     }
 
-    /// SCM এর অধীনে চললে Ok(true)। Console থেকে হাতে
-    /// চালালে dispatcher ব্যর্থ হয় (1063), তখন Ok(false),
-    /// caller console mode এ mount করে। অন্য dispatcher
-    /// error Err: সেটাকে সাফল্য বলে exit 0 করলে SCM ভাবত
-    /// পরিষ্কার বন্ধ, recovery ও চলত না, drive চুপচাপ
-    /// হারাত।
     pub fn run_as_service(mount_point: &str) -> Result<bool, u32> {
         let _ = MOUNT_POINT.set(mount_point.to_string());
         unsafe {
@@ -486,52 +389,42 @@ fn main() {
             "--mount" => match args.next() {
                 Some(value) => mount_arg = Some(value),
                 None => {
-                    eprintln!("td-service: --mount এর পরে drive letter লাগবে, যেমন T:");
+                    eprintln!("td-service: --mount requires a drive letter, e.g. T:");
                     std::process::exit(2);
                 }
             },
             "--help" | "-h" => {
                 println!("td-service [--mount T:]");
-                println!("Tele Stash drive ধরে রাখে। Letter HKLM\\SOFTWARE\\TeleStash এর DriveLetter থেকে আসে, --mount শুধু fallback।");
+                println!("Keeps the Tele Stash drive mounted. The letter comes from DriveLetter in HKLM\\SOFTWARE\\TeleStash; --mount is only a fallback.");
                 return;
             }
             other => {
-                eprintln!("td-service: অজানা option {other}");
+                eprintln!("td-service: unknown option {other}");
                 std::process::exit(2);
             }
         }
     }
 
-    // Drive letter আকার যাচাই, ভুল মান WinFsp এ যাবে না।
-    // --mount ও একই নিয়ম: A/B/C কখনো নয়, registry পথের মতোই।
     let fallback = match &mount_arg {
         Some(value) => match parse_drive_letter(value) {
             Some(letter) => letter,
             None => {
-                eprintln!(
-                    "td-service: mount point হতে হবে D: থেকে Z: এর একটা drive letter, যেমন T:"
-                );
+                eprintln!("td-service: mount point must be a drive letter from D: to Z:, e.g. T:");
                 std::process::exit(2);
             }
         },
         None => "T:".to_string(),
     };
 
-    // আসল Windows service: SCM কে RUNNING report না করলে
-    // `sc start` ১-২ মিনিট আটকে থাকে, installer ও সেই সাথে
-    // আটকে যায়। Dispatcher সফল হলে এখানেই শেষ।
     match win_service::run_as_service(&fallback) {
         Ok(true) => return,
         Ok(false) => {}
         Err(error) => {
-            eprintln!("td-service: service dispatcher ব্যর্থ (error {error})");
+            eprintln!("td-service: service dispatcher failed (error {error})");
             std::process::exit(1);
         }
     }
 
-    // Console mode (হাতে চালানো, পরীক্ষা)। --mount স্পষ্ট
-    // দিলে সেটাই, নইলে registry র letter, DriveEnabled
-    // এখানে উপেক্ষা করা হয়।
     let mount_point = if mount_arg.is_some() {
         fallback
     } else {
@@ -547,13 +440,13 @@ fn main() {
         Ok(host) => host,
         Err(err) => {
             eprintln!(
-                "td-service: {mount_point} mount করা গেল না ({err:?})। \
-                 WinFsp install আছে কিনা আর drive letter ফাঁকা কিনা দেখুন।"
+                "td-service: could not mount {mount_point} ({err:?}). \
+                 Check that WinFsp is installed and the drive letter is free."
             );
             std::process::exit(1);
         }
     };
-    println!("td-service: {mount_point} mount হয়েছে, Tele Stash ধরে রাখা আছে");
+    println!("td-service: {mount_point} mounted, holding the Tele Stash drive");
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }
@@ -566,7 +459,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_drive_letter, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+    use super::{parse_drive_enabled, parse_drive_letter, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
 
     #[test]
     fn drive_letter_exact_shape_only() {
@@ -574,8 +467,6 @@ mod tests {
         assert_eq!(parse_drive_letter("t:").as_deref(), Some("T:"));
         assert_eq!(parse_drive_letter("C"), None);
         assert_eq!(parse_drive_letter("c:"), None);
-        // Registry trim সব জায়গায় একই: app/installer এর
-        // মতো বাইরের ফাঁক চলবে, ভিতরের আকার কঠোর।
         assert_eq!(parse_drive_letter(" T ").as_deref(), Some("T:"));
         for bad in ["T::", "XY", "T:\\", "T :", "7", "7:", "", "  ", ":", "é"] {
             assert_eq!(parse_drive_letter(bad), None, "{bad:?}");
@@ -583,9 +474,20 @@ mod tests {
     }
 
     #[test]
+    fn drive_enabled_parsing_matches_app_and_installer() {
+        for on in ["1", "true", "TRUE", "True", " true "] {
+            assert!(parse_drive_enabled(Some(on)), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "False", " false "] {
+            assert!(!parse_drive_enabled(Some(off)), "{off:?}");
+        }
+        // Missing/unrecognized keeps the enabled default.
+        assert!(parse_drive_enabled(None));
+        assert!(parse_drive_enabled(Some("yes")));
+    }
+
+    #[test]
     fn registry_read_accepts_expand_sz() {
-        // RegGetValueW কে দুই ধরনই বলা হয়, একটা বাদ গেলে
-        // ওই ধরনের মান পড়া ব্যর্থ হয়ে fallback চলত।
         assert_eq!(RRF_RT_REG_SZ, 0x2);
         assert_eq!(RRF_RT_REG_EXPAND_SZ, 0x4);
     }
