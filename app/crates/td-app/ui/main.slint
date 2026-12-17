@@ -1715,6 +1715,7 @@ component VersionsPage inherits VerticalLayout {
 
 component LockPage inherits VerticalLayout {
     in property <string> status-text: "";
+    in property <bool> anchor-repair: false;
     in-out property <string> input-text;
     callback navigate(string);
     callback submit(string, string);
@@ -1758,6 +1759,18 @@ component LockPage inherits VerticalLayout {
             PrimaryButton {
                 label: "Unlock";
                 clicked => { root.submit("unlock", root.input-text); }
+            }
+            if root.anchor-repair: VerticalLayout {
+                spacing: 8px;
+                MutedText {
+                    text: "A local safety record on this PC is damaged, so unlocking is paused. If you trust this channel and this is your current passphrase, repair accepts the channel as it is now and rewrites that record.";
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                PrimaryButton {
+                    label: "Repair and unlock";
+                    clicked => { root.submit("repair-anchor", root.input-text); }
+                }
             }
             if root.status-text != "": MutedText {
                 text: root.status-text;
@@ -2073,6 +2086,7 @@ export component MainWindow inherits Window {
     in property <[string]> devices;
     in property <string> device-detail: "No device selected";
     in property <bool> journal-gap: false;
+    in property <bool> anchor-repair: false;
     in property <bool> device-read-only: false;
     in property <bool> device-paused: false;
     in property <string> device-total-up: "0 B";
@@ -2234,6 +2248,7 @@ export component MainWindow inherits Window {
     }
     if root.page == "lock": LockPage {
         status-text: root.status-text;
+        anchor-repair: root.anchor-repair;
         input-text <=> root.lock-input;
         navigate(p) => { root.page = p; }
         submit(kind, value) => { root.submit(kind, value); }
