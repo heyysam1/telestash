@@ -209,7 +209,7 @@ impl Client {
             folder,
             name: name.to_string(),
             manifest,
-            wrapped_file_key: wrap_file_key(&self.dmk, &file_key),
+            wrapped_file_key: wrap_file_key(&self.dmk, &file_key).expect("wrap file key"),
             revision: 1,
             trashed: false,
             trashed_unix: None,
