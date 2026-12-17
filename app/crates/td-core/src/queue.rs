@@ -203,9 +203,18 @@ impl UploadQueue {
     }
 
     /// একটা part উঠে গেছে। সব part শেষ হলে job Done।
+    /// শুধু Active আর Paused job এর part নেওয়া হয়: Paused
+    /// মানে pause চাপার আগেই পাঠানো part টা ফিরে এসেছে,
+    /// তার হিসাব হারালে আবার উঠত। Queued, WaitingRetry,
+    /// Failed, Done, Cancelled অবস্থায় কোনো part ওড়ার কথা
+    /// নয়, তাই পুরনো/ভুল commit এসে Failed job কে Done
+    /// করে দিতে পারবে না।
     pub fn mark_part_done(&mut self, id: u64, part: u32) -> bool {
         match self.job_mut(id) {
-            Some(job) if part < job.parts_total && !job.is_finished() => {
+            Some(job)
+                if part < job.parts_total
+                    && matches!(job.state, JobState::Active | JobState::Paused) =>
+            {
                 job.parts_done.insert(part);
                 if job.parts_done.len() as u32 >= job.parts_total {
                     job.state = JobState::Done;
@@ -621,6 +630,58 @@ mod tests {
     }
 
     #[test]
+    fn mark_part_done_only_accepts_active_or_paused_jobs() {
+        // Queued: কোনো part ওড়েনি, নেওয়া হবে না।
+        let mut queue = UploadQueue::new();
+        let queued = queue.enqueue([1; 16], "q.bin".into(), 10, 1, 0);
+        assert!(!queue.mark_part_done(queued, 0));
+        assert_eq!(queue.job(queued).unwrap().state, JobState::Queued);
+        assert!(queue.job(queued).unwrap().parts_done.is_empty());
+
+        // WaitingRetry: fail এর পর পুরনো commit এলেও নয়।
+        let waiting = queue.enqueue([2; 16], "w.bin".into(), 10, 1, 0);
+        assert!(queue.mark_active(waiting));
+        assert!(queue.mark_failed(waiting, 0, "fail".into()));
+        assert_eq!(queue.job(waiting).unwrap().state, JobState::WaitingRetry);
+        assert!(!queue.mark_part_done(waiting, 0));
+        assert_eq!(queue.job(waiting).unwrap().state, JobState::WaitingRetry);
+        assert!(queue.job(waiting).unwrap().parts_done.is_empty());
+
+        // Failed: শেষ part এলেও Done হয়ে যাবে না।
+        let failed = queue.enqueue([3; 16], "f.bin".into(), 10, 1, 0);
+        assert!(queue.mark_active(failed));
+        for i in 0..=MAX_AUTO_RETRIES {
+            assert!(queue.mark_failed(failed, i as i64 * 10_000, "fail".into()));
+            if queue.job(failed).unwrap().state == JobState::WaitingRetry {
+                assert!(queue.mark_active(failed));
+            }
+        }
+        assert_eq!(queue.job(failed).unwrap().state, JobState::Failed);
+        assert!(!queue.mark_part_done(failed, 0));
+        assert_eq!(queue.job(failed).unwrap().state, JobState::Failed);
+        assert!(queue.job(failed).unwrap().parts_done.is_empty());
+
+        // Cancelled আর Done: আগের মতোই বাতিল।
+        let cancelled = queue.enqueue([4; 16], "c.bin".into(), 10, 1, 0);
+        assert!(queue.cancel_job(cancelled));
+        assert!(!queue.mark_part_done(cancelled, 0));
+        assert_eq!(queue.job(cancelled).unwrap().state, JobState::Cancelled);
+        let done = queue.enqueue([5; 16], "d.bin".into(), 10, 1, 0);
+        assert!(queue.mark_active(done));
+        assert!(queue.mark_part_done(done, 0));
+        assert_eq!(queue.job(done).unwrap().state, JobState::Done);
+        assert!(!queue.mark_part_done(done, 0));
+
+        // Paused: pause এর আগে পাঠানো part ফিরলে হিসাব
+        // বসে, শেষ part হলে Done।
+        let paused = queue.enqueue([6; 16], "p.bin".into(), 10, 1, 0);
+        assert!(queue.mark_active(paused));
+        assert!(queue.pause_job(paused));
+        assert!(queue.mark_part_done(paused, 0));
+        assert_eq!(queue.job(paused).unwrap().state, JobState::Done);
+    }
+
+    #[test]
     fn pause_resume_and_global_and_metered_pause() {
         let (mut queue, a, _) = queue_with_two();
         assert!(queue.pause_job(a));
@@ -659,9 +720,13 @@ mod tests {
         assert_eq!(queue.job(a).unwrap().state, JobState::Failed);
         assert_eq!(queue.next_ready(now), None);
 
-        // হাতে retry: উঠে যাওয়া part মনে থাকে।
-        queue.mark_part_done(a, 0);
+        // হাতে retry: উঠে যাওয়া part মনে থাকে। Failed
+        // অবস্থায় part নেওয়া হয় না, retry র পর Active
+        // হয়ে তবেই বসে।
+        assert!(!queue.mark_part_done(a, 0));
         assert!(queue.retry_job(a));
+        assert!(queue.mark_active(a));
+        assert!(queue.mark_part_done(a, 0));
         assert_eq!(queue.job(a).unwrap().attempts, 0);
         assert_eq!(queue.job(a).unwrap().next_part(), Some(1));
     }
