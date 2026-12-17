@@ -470,9 +470,12 @@ end;
 function WinFspMissing: Boolean;
 begin
   { WinFsp installs under Program Files (x86) even for the
-    x64 build; {commonpf} in 64-bit mode is Program Files,
-    so checking only there always reported missing and
-    re-ran the MSI on every install. Check both. }
+    x64 build; the commonpf constant in 64-bit mode is
+    Program Files, so checking only there always reported
+    missing and re-ran the MSI on every install. Check
+    both. (No brace constants inside brace comments: the
+    first closing brace ends the comment and the rest of
+    the line is parsed as code.) }
   Result := not (FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
     FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')));
 end;
