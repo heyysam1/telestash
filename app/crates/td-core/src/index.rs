@@ -300,10 +300,15 @@ impl DriveIndex {
     }
 
     /// Tombstone: file trash এ যাবে, part মোছা হবে না।
+    /// শুধু local হিসাবের জন্য (test/version): আসল বদল journal
+    /// record দিয়েই হয়, নইলে revision দুবার বাড়ত।
     pub fn trash_file(&mut self, id: &FileId, now_unix: i64) -> bool {
         match self.files.get_mut(id) {
             Some(file)
-                if !file.trashed && !self.purging.contains(id) && !self.purged.contains(id) =>
+                if !file.trashed
+                    && file.revision < MAX_REVISION
+                    && !self.purging.contains(id)
+                    && !self.purged.contains(id) =>
             {
                 file.trashed = true;
                 file.trashed_unix = Some(now_unix);
@@ -317,7 +322,10 @@ impl DriveIndex {
     pub fn restore_file(&mut self, id: &FileId) -> bool {
         match self.files.get_mut(id) {
             Some(file)
-                if file.trashed && !self.purging.contains(id) && !self.purged.contains(id) =>
+                if file.trashed
+                    && file.revision < MAX_REVISION
+                    && !self.purging.contains(id)
+                    && !self.purged.contains(id) =>
             {
                 file.trashed = false;
                 file.trashed_unix = None;
@@ -1006,6 +1014,17 @@ pub struct ReplayReport {
     pub gaps: Vec<Conflict>,
 }
 
+/// `apply_journal` এর ফলাফল স্পষ্ট আকারে: gap সহ প্রয়োগ
+/// হয়েছে কিনা `Err` দেখে অনুমান করতে হবে না।
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    Applied,
+    /// Record প্রয়োগ হয়েছে, কিন্তু মাঝের record পাওয়া যায়নি।
+    AppliedWithGap(Conflict),
+    /// Record প্রয়োগ হয়নি।
+    Rejected(Conflict),
+}
+
 impl DriveIndex {
     fn is_descendant(&self, folder: &FolderId, maybe_ancestor: &FolderId) -> bool {
         let mut current = Some(*folder);
@@ -1025,7 +1044,16 @@ impl DriveIndex {
 
     /// একটা journal record প্রয়োগ করা। Conflict হলে index বদলায়
     /// না (SequenceGap ছাড়া, ওটা শুধু সতর্কতা) আর Conflict ফেরে।
+    /// Gap সহ প্রয়োগকে `Err` ভেবে `?` দিয়ে ফেলে দেওয়ার ফাঁদ
+    /// এড়াতে নতুন caller `apply_journal_outcome` ব্যবহার করবে।
     pub fn apply_journal(&mut self, env: &JournalEnvelope) -> std::result::Result<(), Conflict> {
+        match self.apply_journal_outcome(env) {
+            ApplyOutcome::Applied => Ok(()),
+            ApplyOutcome::AppliedWithGap(c) | ApplyOutcome::Rejected(c) => Err(c),
+        }
+    }
+
+    pub fn apply_journal_outcome(&mut self, env: &JournalEnvelope) -> ApplyOutcome {
         let seq = env.sequence;
         let conflict = |kind: ConflictKind| Conflict {
             sequence: seq,
@@ -1038,13 +1066,13 @@ impl DriveIndex {
             // একই record বারবার প্রয়োগ হতো। ঊর্ধ্বসীমার বাইরের
             // counter/lamport ভুয়া: seen/watermark বিষিয়ে পরের
             // local record এর পরিচয়ই আটকে দিত।
-            return Err(conflict(ConflictKind::InvalidRecord));
+            return ApplyOutcome::Rejected(conflict(ConflictKind::InvalidRecord));
         }
         // Dedup শুধু (device_id, counter) পরিচয়ে। অন্য device
         // এর একই counter আলাদা record, revoke সহ কোনোটাই
         // হারাবে না (H1)।
         if self.journal_applied(&env.device_id, seq) {
-            return Err(conflict(ConflictKind::DuplicateSequence));
+            return ApplyOutcome::Rejected(conflict(ConflictKind::DuplicateSequence));
         }
         // Gap শুধু সত্যিই না-দেখা counter এর জন্য। আগের
         // record conflict হয়ে থাকলে সেটা seen, প্রয়োগ হয়নি
@@ -1083,8 +1111,8 @@ impl DriveIndex {
             Ok(()) => {
                 self.journal_mark_applied(&env.device_id, seq);
                 match gap {
-                    Some(gap) => Err(gap),
-                    None => Ok(()),
+                    Some(gap) => ApplyOutcome::AppliedWithGap(gap),
+                    None => ApplyOutcome::Applied,
                 }
             }
             Err(mut conflict) => {
@@ -1096,7 +1124,7 @@ impl DriveIndex {
                         conflict.also_gap = Some((expected, got));
                     }
                 }
-                Err(conflict)
+                ApplyOutcome::Rejected(conflict)
             }
         }
     }
@@ -1110,16 +1138,20 @@ impl DriveIndex {
         exclude_file: Option<&FileId>,
         exclude_folder: Option<&FolderId>,
     ) -> bool {
+        // চাবি একবারই: আগে প্রতিটা candidate এর জন্য দুই পক্ষের
+        // normalization আবার হতো, বড় folder এ replay ধীর হতো।
+        // Folder মিললেই শুধু candidate এর চাবি বানানো হয়।
+        let key = name_key(name);
         self.files.values().any(|f| {
             !f.trashed
                 && &f.folder == folder
                 && Some(&f.id) != exclude_file
-                && names_collide(&f.name, name)
+                && name_key(&f.name) == key
         }) || self.folders.values().any(|f| {
             !f.trashed
                 && f.parent.as_ref() == Some(folder)
                 && Some(&f.id) != exclude_folder
-                && names_collide(&f.name, name)
+                && name_key(&f.name) == key
         })
     }
 
@@ -1135,14 +1167,16 @@ impl DriveIndex {
         if !self.name_taken(&ROOT_FOLDER_ID, &base, None, None) {
             return base;
         }
-        let mut attempt = 2u32;
-        loop {
+        // প্রতিটা candidate আলাদা নাম, জীবন্ত entry এর সংখ্যার
+        // বেশি চেষ্টা লাগতেই পারে না: bound টা সেই হিসাবেই।
+        let limit = self.files.len() + self.folders.len() + 2;
+        for attempt in 2..=limit + 2 {
             let candidate = format!("{base} ({attempt})");
             if !self.name_taken(&ROOT_FOLDER_ID, &candidate, None, None) {
                 return candidate;
             }
-            attempt += 1;
         }
+        format!("{base} ({})", short_hex(id))
     }
 
     /// Entry র নিজের গঠন যাচাই, চারপাশের অবস্থা (folder আছে
@@ -1547,9 +1581,10 @@ impl DriveIndex {
                 // আলাদা manifest মানেই দুটো file, conflict।
                 match self.files.get(&entry.id) {
                     Some(existing)
-                        if entry.revision <= existing.revision
+                        if (entry.revision < existing.revision
                             && entry.manifest == existing.manifest
-                            && entry.wrapped_file_key == existing.wrapped_file_key =>
+                            && entry.wrapped_file_key == existing.wrapped_file_key)
+                            || existing == entry.as_ref() =>
                     {
                         return Ok(());
                     }
@@ -1869,13 +1904,13 @@ impl DriveIndex {
         }
     }
 
-    /// অনেক record একসাথে replay: timestamp/device/counter ক্রমে সাজিয়ে, প্রতিটা
-    /// প্রয়োগের চেষ্টা, conflict গুলো জমা করে ফেরত। একটা conflict
-    /// বাকিগুলো আটকায় না, কিন্তু কোনোটাই চুপচাপ হারায় না।
+    /// অনেক record একসাথে replay: lamport/timestamp/device/counter
+    /// ক্রমে সাজিয়ে (`journal_order`), প্রতিটা প্রয়োগের চেষ্টা,
+    /// conflict গুলো জমা করে ফেরত। একটা conflict বাকিগুলো
+    /// আটকায় না, কিন্তু কোনোটাই চুপচাপ হারায় না।
     pub fn replay_journal(&mut self, mut records: Vec<JournalEnvelope>) -> ReplayReport {
-        // ক্রম: timestamp, তারপর device, তারপর ওই device এর
-        // counter। শুধু counter দিয়ে সাজালে দুই device এর
-        // record গুলিয়ে যেত (H1)।
+        // ক্রম journal_order এর: lamport আগে (causal ক্রম),
+        // তারপর timestamp, device, counter।
         records.sort_by(journal_order);
         let mut report = ReplayReport::default();
         // একই batch এ হুবহু একই record আবার এলে (duplicate
@@ -1883,11 +1918,13 @@ impl DriveIndex {
         // এলে conflict দেখানো হয়, দ্বিতীয়টা প্রয়োগ হয় না,
         // কিন্তু engine device record গুলো আলাদাভাবে পড়ে বলে
         // revoke হারায় না।
-        let mut seen_in_batch: BTreeMap<(DeviceId, u64), JournalEnvelope> = BTreeMap::new();
-        for env in &records {
+        // Clone নয়, records এর index: বড় batch এ পুরো envelope
+        // দ্বিতীয়বার memory তে থাকত।
+        let mut seen_in_batch: BTreeMap<(DeviceId, u64), usize> = BTreeMap::new();
+        for (position, env) in records.iter().enumerate() {
             let identity = (env.device_id, env.sequence);
             match seen_in_batch.get(&identity) {
-                Some(prev) if prev == env => continue,
+                Some(&prev) if &records[prev] == env => continue,
                 Some(_) => {
                     report.conflicts.push(Conflict {
                         sequence: env.sequence,
@@ -1898,17 +1935,16 @@ impl DriveIndex {
                     continue;
                 }
                 None => {
-                    seen_in_batch.insert(identity, env.clone());
+                    seen_in_batch.insert(identity, position);
                 }
             }
-            match self.apply_journal(env) {
-                Ok(()) => report.applied += 1,
-                Err(c) => {
-                    if matches!(c.kind, ConflictKind::SequenceGap { .. })
-                        && self.journal_applied(&env.device_id, env.sequence)
-                    {
-                        report.applied += 1;
-                    }
+            match self.apply_journal_outcome(env) {
+                ApplyOutcome::Applied => report.applied += 1,
+                ApplyOutcome::AppliedWithGap(c) => {
+                    report.applied += 1;
+                    report.gaps.push(c);
+                }
+                ApplyOutcome::Rejected(c) => {
                     if let Some((expected, got)) = c.also_gap {
                         report.gaps.push(Conflict {
                             sequence: env.sequence,
@@ -1917,11 +1953,7 @@ impl DriveIndex {
                             also_gap: None,
                         });
                     }
-                    if matches!(c.kind, ConflictKind::SequenceGap { .. }) {
-                        report.gaps.push(c);
-                    } else {
-                        report.conflicts.push(c);
-                    }
+                    report.conflicts.push(c);
                 }
             }
         }
@@ -2407,6 +2439,17 @@ pub fn make_snapshot_with_checkpoint(
     descriptor: &[u8],
     checkpoint: &[u8],
 ) -> (SnapshotMeta, Vec<u8>) {
+    // Writer নিজের reader এর নিয়মেই লিখবে: sequence 0 বা
+    // সীমার বাইরে, আর প্রথম snapshot এ অশূন্য previous_hash
+    // থাকলে reader পুরো snapshot বাতিল করত, অথচ caller
+    // সফল ভেবে post করে দিত। মান সীমায় বেঁধে দেওয়া হয়,
+    // meta তেও সেই মানই ফেরে যাতে caller টের পায়।
+    let sequence = sequence.clamp(1, MAX_JOURNAL_SEQUENCE);
+    let previous_hash = if sequence == 1 {
+        [0u8; 32]
+    } else {
+        previous_hash
+    };
     let mut plain = Writer::new();
     plain.varint(index.folders.len() as u64);
     for folder in index.folders.values() {
@@ -2462,7 +2505,7 @@ pub fn make_snapshot_with_checkpoint(
     header.u8(6);
     header.fixed(&drive_id);
     header.varint(sequence);
-    header.varint(index.last_journal_sequence);
+    header.varint(index.last_journal_sequence.min(MAX_JOURNAL_SEQUENCE));
     header.i64(created_unix);
     header.fixed(&previous_hash);
     // Cap এর বড় descriptor লিখলে নিজের reader ই snapshot
@@ -2647,7 +2690,11 @@ pub fn read_snapshot(
         return Err(Error::SnapshotCorrupt);
     }
     match index.folders.get(&ROOT_FOLDER_ID) {
-        Some(root) if root.parent.is_none() && !root.trashed => {}
+        Some(root)
+            if root.parent.is_none()
+                && !root.trashed
+                && root.trashed_unix.is_none()
+                && root.revision == 0 => {}
         _ => return Err(Error::SnapshotCorrupt),
     }
     for folder in index.folders.values() {
@@ -2678,6 +2725,17 @@ pub fn read_snapshot(
     let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
     for folder in index.folders.values() {
         if folder.revision > MAX_REVISION {
+            return Err(Error::SnapshotCorrupt);
+        }
+        // Journal জীবন্ত সন্তানসহ folder trash করে না, জীবন্ত
+        // folder trashed parent এর ভিতরেও ঢোকে না: snapshot এ
+        // ওই অবস্থা থাকলে সেটা journal পথে তৈরি হয়নি।
+        if !folder.trashed
+            && folder
+                .parent
+                .and_then(|parent| index.folders.get(&parent))
+                .is_some_and(|parent| parent.trashed)
+        {
             return Err(Error::SnapshotCorrupt);
         }
         if index.files.contains_key(&folder.id) {
@@ -2716,11 +2774,27 @@ pub fn read_snapshot(
         {
             return Err(Error::SnapshotCorrupt);
         }
+        if !file.trashed
+            && index
+                .folders
+                .get(&file.folder)
+                .is_some_and(|folder| folder.trashed)
+        {
+            return Err(Error::SnapshotCorrupt);
+        }
         if !file.trashed && !live_names.insert((file.folder, name_key(&file.name))) {
             return Err(Error::SnapshotCorrupt);
         }
     }
-    if index.purging.iter().any(|id| index.purged.contains(id))
+    // Purging id এর entry না থাকা বৈধ: engine purge শুরু হলে
+    // entry তালিকা থেকে সরিয়ে দেয়, id টা pending হিসেবে
+    // থাকে আর checkpoint এ base_revision থাকে। জীবন্ত file
+    // purging হওয়া বৈধ নয়।
+    if index
+        .purging
+        .iter()
+        .any(|id| index.files.get(id).is_some_and(|file| !file.trashed))
+        || index.purging.iter().any(|id| index.purged.contains(id))
         || index.purged.iter().any(|id| index.files.contains_key(id))
         || index.purged.iter().any(|id| index.folders.contains_key(id))
         || index
@@ -2814,6 +2888,15 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     // descriptor এর নিজের drive_id মিলিয়ে তবেই candidate
     // নেবে। আসল যাচাই unlock এ MAC দিয়েই হয়।
     Some((drive_id, descriptor))
+}
+
+/// নির্দিষ্ট drive এর snapshot header থেকেই descriptor নেওয়া:
+/// header এর drive_id প্রত্যাশিতটার সাথে না মিললে candidate
+/// নয়। Header তবু unauthenticated, আসল যাচাই descriptor এর
+/// নিজের MAC দিয়েই unlock এ হয়।
+pub fn extract_snapshot_descriptor_for(blob: &[u8], expected: &DriveId) -> Option<Vec<u8>> {
+    let (drive_id, descriptor) = extract_snapshot_descriptor(blob)?;
+    (drive_id == *expected).then_some(descriptor)
 }
 
 /// অনেক snapshot প্রজন্ম থেকে সবচেয়ে নতুন বৈধটা বেছে নেওয়া। নতুনটা
@@ -2957,9 +3040,34 @@ impl PartCaption {
     }
 }
 
+fn caption_fields_ok(caption: &PartCaption, check_name: bool) -> bool {
+    caption.revision != 0
+        && caption.revision <= MAX_REVISION
+        && (caption.trashed || caption.trashed_unix.is_none())
+        && caption.part_count != 0
+        && caption.part_count as u64 <= MAX_PARTS
+        && caption.part.index < caption.part_count
+        && caption.part.chunk_count != 0
+        && caption.chunk_size != 0
+        && caption.chunk_size <= 64 * 1024 * 1024
+        && caption.part_size != 0
+        && caption.wrapped_file_key.1.len() == 48
+        // নামের যাচাই শুধু writer এ: পুরনো caption এ অবৈধ নাম
+        // থাকলে rebuild নাম বদলে file ফেরায়, বাতিল করে না।
+        && (!check_name
+            || caption.name.as_deref().is_none_or(|name| {
+                name.len() > MAX_CAPTION_NAME_BYTES || validate_name(name).is_ok()
+            }))
+}
+
 /// Caption লেখা বানানো। নাম MAX_CAPTION_NAME_BYTES এর বেশি হলে নাম
 /// বাদ দিয়ে বানানো হয়। তবু 1024 পেরোলে error, চুপচাপ কাটা নয়।
+/// Reader যে গঠন বাতিল করে writer সেটা লিখবেই না: নইলে part
+/// upload হয়ে যেত, recovery তে caption পড়াই যেত না।
 pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
+    if !caption_fields_ok(caption, true) {
+        return Err(Error::Malformed("caption fields out of range"));
+    }
     let mut plain = Writer::new();
     plain.u8(1);
     plain.fixed(&caption.drive_id);
@@ -3047,19 +3155,7 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
     // বানাতে গিয়ে memory ভরত, index সীমার বাইরে হলে manifest
     // গুলিয়ে যেত। Caption DMK দিয়ে বাঁধা, তবু নষ্ট data তে
     // app আটকাবে না।
-    if (!trashed && trashed_unix.is_some())
-        || part_count == 0
-        || part_count as u64 > MAX_PARTS
-        || part.index >= part_count
-        || part.chunk_count == 0
-        || chunk_size == 0
-        || chunk_size > 64 * 1024 * 1024
-        || part_size == 0
-        || key_ct.len() != 48
-    {
-        return Err(Error::Malformed("caption fields out of range"));
-    }
-    Ok(PartCaption {
+    let caption = PartCaption {
         drive_id,
         file_id,
         folder_id,
@@ -3075,7 +3171,11 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
         plaintext_blake3,
         part,
         part_count,
-    })
+    };
+    if !caption_fields_ok(&caption, false) {
+        return Err(Error::Malformed("caption fields out of range"));
+    }
+    Ok(caption)
 }
 
 // ---------------------------------------------------------------------
@@ -4969,5 +5069,118 @@ mod tests {
         }
         assert!(base64url_decode("a").is_err());
         assert!(base64url_decode("a+b/").is_err());
+    }
+
+    #[test]
+    fn snapshot_validation_purging_state_live_in_trashed_and_bad_root() {
+        let dmk = MasterKey::generate();
+        // Purging id এর entry নেই: engine এর pending-purge
+        // অবস্থা, roundtrip চলবে। জীবন্ত file purging হলে নষ্ট।
+        let mut index = DriveIndex::new();
+        index.purging.insert([9u8; 16]);
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().index, index);
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        index.purging.insert(file.id);
+        index.files.insert(file.id, file);
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        assert!(matches!(
+            read_snapshot(&blob, &dmk, None),
+            Err(Error::SnapshotCorrupt)
+        ));
+        // জীবন্ত file trashed folder এ।
+        let mut index = DriveIndex::new();
+        let mut folder = test_folder(2, "Photos");
+        folder.trashed = true;
+        folder.trashed_unix = Some(10);
+        index.folders.insert(folder.id, folder);
+        let file = test_file(1, [2u8; 16], "a.jpg", 1);
+        index.files.insert(file.id, file);
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        assert!(matches!(
+            read_snapshot(&blob, &dmk, None),
+            Err(Error::SnapshotCorrupt)
+        ));
+        // Root revision শূন্য নয়।
+        let mut index = DriveIndex::new();
+        index.folders.get_mut(&ROOT_FOLDER_ID).unwrap().revision = 1;
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        assert!(matches!(
+            read_snapshot(&blob, &dmk, None),
+            Err(Error::SnapshotCorrupt)
+        ));
+    }
+
+    #[test]
+    fn snapshot_writer_never_writes_what_reader_rejects() {
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 0, [7u8; 32], 0, b"d");
+        assert_eq!(meta.sequence, 1);
+        assert_eq!(meta.previous_hash, [0u8; 32]);
+        assert!(read_snapshot(&blob, &dmk, None).is_ok());
+        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, u64::MAX, [7u8; 32], 0, b"d");
+        assert_eq!(meta.sequence, MAX_JOURNAL_SEQUENCE);
+        assert!(read_snapshot(&blob, &dmk, None).is_ok());
+        // Descriptor anchor drive মিলিয়ে।
+        assert_eq!(
+            extract_snapshot_descriptor_for(&blob, &[8u8; 16]),
+            Some(b"d".to_vec())
+        );
+        assert_eq!(extract_snapshot_descriptor_for(&blob, &[9u8; 16]), None);
+    }
+
+    #[test]
+    fn caption_writer_rejects_unreadable_fields_and_apply_outcome_is_explicit() {
+        let dmk = MasterKey::generate();
+        let entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let mut caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
+        caption.revision = 0;
+        assert!(make_caption(&dmk, &caption).is_err());
+        caption.revision = 1;
+        caption.part_count = 0;
+        assert!(make_caption(&dmk, &caption).is_err());
+        caption.part_count = 1;
+        caption.name = Some("bad/name".to_string());
+        assert!(make_caption(&dmk, &caption).is_err());
+
+        // Gap সহ প্রয়োগ AppliedWithGap, Rejected নয়।
+        let mut index = DriveIndex::new();
+        let folder = test_folder(2, "Photos");
+        let outcome = index
+            .apply_journal_outcome(&envelope(3, JournalRecord::FolderCreated { entry: folder }));
+        assert!(matches!(outcome, ApplyOutcome::AppliedWithGap(_)));
+        assert_eq!(index.folders.len(), 2);
+    }
+
+    #[test]
+    fn file_added_same_revision_different_entry_is_conflict() {
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        index
+            .apply_journal(&envelope(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(file.clone()),
+                },
+            ))
+            .unwrap();
+        let mut other = file.clone();
+        other.name = "b.jpg".to_string();
+        let outcome = index.apply_journal_outcome(&envelope(
+            2,
+            JournalRecord::FileAdded {
+                entry: Box::new(other),
+            },
+        ));
+        assert!(matches!(
+            outcome,
+            ApplyOutcome::Rejected(Conflict {
+                kind: ConflictKind::DuplicateId,
+                ..
+            })
+        ));
+        assert_eq!(index.files[&file.id].name, "a.jpg");
     }
 }
