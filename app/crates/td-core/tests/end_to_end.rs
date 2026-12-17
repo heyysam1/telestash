@@ -175,7 +175,7 @@ impl Client {
         self.index
             .apply_journal(&env)
             .expect("local journal apply must succeed");
-        let blob = seal_journal_batch(&self.dmk, &DRIVE_ID, &[env]);
+        let blob = seal_journal_batch(&self.dmk, &DRIVE_ID, &[env]).unwrap();
         channel.post_blob(blob);
     }
 
@@ -314,7 +314,8 @@ fn full_journey_setup_upload_wipe_recover_download() {
         [0u8; 32],
         1_700_000_100,
         &descriptor,
-    );
+    )
+    .unwrap();
     assert_eq!(meta.sequence, 1);
     channel.post_blob(snapshot_blob);
 
@@ -452,7 +453,8 @@ fn caption_only_rebuild_when_snapshot_and_journal_are_gone() {
         [0u8; 32],
         1_700_000_100,
         &[],
-    );
+    )
+    .unwrap();
     channel.post_blob(snapshot_blob);
     drop(client);
 
