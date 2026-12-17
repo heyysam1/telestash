@@ -87,17 +87,15 @@ fn staged_path_intact(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
+    let intact = !meta.file_type().is_symlink() && meta.is_file();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 == 0
+        intact && meta.file_attributes() & 0x400 == 0
     }
     #[cfg(not(windows))]
     {
-        true
+        intact
     }
 }
 

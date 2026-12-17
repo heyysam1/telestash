@@ -918,7 +918,7 @@ fn windows_connection_cost() -> Option<u32> {
         data3: u16,
         data4: [u8; 8],
     }
-    // (netlistmgr.idl).
+    // INetworkCostManager (netlistmgr.idl).
     const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
         data1: 0xDCB0_0C01,
         data2: 0x570F,
