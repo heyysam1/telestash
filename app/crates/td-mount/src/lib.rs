@@ -47,34 +47,67 @@ pub struct Node {
 /// WinFsp pattern টা adapter কেই দেয়, ছাঁকনির দায় adapter এর:
 /// pattern ফেলে দিলে সব entry ফিরত, pattern ধরে খোঁজা
 /// program ভুল তালিকা পেত।
+fn fold_for_match(text: &str) -> Vec<char> {
+    use unicode_normalization::UnicodeNormalization;
+    // td-core name_key এর হুবহু একই folding: শুধু lowercase এ
+    // ß/SS আর final sigma ς/Σ আলাদা থেকে যেত, অথচ নামের
+    // সংঘর্ষ যাচাইয়ে ওগুলো একই নাম। Pattern খোঁজা আর সংঘর্ষ
+    // যাচাই আলাদা নিয়মে চললে Explorer এ থাকা file pattern
+    // দিয়ে খুঁজে পাওয়া যেত না। Ligature (ﬁ) uppercase এ FI
+    // হয়ে যেত বলে নিজের রূপেই থাকে, ẞ/ß দুটোই ss।
+    let folded: String = text
+        .nfc()
+        .collect::<String>()
+        .chars()
+        .flat_map(|c| match c {
+            '\u{fb00}'..='\u{fb06}' => vec![c],
+            'ß' | 'ẞ' => vec!['s', 's'],
+            // Final sigma ς আর medial σ একই অক্ষর: lowercase
+            // এর রূপ আশপাশের অক্ষরে বদলায়, pattern এ `*`
+            // থাকলে এক রূপ, নামে `.txt` থাকলে আরেক রূপ হতো।
+            'ς' | 'σ' | 'Σ' => vec!['σ'],
+            _ => c.to_uppercase().collect(),
+        })
+        .collect::<String>()
+        .to_lowercase();
+    folded.nfc().collect()
+}
+
 pub fn wildcard_match(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
-    let name: Vec<char> = name.chars().flat_map(|c| c.to_lowercase()).collect();
-    // DP: dp[j] = pattern এর এ পর্যন্ত অংশ name[..j] মেলায় কিনা।
-    let mut dp = vec![false; name.len() + 1];
-    dp[0] = true;
-    for p in pattern {
-        let mut next = vec![false; name.len() + 1];
-        match p {
-            '*' => {
-                let mut seen = false;
-                for (j, cell) in next.iter_mut().enumerate() {
-                    seen = seen || dp[j];
-                    *cell = seen;
-                }
-            }
-            '?' => {
-                next[1..].copy_from_slice(&dp[..name.len()]);
-            }
-            c => {
-                for j in 1..=name.len() {
-                    next[j] = dp[j - 1] && name[j - 1] == c;
-                }
-            }
-        }
-        dp = next;
+    let mut pattern = fold_for_match(pattern);
+    let name = fold_for_match(name);
+    // পরপর `*` একটার সমান: গুটিয়ে নিলে লম্বা pattern এও
+    // কাজ সীমিত থাকে। আগের DP প্রতি pattern অক্ষরে নতুন
+    // Vec বানাত, pattern বাইরের program এর দেওয়া বলে সেটা
+    // অকারণ allocation এর পথ ছিল। এখন শুধু দুটো folded
+    // Vec, মেলানো greedy backtracking এ, বাড়তি allocation
+    // ছাড়া।
+    pattern.dedup_by(|a, b| *a == '*' && *b == '*');
+    if pattern.iter().filter(|c| **c != '*').count() > name.len() {
+        return false;
     }
-    dp[name.len()]
+    let (mut p, mut n) = (0usize, 0usize);
+    let (mut star, mut star_name) = (None::<usize>, 0usize);
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_name = n;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            star_name += 1;
+            n = star_name;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +310,10 @@ pub(crate) fn fold_component(name: &str) -> String {
         .flat_map(|c| match c {
             '\u{fb00}'..='\u{fb06}' => vec![c],
             'ß' | 'ẞ' => vec!['s', 's'],
+            // Final sigma ς আর medial σ একই অক্ষর: lowercase
+            // এর রূপ আশপাশের অক্ষরে বদলায়, pattern এ `*`
+            // থাকলে এক রূপ, নামে `.txt` থাকলে আরেক রূপ হতো।
+            'ς' | 'σ' | 'Σ' => vec!['σ'],
             _ => c.to_uppercase().collect(),
         })
         .collect::<String>()
@@ -410,6 +447,17 @@ mod tests {
         assert!(!wildcard_match("*.*", "noext"));
         assert!(wildcard_match("exact", "EXACT"));
         assert!(!wildcard_match("exact", "exact2"));
+        // নাম সংঘর্ষের folding এর সাথেই মিলবে: ß/SS, final
+        // sigma, NFC/NFD রূপ।
+        assert!(wildcard_match("strasse*", "straße.txt"));
+        assert!(wildcard_match("STRASSE*", "Straße.txt"));
+        assert!(wildcard_match("οδοσ*", "ΟΔΟΣ.txt"));
+        assert!(wildcard_match("cafe\u{301}*", "café.txt"));
+        assert!(!wildcard_match("fi*", "ﬁle.txt"));
+        // লম্বা তারকা-ভরা pattern এও ঠিক ফল, allocation
+        // pattern দৈর্ঘ্যের সাথে বাড়ে না।
+        assert!(wildcard_match(&"*".repeat(10_000), "anything"));
+        assert!(!wildcard_match(&"*a".repeat(5_000), "bbbb"));
     }
 
     #[test]

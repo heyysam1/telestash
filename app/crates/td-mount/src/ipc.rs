@@ -54,18 +54,99 @@ pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
     valid.then(|| format!("{PIPE_NAME_PREFIX}{sid}"))
 }
 
+/// স্থায়ী owner pin এর অবস্থা। তিনটে আলাদা: pin নেই
+/// (installer pin ব্যর্থ হলে প্রথম যাচাই হওয়া app এর
+/// first-claim fallback), বৈধ pin আছে (শুধু ওই owner),
+/// আর pin আছে কিন্তু নষ্ট (fail-closed: কোনো app ই
+/// জুড়বে না, first-claim এ ফিরে যাওয়া নয়)। নষ্ট pin
+/// কে "নেই" ধরলে registry তে আবর্জনা বসিয়েই (বা pin
+/// আংশিক নষ্ট হলেই) অন্য user প্রথমে app চালিয়ে drive
+/// দখল করতে পারত। নষ্ট pin সারানো admin/installer এর
+/// কাজ: installer upgrade এ installing user কে আবার pin
+/// করে, নইলে admin মান মুছে service restart দেবে।
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerPin {
+    Unpinned,
+    Pinned(String),
+    Invalid,
+}
+
+impl OwnerPin {
+    /// Registry থেকে পড়া কাঁচা মান আর মানটা আদৌ আছে কিনা
+    /// থেকে অবস্থা। মান আছে কিন্তু পড়া যায়নি (ভুল ধরন,
+    /// ফাঁকা, অতিরিক্ত লম্বা) বা আকার মেলেনি: Invalid,
+    /// Unpinned নয়।
+    pub fn from_stored(raw: Option<&str>, present: bool) -> Self {
+        match raw {
+            Some(sid) if pipe_name_for_sid(sid).is_some() => OwnerPin::Pinned(sid.to_string()),
+            Some(_) => OwnerPin::Invalid,
+            None if present => OwnerPin::Invalid,
+            None => OwnerPin::Unpinned,
+        }
+    }
+
+    pub fn pinned_sid(&self) -> Option<&str> {
+        match self {
+            OwnerPin::Pinned(sid) => Some(sid),
+            _ => None,
+        }
+    }
+
+    /// এই SID এর যাচাই হওয়া app জুড়তে পারবে কিনা।
+    /// Unpinned হলে first-claim প্রার্থী (স্থায়ীভাবে লেখা
+    /// সফল হলেই গ্রহণ, caller এর দায়িত্ব), Invalid হলে
+    /// কেউই নয়।
+    pub fn may_connect_as(&self, claimed_sid: &str) -> bool {
+        match self {
+            OwnerPin::Unpinned => true,
+            OwnerPin::Pinned(sid) => sid == claimed_sid,
+            OwnerPin::Invalid => false,
+        }
+    }
+}
+
 /// কোন pipe গুলোতে service জুড়তে পারবে (M2): owner জানা
 /// থাকলে শুধু owner এর pipe, অন্য user এর app চললেও
 /// drive হাত বদলাবে না, owner এর app বন্ধ থাকলে app-off
 /// notice ই থাকবে। Owner অজানা থাকলে সব প্রার্থী, প্রথম
 /// যাচাই হওয়া app ই owner হবে আর সেটা স্থায়ীভাবে
-/// লিখে রাখা হবে।
+/// লিখে রাখা হবে। Owner মান নষ্ট হলে কোনো প্রার্থীই
+/// নয়: নষ্ট মানকে অজানা ধরে সব pipe এ জোড়া fail-open
+/// হতো, caller ভুল করলেও এখানে আটকায়।
 pub fn owner_pipe_candidates<'a>(names: &'a [String], owner: Option<&str>) -> Vec<&'a String> {
-    match owner.and_then(pipe_name_for_sid) {
-        Some(owner_pipe) => names.iter().filter(|name| **name == owner_pipe).collect(),
+    match owner {
         None => names.iter().collect(),
+        Some(sid) => match pipe_name_for_sid(sid) {
+            Some(owner_pipe) => names.iter().filter(|name| **name == owner_pipe).collect(),
+            None => Vec::new(),
+        },
     }
 }
+
+/// Pipe জোড়ার (CreateFile/WaitNamedPipe) সর্বোচ্চ অপেক্ষা।
+/// সব instance ব্যস্ত থাকলে অনির্দিষ্টকাল ঝুলে থাকা নয়।
+pub const PIPE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// WaitNamedPipeW এর timeout (ms): বাকি সময় শূন্য হলে
+/// None (আর অপেক্ষা নয়)। বাকি সময় 1ms এর কম হলেও
+/// অন্তত 1: 0 দিলে সেটা NMPWAIT_USE_DEFAULT_WAIT,
+/// অর্থাৎ server এর default অপেক্ষা, যা আমাদের
+/// deadline ছাড়িয়ে যেতে পারে।
+pub fn pipe_wait_timeout_ms(remaining: std::time::Duration) -> Option<u32> {
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(remaining.as_millis().clamp(1, u32::MAX as u128) as u32)
+}
+/// Handshake/Hello উত্তরের সর্বোচ্চ অপেক্ষা। Hello ছোট
+/// ডাক, app আটকে থাকলে drive এর সব ডাক তার পেছনে
+/// অনির্দিষ্টকাল আটকে থাকবে না।
+pub const PIPE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// সাধারণ file ডাকের একেকটা read/write এর সর্বোচ্চ
+/// অপেক্ষা (কোনো অগ্রগতি না হলে)। বড় download/upload
+/// টুকরো ধীর network এও এগোয় বলে সীমা উদার, কিন্তু
+/// আটকে থাকা app WinFsp thread চিরকাল ধরে রাখবে না।
+pub const PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Pipe এর পুরো পথ থেকে owner SID অংশটা, আকার ঠিক থাকলে।
 pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
@@ -693,29 +774,64 @@ pub struct IpcClient<T: Read + Write> {
     /// error নয়। Service এটা দেখে app-off তে যাবে কিনা ঠিক
     /// করে, নইলে একটা file এর error এ সব file হারিয়ে যেত।
     disconnected: AtomicBool,
+    /// Stream এর read/write timeout বসানোর পথ (Windows
+    /// named pipe এ overlapped I/O এর deadline)। Handshake/
+    /// Hello তে ছোট সীমা, file ডাকে উদার সীমা: একই সীমা
+    /// দুই জায়গায় চলত না, Hello আটকে থাকলে সব ডাক
+    /// আটকাত, আবার ধীর download ছোট সীমায় ভাঙত।
+    /// Timeout পেরোলে stream এর frame অবস্থা অনিশ্চিত,
+    /// তাই ওই ব্যর্থতাও disconnected হিসেবেই যায় আর
+    /// connection ফেলে দেওয়া হয়, পুনর্ব্যবহার নয়।
+    set_timeout: Option<std::sync::Arc<dyn Fn(std::time::Duration) + Send + Sync>>,
 }
 
 impl<T: Read + Write> IpcClient<T> {
     /// Handshake করে client বানানো। Version না মিললে error,
     /// পুরনো app এর সাথে ভুল বোঝাবুঝি নয়।
-    pub fn connect(mut stream: T) -> io::Result<Self> {
-        write_frame(
-            &mut stream,
-            &encode_request(&Request::Hello {
-                version: PROTOCOL_VERSION,
-            }),
-        )?;
-        let payload = read_frame(&mut stream)?;
-        match decode_response(&payload)? {
-            Response::Hello { version, state } if version == PROTOCOL_VERSION => Ok(Self {
-                stream: Mutex::new(stream),
-                state: Mutex::new(state),
-                disconnected: AtomicBool::new(false),
-            }),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "IPC version mismatch",
-            )),
+    pub fn connect(stream: T) -> io::Result<Self> {
+        Self::connect_with_timeout(stream, None)
+    }
+
+    /// Timeout বসানোর পথসহ handshake: Hello উত্তরের জন্য
+    /// [`PIPE_HANDSHAKE_TIMEOUT`], তারপর file ডাকের জন্য
+    /// [`PIPE_IO_TIMEOUT`] বসে।
+    pub fn connect_with_timeout(
+        mut stream: T,
+        set_timeout: Option<std::sync::Arc<dyn Fn(std::time::Duration) + Send + Sync>>,
+    ) -> io::Result<Self> {
+        if let Some(set) = &set_timeout {
+            set(PIPE_HANDSHAKE_TIMEOUT);
+        }
+        let handshake = (|| {
+            write_frame(
+                &mut stream,
+                &encode_request(&Request::Hello {
+                    version: PROTOCOL_VERSION,
+                }),
+            )?;
+            let payload = read_frame(&mut stream)?;
+            match decode_response(&payload)? {
+                Response::Hello { version, state } if version == PROTOCOL_VERSION => Ok(state),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC version mismatch",
+                )),
+            }
+        })();
+        if let Some(set) = &set_timeout {
+            set(PIPE_IO_TIMEOUT);
+        }
+        Ok(Self {
+            stream: Mutex::new(stream),
+            state: Mutex::new(handshake?),
+            disconnected: AtomicBool::new(false),
+            set_timeout,
+        })
+    }
+
+    fn apply_timeout(&self, timeout: std::time::Duration) {
+        if let Some(set) = &self.set_timeout {
+            set(timeout);
         }
     }
 
@@ -750,12 +866,17 @@ impl<T: Read + Write> IpcClient<T> {
     }
 
     fn refresh_state_locked(&self, stream: &mut T) -> AppState {
-        match self.call_locked(
+        // Hello ছোট ডাক: file ডাকের উদার সীমায় আটকে থাকা
+        // app state যাচাইয়ের thread ও ধরে রাখত।
+        self.apply_timeout(PIPE_HANDSHAKE_TIMEOUT);
+        let reply = self.call_locked(
             stream,
             &Request::Hello {
                 version: PROTOCOL_VERSION,
             },
-        ) {
+        );
+        self.apply_timeout(PIPE_IO_TIMEOUT);
+        match reply {
             Ok(Response::Hello { version, state }) if version == PROTOCOL_VERSION => {
                 *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
             }
@@ -768,6 +889,7 @@ impl<T: Read + Write> IpcClient<T> {
 
     fn call(&self, req: &Request) -> Result<Response, VfsError> {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_timeout(PIPE_IO_TIMEOUT);
         self.call_locked(&mut stream, req)
     }
 
@@ -807,6 +929,7 @@ impl<T: Read + Write> IpcClient<T> {
         // নয়। Stream lock পুরো লেখা জুড়ে: একই connection
         // ভাগ হলে মাঝখানে অন্য ডাক ঢুকে আংশিক লেখা দেখবে না।
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_timeout(PIPE_IO_TIMEOUT);
         let mut written = 0u32;
         for chunk in data.chunks(MAX_FRAME / 2) {
             let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
@@ -1212,10 +1335,105 @@ mod tests {
         );
         // Owner অজানা: সব প্রার্থী।
         assert_eq!(owner_pipe_candidates(&names, None).len(), 2);
-        // নষ্ট owner মান: আকার যাচাইয়ে বাতিল হয়ে অজানা ধরা
-        // হয় না, pipe নামই বানানো যায় না বলে সব প্রার্থী
-        // আসে, তাই caller কে stored SID আগে যাচাই করতে হয়।
+        // নষ্ট owner মান: অজানা ধরে সব প্রার্থী নয়,
+        // কোনোটাই নয় (fail-closed)।
+        assert!(owner_pipe_candidates(&names, Some("not-a-sid")).is_empty());
         assert!(pipe_name_for_sid("not-a-sid").is_none());
+    }
+
+    #[test]
+    fn owner_pin_invalid_never_falls_back_to_first_claim() {
+        // Pin নেই: first-claim প্রার্থী চলবে।
+        let unpinned = OwnerPin::from_stored(None, false);
+        assert_eq!(unpinned, OwnerPin::Unpinned);
+        assert!(unpinned.may_connect_as("S-1-5-21-1001"));
+        // বৈধ pin: শুধু ওই owner।
+        let pinned = OwnerPin::from_stored(Some("S-1-5-21-1001"), true);
+        assert_eq!(pinned.pinned_sid(), Some("S-1-5-21-1001"));
+        assert!(pinned.may_connect_as("S-1-5-21-1001"));
+        assert!(!pinned.may_connect_as("S-1-5-21-1002"));
+        // Pin আছে কিন্তু নষ্ট/পড়া যায়নি: কেউই নয়,
+        // first-claim fallback নয়।
+        for invalid in [
+            OwnerPin::from_stored(Some("not-a-sid"), true),
+            OwnerPin::from_stored(Some("S-1-5-21-99999999999"), true),
+            OwnerPin::from_stored(None, true),
+        ] {
+            assert_eq!(invalid, OwnerPin::Invalid);
+            assert_eq!(invalid.pinned_sid(), None);
+            assert!(!invalid.may_connect_as("S-1-5-21-1001"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handshake_and_hello_use_short_timeout_file_calls_use_io_timeout() {
+        use std::os::unix::net::UnixStream;
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            // Handshake আর refresh, দুটো Hello।
+            for _ in 0..2 {
+                let _ = read_frame(&mut server_stream).unwrap();
+                write_frame(
+                    &mut server_stream,
+                    &encode_response(&Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        state: AppState::Ready,
+                    }),
+                )
+                .unwrap();
+            }
+            let _ = read_frame(&mut server_stream).unwrap();
+            write_frame(
+                &mut server_stream,
+                &encode_response(&Response::Node(Node {
+                    ino: 0,
+                    kind: NodeKind::Directory,
+                    size: 0,
+                    name: String::new(),
+                    modified_unix: 0,
+                })),
+            )
+            .unwrap();
+        });
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let client = IpcClient::connect_with_timeout(
+            client_stream,
+            Some(std::sync::Arc::new(move |timeout| {
+                recorder.lock().unwrap().push(timeout);
+            })),
+        )
+        .unwrap();
+        client.refresh_state();
+        client.lookup("/").unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                PIPE_HANDSHAKE_TIMEOUT,
+                PIPE_IO_TIMEOUT,
+                PIPE_HANDSHAKE_TIMEOUT,
+                PIPE_IO_TIMEOUT,
+                PIPE_IO_TIMEOUT,
+            ]
+        );
+        // সীমাগুলো সীমিত আর ক্রম ঠিক: জোড়া < Hello < file ডাক।
+        assert!(PIPE_CONNECT_TIMEOUT < PIPE_HANDSHAKE_TIMEOUT);
+        assert!(PIPE_HANDSHAKE_TIMEOUT < PIPE_IO_TIMEOUT);
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pipe_wait_timeout_never_zero_for_sub_ms_remaining() {
+        use std::time::Duration;
+        assert_eq!(pipe_wait_timeout_ms(Duration::ZERO), None);
+        // 1ms এর কম বাকি থাকলেও 0 নয়: 0 মানে server
+        // এর default অপেক্ষা, deadline ছাড়িয়ে যেত।
+        assert_eq!(pipe_wait_timeout_ms(Duration::from_nanos(1)), Some(1));
+        assert_eq!(pipe_wait_timeout_ms(Duration::from_micros(999)), Some(1));
+        assert_eq!(pipe_wait_timeout_ms(Duration::from_millis(2)), Some(2));
+        assert_eq!(pipe_wait_timeout_ms(PIPE_CONNECT_TIMEOUT), Some(2000));
     }
 
     #[test]

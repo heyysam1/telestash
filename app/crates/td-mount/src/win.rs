@@ -16,8 +16,8 @@
 //! আচরণ Windows এই যাচাই করতে হবে।
 
 use std::ffi::c_void;
-use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use winfsp::constants::FspCleanupFlags;
@@ -29,8 +29,9 @@ use winfsp::{FspError, Result, U16CStr};
 use winfsp_sys::FspFileSystemOperationProcessIdF;
 
 use crate::ipc::{
-    normalize_path, owner_pipe_candidates, pipe_sid_from_name, AppOffBackend, AppState,
-    DriveBackend, IpcClient, PIPE_NAME_PREFIX,
+    normalize_path, owner_pipe_candidates, pipe_sid_from_name, pipe_wait_timeout_ms, AppOffBackend,
+    AppState, DriveBackend, IpcClient, OwnerPin, PIPE_CONNECT_TIMEOUT, PIPE_HANDSHAKE_TIMEOUT,
+    PIPE_NAME_PREFIX,
 };
 use crate::{
     wildcard_match, CallerCache, CallerGate, Node, NodeKind, OpenPaths, PendingCleanup, VfsError,
@@ -41,6 +42,168 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 /// NtCreateFile এর FILE_DIRECTORY_FILE flag।
 const FILE_DIRECTORY_FILE: u32 = 0x1;
+
+/// Named pipe এর client প্রান্ত, প্রতিটা read/write এ
+/// deadline সহ। Synchronous `File` হলে আটকে থাকা app
+/// (hang, debugger এ থামা, উত্তর না দেওয়া) WinFsp thread
+/// অনির্দিষ্টকাল ধরে রাখত, drive এর ডাক আর ফিরত না।
+/// তাই handle টা FILE_FLAG_OVERLAPPED দিয়ে খোলা, প্রতিটা
+/// I/O overlapped, সীমা পেরোলে CancelIoEx করে
+/// completion এর জন্য অপেক্ষা করে TimedOut ফেরত যায়।
+/// Cancel এর পর completion না দেখে buffer/OVERLAPPED
+/// ফেলে দেওয়া যাবে না, kernel তখনো ওতে লিখতে পারে।
+/// Timeout এর পর frame অবস্থা অনিশ্চিত বলে client
+/// connection টাই ফেলে দেয় (IpcClient disconnected)।
+struct PipeStream {
+    handle: *mut c_void,
+    event: *mut c_void,
+    timeout_ms: Arc<AtomicU64>,
+}
+
+// Handle দুটো শুধু এই struct এর, I/O একবারে একটাই
+// (IpcClient এর stream lock), thread বদলালে মালিকানাও
+// বদলায়। Raw pointer বলে নিজে থেকে Send নয়।
+unsafe impl Send for PipeStream {}
+
+impl PipeStream {
+    /// খোলা pipe handle এর মালিকানা নেওয়া। Event বানানো
+    /// না গেলে handle বন্ধ করে error।
+    fn new(handle: *mut c_void) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        unsafe {
+            // Manual-reset, শুরুতে unsignaled, নামহীন।
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if event.is_null() {
+                let err = io::Error::last_os_error();
+                CloseHandle(handle);
+                return Err(err);
+            }
+            Ok(Self {
+                handle,
+                event,
+                timeout_ms: Arc::new(AtomicU64::new(PIPE_HANDSHAKE_TIMEOUT.as_millis() as u64)),
+            })
+        }
+    }
+
+    /// IpcClient কে দেওয়ার timeout বসানোর পথ: handshake/
+    /// Hello তে ছোট সীমা, file ডাকে উদার সীমা।
+    fn timeout_setter(&self) -> Arc<dyn Fn(std::time::Duration) + Send + Sync> {
+        let timeout_ms = self.timeout_ms.clone();
+        Arc::new(move |timeout| {
+            timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
+        })
+    }
+
+    fn io_op(&mut self, write: bool, buf: *mut u8, len: usize) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_IO_PENDING, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        if len == 0 {
+            return Ok(0);
+        }
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        unsafe {
+            if ResetEvent(self.event) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            overlapped.hEvent = self.event;
+            let mut transferred: u32 = 0;
+            let started = if write {
+                WriteFile(self.handle, buf, len, &mut transferred, &mut overlapped)
+            } else {
+                ReadFile(self.handle, buf, len, &mut transferred, &mut overlapped)
+            };
+            if started != 0 {
+                return Ok(transferred as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(err);
+            }
+            let timeout_ms = self.timeout_ms.load(Ordering::Relaxed);
+            let timeout_ms = u32::try_from(timeout_ms).unwrap_or(u32::MAX - 1);
+            match WaitForSingleObject(self.event, timeout_ms) {
+                WAIT_OBJECT_0 => {
+                    if GetOverlappedResult(self.handle, &overlapped, &mut transferred, 0) == 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(transferred as usize)
+                    }
+                }
+                WAIT_TIMEOUT => {
+                    // বাতিল করে completion পর্যন্ত অপেক্ষা:
+                    // তার আগে ফিরলে kernel মরা buffer এ
+                    // লিখতে পারত। বাতিলের মুখে I/O শেষ হয়ে
+                    // গেলেও TimedOut ই ফেরত, frame অবস্থা
+                    // অনিশ্চিত বলে connection ফেলে দেওয়া হয়।
+                    CancelIoEx(self.handle, &overlapped);
+                    let mut ignored: u32 = 0;
+                    GetOverlappedResult(self.handle, &overlapped, &mut ignored, 1);
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Tele Stash app pipe উত্তর দেয়নি",
+                    ))
+                }
+                WAIT_FAILED => {
+                    let err = io::Error::last_os_error();
+                    CancelIoEx(self.handle, &overlapped);
+                    let mut ignored: u32 = 0;
+                    GetOverlappedResult(self.handle, &overlapped, &mut ignored, 1);
+                    Err(err)
+                }
+                _ => {
+                    CancelIoEx(self.handle, &overlapped);
+                    let mut ignored: u32 = 0;
+                    GetOverlappedResult(self.handle, &overlapped, &mut ignored, 1);
+                    Err(io::Error::new(io::ErrorKind::Other, "pipe অপেক্ষা ব্যর্থ"))
+                }
+            }
+        }
+    }
+}
+
+impl Read for PipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.io_op(false, buf.as_mut_ptr(), buf.len())
+    }
+}
+
+impl Write for PipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io_op(true, buf.as_ptr() as *mut u8, buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // FlushFileBuffers নয়: ওটা client সব পড়া পর্যন্ত
+        // অনির্দিষ্টকাল আটকে থাকে। Overlapped write শেষ
+        // মানেই data pipe এ গেছে, আলাদা flush লাগে না।
+        Ok(())
+    }
+}
+
+impl Drop for PipeStream {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            // ঝুলন্ত I/O নেই: io_op প্রতিবার completion
+            // দেখেই ফেরে, তাই handle বন্ধ নিরাপদ।
+            CloseHandle(self.handle);
+            CloseHandle(self.event);
+        }
+    }
+}
+
+/// যাচাই হওয়া pipe এ handshake, timeout সহ।
+fn connect_client(stream: PipeStream) -> io::Result<IpcClient<PipeStream>> {
+    let setter = stream.timeout_setter();
+    IpcClient::connect_with_timeout(stream, Some(setter))
+}
 
 /// Pipe squatting ঠেকানো: অন্য process আগে pipe বানিয়ে বসলে
 /// service (LocalSystem) তার সাথে কথা বলত, Explorer এর লেখা
@@ -164,7 +327,11 @@ fn list_app_pipes() -> Vec<String> {
     names
 }
 
-fn connect_verified_pipe(owner_sid: Option<&str>) -> io::Result<(File, String)> {
+fn connect_verified_pipe(owner_sid: Option<&str>) -> io::Result<(PipeStream, String)> {
+    // একটাই aggregate deadline সব candidate মিলিয়ে:
+    // প্রত্যেক candidate নিজের পুরো PIPE_CONNECT_TIMEOUT
+    // পেলে মোট অপেক্ষা candidate সংখ্যার গুণ হতো।
+    let deadline = std::time::Instant::now() + PIPE_CONNECT_TIMEOUT;
     let names = list_app_pipes();
     // Owner জানা থাকলে শুধু owner এর pipe (M2): আগে sort
     // করে সবগুলো চেষ্টা হতো, owner এর app বন্ধ থাকলে
@@ -172,10 +339,14 @@ fn connect_verified_pipe(owner_sid: Option<&str>) -> io::Result<(File, String)> 
     let candidates = owner_pipe_candidates(&names, owner_sid);
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Tele Stash app pipe নেই");
     for name in candidates {
+        if std::time::Instant::now() >= deadline {
+            last_err = io::Error::new(io::ErrorKind::TimedOut, "Tele Stash app pipe ব্যস্ত");
+            break;
+        }
         let Some(expected_sid) = pipe_sid_from_name(name).map(str::to_string) else {
             continue;
         };
-        match connect_one_pipe(name, &expected_sid) {
+        match connect_one_pipe(name, &expected_sid, deadline) {
             Ok(pair) => return Ok(pair),
             Err(e) => last_err = e,
         }
@@ -183,33 +354,74 @@ fn connect_verified_pipe(owner_sid: Option<&str>) -> io::Result<(File, String)> 
     Err(last_err)
 }
 
-fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, String)> {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+fn connect_one_pipe(
+    pipe_name: &str,
+    expected_sid: &str,
+    deadline: std::time::Instant,
+) -> io::Result<(PipeStream, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
-    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     let name: Vec<u16> = format!("{pipe_name}\0").encode_utf16().collect();
     unsafe {
-        let handle = CreateFileW(
-            name.as_ptr(),
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            FILE_SHARE_NONE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let file = File::from_raw_handle(handle as _);
+        // সব pipe instance ব্যস্ত থাকলে CreateFileW
+        // ERROR_PIPE_BUSY দেয়; WaitNamedPipeW দিয়ে ফাঁকা
+        // instance এর জন্য অপেক্ষা, কিন্তু মোট
+        // PIPE_CONNECT_TIMEOUT পর্যন্তই, অনির্দিষ্টকাল নয়।
+        // FILE_FLAG_OVERLAPPED: পরের read/write এ deadline
+        // বসানো যায় (PipeStream)।
+        let handle = loop {
+            let handle = CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_NONE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                break handle;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(err);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            // বাকি সময় 1ms এর কম হলে as_millis() 0 দিত,
+            // আর WaitNamedPipeW তে 0 মানে server এর
+            // default অপেক্ষা, deadline ছাড়িয়ে যেত।
+            // Helper অন্তত 1ms দেয়, শূন্য বাকিতে None।
+            let Some(wait_ms) = pipe_wait_timeout_ms(remaining) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Tele Stash app pipe ব্যস্ত",
+                ));
+            };
+            // ফাঁকা instance এলে আবার CreateFileW; মাঝে
+            // অন্য client নিয়ে নিলে loop আবার ঘুরবে,
+            // deadline এর ভিতরেই। Wait ব্যর্থ হলে (pipe
+            // সরে গেছে জাতীয়) অল্প ঘুম, নইলে deadline
+            // পর্যন্ত ব্যস্ত ঘূর্ণি হতো।
+            if WaitNamedPipeW(name.as_ptr(), wait_ms) == 0 {
+                // ঘুমটাও deadline এর ভিতরে: বাকি সময়ের
+                // বেশি ঘুমালে aggregate সীমা ছাড়াত।
+                let nap = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(20));
+                if !nap.is_zero() {
+                    std::thread::sleep(nap);
+                }
+            }
+        };
+        let stream = PipeStream::new(handle)?;
         let mut pid: u32 = 0;
         if GetNamedPipeServerProcessId(handle, &mut pid) == 0 || pid == 0 {
             return Err(io::Error::new(
@@ -309,13 +521,13 @@ fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, St
                 "pipe নামের user আর app এর user মেলেনি",
             ));
         }
-        Ok((file, owner_sid))
+        Ok((stream, owner_sid))
     }
 }
 
 enum Backend {
     Off(AppOffBackend),
-    App(Arc<IpcClient<File>>),
+    App(Arc<IpcClient<PipeStream>>),
 }
 
 /// Backend এর snapshot: আসল ডাক চলার সময় WinFs এর
@@ -323,7 +535,7 @@ enum Backend {
 /// lock ছেড়েই চলতে পারে, বড় download অন্য ডাক আটকায় না।
 enum BackendSnapshot {
     Off(AppOffBackend),
-    App(Arc<IpcClient<File>>),
+    App(Arc<IpcClient<PipeStream>>),
 }
 
 impl Backend {
@@ -351,7 +563,7 @@ impl BackendSnapshot {
 /// service এর একটা mutex নয়।
 #[derive(Default)]
 struct ClientPool {
-    idle: Vec<Arc<IpcClient<File>>>,
+    idle: Vec<Arc<IpcClient<PipeStream>>>,
     total: usize,
     /// Backend বদলালে বাড়ে: আগের app এর pooled client
     /// নতুন backend এর pool এ ফিরবে না। Generation pool
@@ -363,7 +575,7 @@ struct ClientPool {
 const MAX_EXTRA_PIPE_CLIENTS: usize = 3;
 
 struct CheckedOutClient {
-    client: Arc<IpcClient<File>>,
+    client: Arc<IpcClient<PipeStream>>,
     pooled: bool,
     generation: u64,
 }
@@ -393,6 +605,11 @@ pub struct WinFs {
     /// হলে drive শুধু ওই user আর SYSTEM এর, অন্য interactive
     /// user এর নয়। App বন্ধ হলেও থাকে।
     owner_sid: Mutex<Option<String>>,
+    /// Stored owner pin আছে কিন্তু নষ্ট: fail-closed।
+    /// কোনো pipe এ জোড়া হবে না, first-claim fallback ও
+    /// নয়, drive app-off notice এই থাকবে যতক্ষণ না
+    /// installer/admin pin সারিয়ে service restart হয়।
+    owner_pin_invalid: bool,
     /// প্রথম owner দাবি স্থায়ীভাবে লেখার পথ (service এর
     /// admin/SYSTEM-only registry)। লেখা ব্যর্থ হলে দাবি
     /// গ্রহণ নয়, fail-closed: নইলে service restart এই
@@ -457,11 +674,11 @@ impl Default for WinFs {
 
 impl WinFs {
     pub fn new() -> Self {
-        Self::new_with_owner(None, None)
+        Self::new_with_owner(OwnerPin::Unpinned, None)
     }
 
     pub fn new_with_owner(
-        owner_sid: Option<String>,
+        owner_pin: OwnerPin,
         owner_persist: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     ) -> Self {
         Self {
@@ -470,11 +687,11 @@ impl WinFs {
             last_connect_try: Mutex::new(None),
             last_state_try: Mutex::new(None),
             pending_cleanup: Mutex::new(PendingCleanup::new()),
-            // Stored SID আকার যাচাই করে: নষ্ট মান owner ধরে
-            // সবাইকে আটকে রাখা নয়, অজানা থেকে নতুন দাবি।
-            owner_sid: Mutex::new(
-                owner_sid.filter(|sid| crate::ipc::pipe_name_for_sid(sid).is_some()),
-            ),
+            // বৈধ pin থাকলে সেটাই owner; pin না থাকলে
+            // first-claim; pin নষ্ট হলে fail-closed (নিচের
+            // পতাকা), অজানা ধরে নতুন দাবি নয়।
+            owner_pin_invalid: owner_pin == OwnerPin::Invalid,
+            owner_sid: Mutex::new(owner_pin.pinned_sid().map(str::to_string)),
             owner_persist,
             sd_cache: Mutex::new(None),
             caller_cache: Mutex::new(CallerCache::new()),
@@ -488,6 +705,12 @@ impl WinFs {
         let primary = {
             let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
             if backend.is_off() {
+                if self.owner_pin_invalid {
+                    // নষ্ট pin: কোনো app জুড়বে না, first-claim
+                    // এ ফিরে যাওয়াও নয়। Notice file ই থাকবে
+                    // যতক্ষণ না pin সারিয়ে restart হয়।
+                    return backend.snapshot();
+                }
                 // প্রতি ডাকে pipe খোলার চেষ্টা নয়, দুই second পরপর।
                 // Explorer এক folder খুললেই অনেক ডাক আসে।
                 let mut last = self
@@ -532,7 +755,7 @@ impl WinFs {
                                 }
                                 *owner = Some(claimed_sid);
                             }
-                            if let Ok(client) = IpcClient::connect(file) {
+                            if let Ok(client) = connect_client(file) {
                                 *backend = match client.state() {
                                     AppState::Ready => Backend::App(Arc::new(client)),
                                     AppState::Locked => {
@@ -609,7 +832,7 @@ impl WinFs {
         pool.generation = pool.generation.wrapping_add(1);
     }
 
-    fn transition_off(&self, locked: bool, expected: Option<&Arc<IpcClient<File>>>) {
+    fn transition_off(&self, locked: bool, expected: Option<&Arc<IpcClient<PipeStream>>>) {
         let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(expected) = expected {
             match &*backend {
@@ -626,7 +849,7 @@ impl WinFs {
     /// connection, তাও না হলে মূলটাই (তার stream lock এ
     /// সারি)। নতুন connection ও owner SID যাচাই পেরিয়েই
     /// আসে, মূলটার মতোই।
-    fn checkout_client(&self, primary: &Arc<IpcClient<File>>) -> Checkout {
+    fn checkout_client(&self, primary: &Arc<IpcClient<PipeStream>>) -> Checkout {
         let generation;
         {
             let mut pool = self.client_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -672,7 +895,7 @@ impl WinFs {
                 if claimed_sid != owner {
                     return None;
                 }
-                if let Ok(client) = IpcClient::connect(file) {
+                if let Ok(client) = connect_client(file) {
                     return Some(client);
                 }
             }
@@ -738,7 +961,7 @@ impl WinFs {
     /// Backend এর নিজের Io error এ backend বদলায় না।
     /// জমে থাকা delete আবার চেষ্টা। সফল হলে তালিকা থেকে
     /// সরে, ব্যর্থ হলে থাকে।
-    fn retry_pending_cleanup(&self, client: &Arc<IpcClient<File>>, try_only: bool) {
+    fn retry_pending_cleanup(&self, client: &Arc<IpcClient<PipeStream>>, try_only: bool) {
         let mut pending = if try_only {
             match self.pending_cleanup.try_lock() {
                 Ok(pending) => pending,
@@ -1428,12 +1651,12 @@ impl FileSystemContext for WinFs {
 /// রাখলেই drive থাকে, drop করলে সরে যায়। Service এর কাজ এই
 /// host টা সবসময় ধরে রাখা।
 pub fn mount_drive(mount_point: &str) -> Result<winfsp::host::FileSystemHost<WinFs>> {
-    mount_drive_with_owner(mount_point, None, None)
+    mount_drive_with_owner(mount_point, OwnerPin::Unpinned, None)
 }
 
 pub fn mount_drive_with_owner(
     mount_point: &str,
-    owner_sid: Option<String>,
+    owner_pin: OwnerPin,
     owner_persist: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 ) -> Result<winfsp::host::FileSystemHost<WinFs>> {
     let _init = winfsp::winfsp_init()?;
@@ -1449,7 +1672,7 @@ pub fn mount_drive_with_owner(
     params.case_sensitive_search(false);
     params.case_preserved_names(true);
     let mut host =
-        winfsp::host::FileSystemHost::new(params, WinFs::new_with_owner(owner_sid, owner_persist))?;
+        winfsp::host::FileSystemHost::new(params, WinFs::new_with_owner(owner_pin, owner_persist))?;
     host.mount(mount_point)?;
     host.start()?;
     Ok(host)
