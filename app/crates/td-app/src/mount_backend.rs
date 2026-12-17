@@ -128,6 +128,9 @@ fn staged_modified_unix(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// `..` আক্ষরিক নাম হিসেবেই থাকে, ওপরের folder এ ভাঁজ হয়
+/// না: td-mount এর normalize_path ও একই নিয়ম মানে, আর ওই
+/// নামের file/folder বানানো যায় না বলে lookup NotFound পাবে।
 fn components(path: &str) -> Vec<String> {
     path.split('/')
         .filter(|c| !c.is_empty() && *c != ".")

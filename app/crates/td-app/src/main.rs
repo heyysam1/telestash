@@ -811,6 +811,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_devices_count(engine.devices.devices.len().to_string().into());
     window.set_device_detail(engine.selected_device_text().into());
     window.set_journal_gap(engine.journal_gap_pending());
+    window.set_anchor_repair(engine.known_head_repair_pending());
     let selected = engine
         .selected_device
         .and_then(|id| engine.devices.devices.get(&id));
@@ -2520,6 +2521,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     status = "Auto sync folder বসানো হয়েছে".into();
                 }
                 "unlock" => engine.unlock(value.as_str())?,
+                "repair-anchor" => {
+                    engine.repair_known_head_anchor(value.as_str())?;
+                    status = "Safety record repaired and unlocked".into();
+                }
                 "unlock-recovery" => {
                     engine.unlock_with_recovery_code(value.as_str())?;
                     status = "Unlocked with a recovery code. Set a new passphrase below.".into();
@@ -2679,14 +2684,27 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let folder_mount = folder_mount.clone();
         tray.on_quit_app(move || {
             let mut engine = eng.lock().unwrap();
-            let _ = engine.save_local_state(&dir2);
+            if let Err(e) = engine.save_local_state(&dir2) {
+                td_app::diag::log_event(&dir2, now_unix(), "state-save-failed", &e.to_string());
+            }
             // Plaintext cache আর খোলা session file রেখে
             // বন্ধ নয়: cache মোছা, session DPAPI মোড়ানো
             // (Windows) shutdown এ (H5)।
             if let Err(e) = engine.clear_cache() {
                 td_app::diag::log_event(&dir2, now_unix(), "cache-clear-failed", &e.to_string());
             }
-            let _ = engine.transport().shutdown();
+            // Shutdown ব্যর্থ হলে session মোড়ানো হয়নি
+            // (Windows DPAPI): পর্দা বন্ধ হচ্ছে বলে চুপ
+            // নয়, diagnostic log এ কারণ থাকে যাতে পরের
+            // start/report এ বোঝা যায়।
+            if let Err(e) = engine.transport().shutdown() {
+                td_app::diag::log_event(
+                    &dir2,
+                    now_unix(),
+                    "session-shutdown-failed",
+                    &e.to_string(),
+                );
+            }
             drop(engine);
             let staged = mount_backend
                 .write()

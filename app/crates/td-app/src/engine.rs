@@ -157,46 +157,426 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Sync folder পড়া identity যাচাইসহ: enumeration এর পর
-/// subfolder বদলে symlink/junction বসলে canonical পথ
-/// বদলে যায়, তখন entries ফেলে দেওয়া হয়। শুধু read_dir
-/// এর আগে symlink যাচাইয়ে যাচাই আর পড়ার মাঝের ফাঁকে
-/// বদল ধরা পড়ত না। Root ব্যবহারকারীর বাছা, symlink
-/// হলেও চলবে, তবে পড়ার মাঝে বদলালে সেটাও বাতিল।
-fn sync_read_dir(dir: &Path, root: bool) -> std::io::Result<Vec<(PathBuf, bool)>> {
-    let check = |dir: &Path| -> std::io::Result<PathBuf> {
-        if !root {
-            let meta = std::fs::symlink_metadata(dir)?;
+/// Sync traversal এর খোলা folder handle: root একবার খুলে
+/// তারপর প্রতিটা subfolder/file ওই handle এর সাপেক্ষে
+/// (openat / NtCreateFile RootDirectory) খোলা হয়, পুরো
+/// path ধরে নয়। Enumeration এর পর মাঝের কোনো parent
+/// বদলে symlink/junction বসালেও খোলা handle টা আসল
+/// folder এই থাকে, বাইরের content sync নামে উঠতে পারে
+/// না। শুধু শেষ component এ O_NOFOLLOW দিলে parent
+/// বদলের race ধরা পড়ত না।
+struct SyncDir {
+    #[cfg(any(unix, windows))]
+    handle: std::fs::File,
+    /// Windows এ নামের তালিকা path দিয়ে পড়া হয় (handle
+    /// দিয়ে enumeration এর বদলে); নাম শুধু প্রার্থী, আসল
+    /// খোলা সবসময় handle-সাপেক্ষে, তাই তালিকা বাইরের
+    /// folder এর হলেও বাইরের file খুলবে না, ভিতরে ওই
+    /// নাম না থাকলে error। অন্য platform এ এটাই পথ।
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+fn sync_name_ok(name: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt as _;
+    #[cfg(not(unix))]
+    let bytes: Vec<u8> = name.to_string_lossy().into_owned().into_bytes();
+    #[cfg(unix)]
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." {
+        return false;
+    }
+    if bytes.contains(&b'/') || bytes.contains(&0) {
+        return false;
+    }
+    #[cfg(windows)]
+    if bytes.contains(&b'\\') || bytes.contains(&b':') {
+        return false;
+    }
+    true
+}
+
+impl SyncDir {
+    /// Root ব্যবহারকারীর বাছা folder: symlink হলেও চলবে,
+    /// খোলার পর handle টাই পরিচয়, পরে path বদলালে
+    /// sync আগের folder এই থাকে।
+    fn open_root(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(path)?;
+            if !handle.metadata()?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sync folder টা folder নয়",
+                ));
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_BACKUP_SEMANTICS: folder handle খুলতে
+            // লাগে। OPEN_REPARSE_POINT নেই: root junction
+            // হলে লক্ষ্য folder টাই খুলবে, বাছাই ব্যবহারকারীর।
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0200_0000)
+                .open(path)?;
+            if !handle.metadata()?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sync folder টা folder নয়",
+                ));
+            }
+            Ok(Self {
+                handle,
+                path: path.to_path_buf(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            if !std::fs::metadata(path)?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sync folder টা folder নয়",
+                ));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    /// ভিতরের নামগুলো (নাম, folder কিনা), symlink আর
+    /// অন্য ধরন বাদ, সাজানো ক্রমে।
+    fn entries(&self) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            use std::os::unix::io::AsRawFd as _;
+            // fdopendir handle এর মালিকানা নেয়, তাই dup করে
+            // আলাদা fd: আসল handle টা openat এর জন্য থাকে।
+            let dup = unsafe { libc::fcntl(self.handle.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dir = unsafe { libc::fdopendir(dup) };
+            if dir.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(dup) };
+                return Err(err);
+            }
+            let mut entries: Vec<(std::ffi::OsString, bool)> = Vec::new();
+            let mut read_err: Option<std::io::Error> = None;
+            loop {
+                // readdir শেষে null দেয়, error হলেও null:
+                // errno আগে 0 করে তবেই আলাদা করা যায়।
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    *libc::__errno_location() = 0;
+                }
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                unsafe {
+                    *libc::__error() = 0;
+                }
+                let entry = unsafe { libc::readdir(dir) };
+                if entry.is_null() {
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+                    {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error().is_some_and(|code| code != 0) {
+                            read_err = Some(err);
+                        }
+                    }
+                    break;
+                }
+                let name_bytes =
+                    unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+                if name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                let kind = unsafe { (*entry).d_type };
+                let is_dir = if kind == libc::DT_DIR {
+                    true
+                } else if kind == libc::DT_REG {
+                    false
+                } else if kind == libc::DT_UNKNOWN {
+                    // কিছু filesystem ধরন দেয় না: handle-
+                    // সাপেক্ষে lstat করে জানা, symlink বাদ।
+                    let cname = match std::ffi::CString::new(name_bytes) {
+                        Ok(cname) => cname,
+                        Err(_) => continue,
+                    };
+                    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                    let ok = unsafe {
+                        libc::fstatat(
+                            self.handle.as_raw_fd(),
+                            cname.as_ptr(),
+                            &mut stat,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    if ok != 0 {
+                        continue;
+                    }
+                    if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                        true
+                    } else if stat.st_mode & libc::S_IFMT == libc::S_IFREG {
+                        false
+                    } else {
+                        continue;
+                    }
+                } else {
+                    // Symlink সহ বাকি সব বাদ।
+                    continue;
+                };
+                entries.push((std::ffi::OsString::from_vec(name_bytes.to_vec()), is_dir));
+            }
+            unsafe { libc::closedir(dir) };
+            if let Some(err) = read_err {
+                return Err(err);
+            }
+            entries.sort();
+            Ok(entries)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut entries: Vec<(std::ffi::OsString, bool)> = Vec::new();
+            for entry in std::fs::read_dir(&self.path)? {
+                let entry = entry?;
+                if let Ok(kind) = entry.file_type() {
+                    if !kind.is_symlink() && (kind.is_file() || kind.is_dir()) {
+                        entries.push((entry.file_name(), kind.is_dir()));
+                    }
+                }
+            }
+            entries.sort();
+            Ok(entries)
+        }
+    }
+
+    /// Subfolder খোলা, symlink/junction ধরে নয়: মাঝে
+    /// বদলে গেলে error, বাইরে যাওয়া নয়।
+    fn open_child(&self, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        if !sync_name_ok(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "subfolder এর নাম ঠিক নয়",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let handle = self.open_at(name, true)?;
+            Ok(Self { handle })
+        }
+        #[cfg(windows)]
+        {
+            let handle = self.open_relative(name, true)?;
+            Ok(Self {
+                handle,
+                path: self.path.join(name),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let path = self.path.join(name);
+            let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "subfolder বদলে গেছে",
                 ));
             }
-        }
-        std::fs::canonicalize(dir)
-    };
-    let before = check(dir)?;
-    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        // DirEntry র file_type symlink অনুসরণ করে না, তবে
-        // Windows এ folder symlink/junction এর is_dir() ও
-        // true, তাই symlink স্পষ্ট করে বাদ।
-        if let Ok(kind) = entry.file_type() {
-            if !kind.is_symlink() && (kind.is_file() || kind.is_dir()) {
-                entries.push((entry.path(), kind.is_dir()));
-            }
+            Ok(Self { path })
         }
     }
-    if check(dir)? != before {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "folder পড়ার মাঝে বদলে গেছে",
-        ));
+
+    /// File খোলা handle-সাপেক্ষে, symlink ধরে নয়।
+    /// খোলা handle টাই hash/encrypt এ যায়।
+    fn open_file(&self, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
+        if !sync_name_ok(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file এর নাম ঠিক নয়",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            self.open_at(name, false)
+        }
+        #[cfg(windows)]
+        {
+            self.open_relative(name, false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            open_regular_nofollow(&self.path.join(name))
+        }
     }
-    entries.sort();
-    Ok(entries)
+
+    #[cfg(unix)]
+    fn open_at(&self, name: &std::ffi::OsStr, dir: bool) -> std::io::Result<std::fs::File> {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+        let cname = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "নামে NUL আছে"))?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if dir {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), cname.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if dir != meta.is_dir() || (!dir && !meta.is_file()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sync entry বদলে গেছে",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Windows: NtCreateFile, RootDirectory এই folder এর
+    /// handle, OBJ_DONT_REPARSE দিয়ে কোনো component ই
+    /// symlink/junction ধরে বাইরে যাবে না।
+    #[cfg(windows)]
+    fn open_relative(&self, name: &std::ffi::OsStr, dir: bool) -> std::io::Result<std::fs::File> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        #[repr(C)]
+        struct ObjectAttributes {
+            length: u32,
+            root_directory: *mut std::ffi::c_void,
+            object_name: *mut UnicodeString,
+            attributes: u32,
+            security_descriptor: *mut std::ffi::c_void,
+            security_quality_of_service: *mut std::ffi::c_void,
+        }
+        #[repr(C)]
+        struct IoStatusBlock {
+            status: isize,
+            information: usize,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtCreateFile(
+                file_handle: *mut *mut std::ffi::c_void,
+                desired_access: u32,
+                object_attributes: *mut ObjectAttributes,
+                io_status_block: *mut IoStatusBlock,
+                allocation_size: *mut i64,
+                file_attributes: u32,
+                share_access: u32,
+                create_disposition: u32,
+                create_options: u32,
+                ea_buffer: *mut std::ffi::c_void,
+                ea_length: u32,
+            ) -> i32;
+            fn RtlNtStatusToDosError(status: i32) -> u32;
+        }
+        let mut wide: Vec<u16> = name.encode_wide().collect();
+        let byte_len = u16::try_from(wide.len().saturating_mul(2))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "নাম অনেক লম্বা"))?;
+        let mut unicode = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: wide.as_mut_ptr(),
+        };
+        let mut attrs = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: self.handle.as_raw_handle(),
+            object_name: &mut unicode,
+            // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+            attributes: 0x40 | 0x1000,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut io_status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // FILE_READ_DATA/FILE_LIST_DIRECTORY (0x1) |
+        // FILE_READ_ATTRIBUTES (0x80) | SYNCHRONIZE.
+        let desired_access = 0x1 | 0x80 | 0x0010_0000;
+        // FILE_SHARE_READ | WRITE | DELETE: খোলা থাকলেও
+        // অন্য app file টা বদলাতে/মুছতে পারবে, sync আটকাবে না।
+        let share_access = 0x1 | 0x2 | 0x4;
+        // FILE_OPEN, FILE_DIRECTORY_FILE বা
+        // FILE_NON_DIRECTORY_FILE, সাথে synchronous IO।
+        let create_options = if dir { 0x1 } else { 0x40 } | 0x20;
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw,
+                desired_access,
+                &mut attrs,
+                &mut io_status,
+                std::ptr::null_mut(),
+                0,
+                share_access,
+                1,
+                create_options,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 {
+            let dos = unsafe { RtlNtStatusToDosError(status) };
+            return Err(std::io::Error::from_raw_os_error(dos as i32));
+        }
+        let file = unsafe { std::fs::File::from_raw_handle(raw) };
+        let meta = file.metadata()?;
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT থাকলে বাতিল, যদিও
+        // OBJ_DONT_REPARSE আগেই আটকানোর কথা।
+        if meta.file_attributes() & 0x400 != 0 || dir != meta.is_dir() || (!dir && !meta.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sync entry বদলে গেছে",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Stack এ অপেক্ষমাণ subfolder: handle এখনই খোলা নয়,
+/// parent handle আর নাম ধরে রাখা, পালা এলে খুলবে।
+/// সব sibling একসাথে খুলে রাখলে চওড়া গাছে fd সীমা
+/// পেরিয়ে sync বাদ পড়ত; এভাবে খোলা handle গভীরতার
+/// সমানই থাকে। Parent handle Arc বলে বদলের race ও
+/// আগের মতোই আটকায়।
+enum SyncDirSource {
+    Open(Arc<SyncDir>),
+    Child(Arc<SyncDir>, std::ffi::OsString),
+}
+
+impl SyncDirSource {
+    fn resolve(self) -> std::io::Result<Arc<SyncDir>> {
+        match self {
+            Self::Open(dir) => Ok(dir),
+            Self::Child(parent, name) => Ok(Arc::new(parent.open_child(&name)?)),
+        }
+    }
 }
 
 /// খোলা handle এর নির্দিষ্ট জায়গা থেকে পড়া, handle এর
@@ -1172,6 +1552,48 @@ impl ChannelTransport for UnavailableTransport {
     }
 }
 
+/// Settings এর সংখ্যার বৈধ সীমা: file হাতে বদলে বা নষ্ট
+/// হয়ে বিশাল মান বসলে cache সীমা কার্যত অসীম বা lock
+/// timeout overflow হয়ে সঙ্গে সঙ্গে lock হয়ে যেত।
+/// সীমার বাইরের মান নষ্ট ধরে default + জানানো হয়।
+const MAX_CACHE_LIMIT_MB: u64 = 1_048_576; // 1 TiB
+const MAX_LOCK_TIMEOUT_MIN: u64 = 1_440; // 24 ঘণ্টা
+const MAX_SPEED_LIMIT_KIB_PER_SEC: u64 = 10_000_000;
+
+/// Sync folder পথ settings file এ রাখার রূপ: newline/CR
+/// থাকা পথ আগের মতো space হয়ে নষ্ট হবে না। %, space,
+/// control অক্ষর percent-encode, বাকি হুবহু।
+fn encode_sync_folder(path: &str) -> String {
+    let mut out = String::new();
+    for ch in path.chars() {
+        if ch == '%' || ch == ' ' || (ch as u32) < 0x20 || ch as u32 == 0x7f {
+            for byte in ch.to_string().bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_sync_folder(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dark: bool,
@@ -1211,7 +1633,7 @@ impl Default for Settings {
 impl Settings {
     pub fn encode(&self) -> String {
         format!(
-            "dark={}\ndrive_enabled={}\nautostart={}\ndrive_letter={}\ncache_limit_mb={}\nlock_timeout_min={}\nupload_limit_kib_per_sec={}\ndownload_limit_kib_per_sec={}\nupload_limit_kbps={}\ndownload_limit_kbps={}\nsync_folder={}\nsync_enabled={}\n",
+            "dark={}\ndrive_enabled={}\nautostart={}\ndrive_letter={}\ncache_limit_mb={}\nlock_timeout_min={}\nupload_limit_kib_per_sec={}\ndownload_limit_kib_per_sec={}\nupload_limit_kbps={}\ndownload_limit_kbps={}\nsync_folder={}\nsync_folder_escaped={}\nsync_enabled={}\n",
             self.dark,
             self.drive_enabled,
             self.autostart,
@@ -1232,10 +1654,17 @@ impl Settings {
             self.download_limit_kib_per_sec
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
+            // পুরনো app এর জন্য আগের রূপটাও থাকে (newline
+            // থাকলে ওটা space দেখবে), নতুন app নিচের
+            // escaped রূপটাই পড়ে, পথ হুবহু ফেরে।
             self.sync_folder
                 .clone()
                 .unwrap_or_default()
                 .replace(['\n', '\r'], " "),
+            self.sync_folder
+                .as_deref()
+                .map(encode_sync_folder)
+                .unwrap_or_default(),
             self.sync_enabled,
         )
     }
@@ -1263,6 +1692,9 @@ impl Settings {
         let mut download_new: Option<Option<u64>> = None;
         let mut upload_legacy: Option<u64> = None;
         let mut download_legacy: Option<u64> = None;
+        // Escaped রূপ থাকলে সেটাই আসল পথ, পুরনো
+        // sync_folder লাইনটা শুধু পুরনো app এর জন্য।
+        let mut sync_folder_escaped: Option<Option<String>> = None;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -1297,22 +1729,30 @@ impl Settings {
                         invalid.push("drive_letter");
                     }
                 }
-                "cache_limit_mb" => match v.trim().parse() {
-                    Ok(value) => s.cache_limit_mb = value,
-                    Err(_) => invalid.push("cache_limit_mb"),
+                "cache_limit_mb" => match v.trim().parse::<u64>() {
+                    Ok(value) if value <= MAX_CACHE_LIMIT_MB => s.cache_limit_mb = value,
+                    _ => {
+                        s.cache_limit_mb = Settings::default().cache_limit_mb;
+                        invalid.push("cache_limit_mb");
+                    }
                 },
-                "lock_timeout_min" => match v.trim().parse() {
-                    Ok(value) => s.lock_timeout_min = value,
-                    Err(_) => invalid.push("lock_timeout_min"),
+                "lock_timeout_min" => match v.trim().parse::<u64>() {
+                    Ok(value) if value <= MAX_LOCK_TIMEOUT_MIN => s.lock_timeout_min = value,
+                    _ => {
+                        s.lock_timeout_min = Settings::default().lock_timeout_min;
+                        invalid.push("lock_timeout_min");
+                    }
                 },
                 "upload_limit_kib_per_sec" => {
                     let v = v.trim();
                     upload_new = if v.is_empty() {
                         Some(None)
                     } else {
-                        match v.parse() {
-                            Ok(value) => Some(Some(value)),
-                            Err(_) => {
+                        match v.parse::<u64>() {
+                            Ok(value) if (1..=MAX_SPEED_LIMIT_KIB_PER_SEC).contains(&value) => {
+                                Some(Some(value))
+                            }
+                            _ => {
                                 invalid.push("upload_limit_kib_per_sec");
                                 None
                             }
@@ -1324,9 +1764,11 @@ impl Settings {
                     download_new = if v.is_empty() {
                         Some(None)
                     } else {
-                        match v.parse() {
-                            Ok(value) => Some(Some(value)),
-                            Err(_) => {
+                        match v.parse::<u64>() {
+                            Ok(value) if (1..=MAX_SPEED_LIMIT_KIB_PER_SEC).contains(&value) => {
+                                Some(Some(value))
+                            }
+                            _ => {
                                 invalid.push("download_limit_kib_per_sec");
                                 None
                             }
@@ -1338,9 +1780,11 @@ impl Settings {
                     upload_legacy = if v.is_empty() {
                         None
                     } else {
-                        match v.parse() {
-                            Ok(value) => Some(value),
-                            Err(_) => {
+                        match v.parse::<u64>() {
+                            Ok(value) if (1..=MAX_SPEED_LIMIT_KIB_PER_SEC).contains(&value) => {
+                                Some(value)
+                            }
+                            _ => {
                                 invalid.push("upload_limit_kbps");
                                 None
                             }
@@ -1352,9 +1796,11 @@ impl Settings {
                     download_legacy = if v.is_empty() {
                         None
                     } else {
-                        match v.parse() {
-                            Ok(value) => Some(value),
-                            Err(_) => {
+                        match v.parse::<u64>() {
+                            Ok(value) if (1..=MAX_SPEED_LIMIT_KIB_PER_SEC).contains(&value) => {
+                                Some(value)
+                            }
+                            _ => {
                                 invalid.push("download_limit_kbps");
                                 None
                             }
@@ -1369,12 +1815,29 @@ impl Settings {
                         Some(v.to_string())
                     };
                 }
+                "sync_folder_escaped" => {
+                    let v = v.trim();
+                    sync_folder_escaped = if v.is_empty() {
+                        Some(None)
+                    } else {
+                        match decode_sync_folder(v) {
+                            Some(path) => Some(Some(path)),
+                            None => {
+                                invalid.push("sync_folder");
+                                None
+                            }
+                        }
+                    };
+                }
                 "sync_enabled" => match parse_bool(v) {
                     Some(value) => s.sync_enabled = value,
                     None => invalid.push("sync_enabled"),
                 },
                 _ => {}
             }
+        }
+        if let Some(folder) = sync_folder_escaped {
+            s.sync_folder = folder;
         }
         s.upload_limit_kib_per_sec = upload_new.unwrap_or(upload_legacy);
         s.download_limit_kib_per_sec = download_new.unwrap_or(download_legacy);
@@ -2483,7 +2946,7 @@ impl PreparedEnqueue {
         if let Some(parent) = self.spool_root.parent() {
             sync_dir(parent)?;
         }
-        let file_key = FileKey::generate();
+        let file_key = FileKey::try_generate()?;
         let mut spooled: Vec<(PartMeta, PathBuf)> = Vec::new();
         let mut current_part: Option<(u32, std::fs::File, PathBuf)> = None;
         // Positional: clone করা handle এর offset hash এর
@@ -2545,7 +3008,7 @@ impl PreparedEnqueue {
             folder: self.folder,
             name: self.name.clone(),
             manifest,
-            wrapped_file_key: wrap_file_key(&self.dmk, &file_key),
+            wrapped_file_key: wrap_file_key(&self.dmk, &file_key)?,
             revision: self
                 .replacing
                 .as_ref()
@@ -3929,11 +4392,31 @@ impl<T: ChannelTransport> Engine<T> {
         )
     }
 
-    fn session_wrap_key(&mut self) -> MasterKey {
-        if self.session_wrap_key.is_none() {
-            self.session_wrap_key = Some(zeroize::Zeroizing::new(MasterKey::generate().0));
+    /// নতুন session wrap key বানানো। OS random ব্যর্থ হলে
+    /// panic নয়: চাবি নেই বলে ধরা হয়, session মোড়ানো হবে
+    /// না, passphrase পথ থাকবে, কারণটা জানানো হয়।
+    fn rotate_session_wrap_key(&mut self) -> bool {
+        match MasterKey::try_generate() {
+            Ok(key) => {
+                self.session_wrap_key = Some(zeroize::Zeroizing::new(key.0));
+                self.session_wrap_key_persisted = false;
+                true
+            }
+            Err(_) => {
+                self.session_wrap_key = None;
+                self.session_wrap_key_persisted = false;
+                self.session_error =
+                    Some("session wrap key বানানো যায়নি, passphrase ছাড়া আবার খুলবে না".into());
+                false
+            }
         }
-        MasterKey(**self.session_wrap_key.as_ref().unwrap())
+    }
+
+    fn session_wrap_key(&mut self) -> Option<MasterKey> {
+        if self.session_wrap_key.is_none() && !self.rotate_session_wrap_key() {
+            return None;
+        }
+        self.session_wrap_key.as_ref().map(|key| MasterKey(**key))
     }
 
     fn save_session(&mut self) {
@@ -3961,7 +4444,9 @@ impl<T: ChannelTransport> Engine<T> {
                 Some("session wrap key save হয়নি, passphrase ছাড়া আবার খুলবে না".to_string());
             return;
         }
-        let wrap_key = self.session_wrap_key();
+        let Some(wrap_key) = self.session_wrap_key() else {
+            return;
+        };
         let aad = format!(
             "td-session-v3:{}:{}:{}",
             channel.id,
@@ -4415,6 +4900,62 @@ impl<T: ChannelTransport> Engine<T> {
     /// watermark/seen লেখা থাকে, পরের load এ gap আর ফেরে না।
     pub fn journal_gap_pending(&self) -> bool {
         self.index_incomplete && self.journal_gap_only
+    }
+
+    /// Rollback anchor (snapshot-head.txt) পড়া যায়নি বলে
+    /// unlock বন্ধ আছে কিনা। UI তে repair এর পথ দেখানোর
+    /// জন্য, নইলে এক byte নষ্ট হলেই vault চিরদিনের জন্য
+    /// আটকে যেত, file হাতে সারানো ছাড়া পথ থাকত না।
+    pub fn known_head_repair_pending(&self) -> bool {
+        self.known_head_unreadable
+    }
+
+    /// নষ্ট anchor মেনে নিয়ে repair: ব্যবহারকারী নিজে
+    /// passphrase দিয়ে নিশ্চিত করলেই কেবল। Passphrase দিয়ে
+    /// আসল descriptor খুলে channel এর বর্তমান অবস্থাই নতুন
+    /// anchor ধরা হয়, anchor file আবার লেখা হয়, তারপর
+    /// স্বাভাবিক unlock অবস্থায় থাকে।
+    ///
+    /// সতর্কতা: anchor নষ্ট থাকা অবস্থায় channel এ পুরনো
+    /// descriptor ফেরানো থাকলে এই repair সেটাই মেনে নেবে।
+    /// তাই UI তে পরিষ্কার সতর্কতা দিয়ে ব্যবহারকারীর নিজের
+    /// সিদ্ধান্তেই এই পথ। ভুল passphrase এ কিছুই বদলায়
+    /// না, flag আগের মতোই থাকে। আংশিক পড়া anchor সারি
+    /// থেকে জানা generation এর চেয়ে পুরনো descriptor হলে
+    /// unlock নিজেই আটকাবে, repair ও হবে না।
+    pub fn repair_known_head_anchor(&mut self, passphrase: &str) -> Result<()> {
+        if !self.known_head_unreadable {
+            return Err(state_err("anchor repair এর অবস্থা নেই"));
+        }
+        let dir = self
+            .state_dir
+            .clone()
+            .ok_or_else(|| state_err("local state folder জানা নেই, anchor repair হবে না"))?;
+        // সাময়িকভাবে flag তুলে স্বাভাবিক unlock পথেই যাচাই:
+        // passphrase, descriptor MAC, generation, scan, সব
+        // যাচাই হুবহু একই থাকে, আলাদা দুর্বল পথ বানানো নয়।
+        self.known_head_unreadable = false;
+        if let Err(e) = self.unlock(passphrase) {
+            // ব্যর্থ হলে fail-closed অবস্থা ফিরিয়ে দেওয়া:
+            // flag, restriction, incomplete সব আগের মতো।
+            self.known_head_unreadable = true;
+            self.restrictions_unknown = true;
+            self.index_incomplete = true;
+            return Err(e);
+        }
+        // Unlock সফল: channel এর বর্তমান অবস্থা মেনে নেওয়া
+        // হয়েছে। পুরনো commit hash এর দাবি আর থাকবে না,
+        // anchor file নতুন করে লেখা হবে যাতে পরের restart
+        // এ আবার আটকায় না।
+        self.expected_snapshot_head_hash = None;
+        if let Err(e) = self.save_local_state(&dir) {
+            // Anchor লেখা যায়নি: এই session খোলা থাকলেও
+            // repair সম্পূর্ণ নয়, পরের restart এ আবার
+            // আটকাবে। চুপচাপ সফল বলা নয়।
+            self.known_head_unreadable = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn accept_journal_gap_and_repair(&mut self, now: i64) -> Result<()> {
@@ -4954,7 +5495,7 @@ impl<T: ChannelTransport> Engine<T> {
                 "এই channel এ আগেই Tele Stash data আছে, নতুন vault বসানো হয়নি। আগের passphrase দিয়ে খুলুন।",
             ));
         }
-        let dmk = MasterKey::generate();
+        let dmk = MasterKey::try_generate()?;
         let (recovery, codes) = RecoveryCodeSet::generate(&dmk, self.kdf)?;
         let mut descriptor = VaultDescriptor {
             drive_id: random_id(),
@@ -5933,12 +6474,18 @@ impl<T: ChannelTransport> Engine<T> {
         // (fail-closed: session খুলবে না, passphrase লাগবে);
         // মোছাও ব্যর্থ হলে এই চলতি অবস্থায় session restore
         // বন্ধ আর কারণটা জানানো হয়।
-        self.session_wrap_key = Some(zeroize::Zeroizing::new(MasterKey::generate().0));
-        self.session_wrap_key_persisted = false;
+        // নতুন চাবি বানানো না গেলেও lock fail-open হবে না:
+        // পুরনো চাবির file মুছে দেওয়া হয়, session খুলবে না।
+        let rotated = self.rotate_session_wrap_key();
         if let Some(dir) = self.state_dir.clone() {
             let wrap_path = dir.join(SESSION_WRAP_KEY_FILE);
-            let key = **self.session_wrap_key.as_ref().unwrap();
-            match write_atomic(&wrap_path, &key) {
+            let written = if rotated {
+                let key = **self.session_wrap_key.as_ref().unwrap();
+                write_atomic(&wrap_path, &key)
+            } else {
+                Err(state_err("OS random unavailable"))
+            };
+            match written {
                 Ok(()) => self.session_wrap_key_persisted = true,
                 Err(e) => {
                     if std::fs::remove_file(&wrap_path).is_err() && wrap_path.exists() {
@@ -8407,7 +8954,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let folder = current.folder;
         let name = current.name.clone();
-        self.prepare_enqueue_inner(folder, &name, path, Some(current), now, false)
+        self.prepare_enqueue_inner(folder, &name, path, Some(current), now, None)
     }
 
     /// Autosync replace: symlink না ধরে খোলা handle থেকে।
@@ -8428,7 +8975,44 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let folder = current.folder;
         let name = current.name.clone();
-        self.prepare_enqueue_inner(folder, &name, path, Some(current), now, true)
+        self.prepare_enqueue_inner(
+            folder,
+            &name,
+            path,
+            Some(current),
+            now,
+            Some(open_regular_nofollow(path)?),
+        )
+    }
+
+    /// Autosync replace, parent handle সাপেক্ষে খোলা file
+    /// handle থেকে: path দিয়ে আবার খোলা নয়, parent
+    /// বদলের race এ বাইরের file আসবে না।
+    pub fn prepare_enqueue_replace_upload_file_handle(
+        &mut self,
+        file_id: FileId,
+        file: std::fs::File,
+        now: i64,
+    ) -> Result<PreparedEnqueue> {
+        let current = self
+            .index
+            .files
+            .get(&file_id)
+            .cloned()
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
+        if current.trashed {
+            return Err(state_err("trash এ থাকা file বদলানো যাবে না, আগে restore করুন"));
+        }
+        let folder = current.folder;
+        let name = current.name.clone();
+        self.prepare_enqueue_inner(
+            folder,
+            &name,
+            Path::new(&name),
+            Some(current),
+            now,
+            Some(file),
+        )
     }
 
     fn prepare_enqueue_inner(
@@ -8438,7 +9022,7 @@ impl<T: ChannelTransport> Engine<T> {
         path: &Path,
         replacing: Option<FileEntry>,
         now: i64,
-        nofollow: bool,
+        source_file: Option<std::fs::File>,
     ) -> Result<PreparedEnqueue> {
         let dmk = self.require_unlocked()?.clone();
         self.check_folder_usable(&folder)?;
@@ -8447,14 +9031,9 @@ impl<T: ChannelTransport> Engine<T> {
         } else {
             validate_name(name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
         }
-        // Autosync এ handle আগেই খুলে যাচাই: enumeration এর
-        // পর symlink বসলে এখানেই বাতিল, আর handle টাই
-        // hash/encrypt পর্যন্ত থাকে।
-        let source_file = if nofollow {
-            Some(open_regular_nofollow(path)?)
-        } else {
-            None
-        };
+        // Autosync এ handle আগেই খুলে যাচাই করা: ওই
+        // handle টাই hash/encrypt পর্যন্ত থাকে, path বদলে
+        // symlink বসালেও বাইরের content যাবে না।
         let meta = match &source_file {
             Some(file) => file.metadata()?,
             None => std::fs::metadata(path)?,
@@ -8750,7 +9329,7 @@ impl<T: ChannelTransport> Engine<T> {
         file_id: FileId,
         spool_dir: &Path,
     ) -> Result<u64> {
-        let file_key = FileKey::generate();
+        let file_key = FileKey::try_generate()?;
         let mut spooled: Vec<(PartMeta, PathBuf)> = Vec::new();
         // Chunk record ধরে spool file এ লেখা: part যত বড়ই
         // হোক (default 512MiB) RAM এ একটা chunk ই থাকে।
@@ -8805,7 +9384,7 @@ impl<T: ChannelTransport> Engine<T> {
             folder,
             name: name.to_string(),
             manifest,
-            wrapped_file_key: wrap_file_key(dmk, &file_key),
+            wrapped_file_key: wrap_file_key(dmk, &file_key)?,
             revision: replacing
                 .as_ref()
                 .map(|e| e.revision.saturating_add(1))
@@ -8886,7 +9465,7 @@ impl<T: ChannelTransport> Engine<T> {
         name: &str,
         now: i64,
     ) -> Result<PreparedEnqueue> {
-        self.prepare_enqueue_inner(folder, name, path, None, now, false)
+        self.prepare_enqueue_inner(folder, name, path, None, now, None)
     }
 
     /// Autosync নতুন file: symlink না ধরে খোলা handle থেকে।
@@ -8897,7 +9476,55 @@ impl<T: ChannelTransport> Engine<T> {
         name: &str,
         now: i64,
     ) -> Result<PreparedEnqueue> {
-        self.prepare_enqueue_inner(folder, name, path, None, now, true)
+        self.prepare_enqueue_inner(
+            folder,
+            name,
+            path,
+            None,
+            now,
+            Some(open_regular_nofollow(path)?),
+        )
+    }
+
+    /// Autosync নতুন file, parent handle সাপেক্ষে খোলা
+    /// handle থেকে।
+    pub fn prepare_enqueue_upload_file_as_handle(
+        &mut self,
+        folder: FolderId,
+        file: std::fs::File,
+        name: &str,
+        now: i64,
+    ) -> Result<PreparedEnqueue> {
+        self.prepare_enqueue_inner(folder, name, Path::new(name), None, now, Some(file))
+    }
+
+    /// Autosync এক ধাপে (non-shared পথ): handle দিয়েই
+    /// hash/encrypt/finish।
+    pub fn enqueue_upload_file_handle(
+        &mut self,
+        folder: FolderId,
+        file: std::fs::File,
+        name: &str,
+        now: i64,
+    ) -> Result<u64> {
+        let prepared = self.prepare_enqueue_upload_file_as_handle(folder, file, name, now)?;
+        let known = prepared.hash_source()?;
+        self.check_prepared_enqueue(&prepared, known, now)?;
+        let spool = prepared.execute()?;
+        self.finish_enqueue(spool, now)
+    }
+
+    pub fn enqueue_replace_upload_file_handle(
+        &mut self,
+        file_id: FileId,
+        file: std::fs::File,
+        now: i64,
+    ) -> Result<u64> {
+        let prepared = self.prepare_enqueue_replace_upload_file_handle(file_id, file, now)?;
+        let known = prepared.hash_source()?;
+        self.check_prepared_enqueue(&prepared, known, now)?;
+        let spool = prepared.execute()?;
+        self.finish_enqueue(spool, now)
     }
 
     /// Autosync এক ধাপে (non-shared পথ): no-follow handle
@@ -10698,11 +11325,35 @@ impl<T: ChannelTransport> Engine<T> {
         // (drive folder, local folder, গভীরতা)।
         // Stack দিয়ে ঘোরা, recursion নয়: অস্বাভাবিক গভীর
         // গাছে stack overflow নয়, সীমা পেরোলে error জানানো।
-        let mut stack: Vec<(FolderId, PathBuf, usize)> = vec![(folder, dir.to_path_buf(), 0)];
-        while let Some((folder, dir, depth)) = stack.pop() {
-            // Identity যাচাইসহ পড়া: মাঝে folder বদলে
-            // symlink/junction বসলে entries বাতিল।
-            let entries = match sync_read_dir(&dir, depth == 0) {
+        // Root একবার handle এ খোলা, তারপর সবকিছু ওই
+        // handle সাপেক্ষে: মাঝে parent বদলে symlink
+        // বসালেও বাইরের file sync হবে না।
+        let root = SyncDir::open_root(dir)?;
+        // (drive parent folder, local folder এর উৎস,
+        // drive এ বানানোর নাম, গভীরতা)। নাম থাকলে folder
+        // টা খোলার পরেই drive রূপ বানানো হয়, খুলতে না
+        // পারলে খালি folder drive এ ওঠে না।
+        let mut stack: Vec<(FolderId, SyncDirSource, Option<String>, usize)> =
+            vec![(folder, SyncDirSource::Open(Arc::new(root)), None, 0)];
+        while let Some((parent, source, sub_name, depth)) = stack.pop() {
+            let dir = match source.resolve() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    errors.push(format!("subfolder sync হয়নি: {e}"));
+                    continue;
+                }
+            };
+            let folder = match &sub_name {
+                Some(name) => match self.sync_subfolder(parent, name, now) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        errors.push(format!("subfolder sync হয়নি: {e}"));
+                        continue;
+                    }
+                },
+                None => parent,
+            };
+            let entries = match dir.entries() {
                 Ok(entries) => entries,
                 Err(e) if depth == 0 => return Err(e.into()),
                 Err(e) => {
@@ -10710,17 +11361,14 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
             };
-            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
-            for (path, is_dir) in entries {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            let mut subdirs: Vec<(std::ffi::OsString, String)> = Vec::new();
+            for (entry_name, is_dir) in entries {
+                let name = entry_name.to_string_lossy().to_string();
                 if name.is_empty() || name.starts_with('.') {
                     continue;
                 }
                 if is_dir {
-                    subdirs.push((path, name));
+                    subdirs.push((entry_name, name));
                     continue;
                 }
                 let existing = self
@@ -10738,13 +11386,21 @@ impl<T: ChannelTransport> Engine<T> {
                 // আগে শুধু hash মিলিয়ে দেখা: একই content হলে
                 // encrypt/spool কিছুই হবে না। প্রতি sync এ পুরো
                 // folder আবার encrypt করা আগের আচরণ ছিল।
+                // File টা parent handle সাপেক্ষে একবারই খোলা:
+                // hash যাচাই আর queue দুটোই ওই handle থেকে।
+                let file = match dir.open_file(&entry_name) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        errors.push(format!("file পড়া যায়নি: {e}"));
+                        continue;
+                    }
+                };
                 if let Some((_, hash, len)) = existing {
-                    match open_regular_nofollow(&path).and_then(|f| {
-                        hash_reader(f).map_err(|e| match e {
-                            EngineError::Io(io) => io,
-                            other => std::io::Error::other(other.to_string()),
-                        })
-                    }) {
+                    match file
+                        .try_clone()
+                        .map_err(EngineError::from)
+                        .and_then(hash_reader)
+                    {
                         Ok((file_hash, file_len)) if file_hash == hash && file_len == len => {
                             continue;
                         }
@@ -10763,8 +11419,8 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
                 let result = match existing {
-                    Some((id, _, _)) => self.enqueue_replace_upload_file_nofollow(id, &path, now),
-                    None => self.enqueue_upload_file_nofollow(folder, &path, now),
+                    Some((id, _, _)) => self.enqueue_replace_upload_file_handle(id, file, now),
+                    None => self.enqueue_upload_file_handle(folder, file, &name, now),
                 };
                 match result {
                     Ok(_) => queued += 1,
@@ -10776,18 +11432,19 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
             // উল্টো করে stack এ, যাতে সাজানো ক্রমেই ঘোরা হয়।
-            for (path, name) in subdirs.into_iter().rev() {
+            for (entry_name, name) in subdirs.into_iter().rev() {
                 if depth >= 32 {
                     errors.push("folder অনেক গভীর, sync হয়নি".to_string());
                     continue;
                 }
-                match self.sync_subfolder(folder, &name, now) {
-                    Ok(child) => stack.push((child, path, depth + 1)),
-                    // একটা subfolder আটকালে (নাম চলবে না, একই
-                    // নামে file আছে) বাকিগুলো থামবে না, তবে
-                    // চুপচাপ বাদও নয়, error এ জানানো হয়।
-                    Err(e) => errors.push(format!("subfolder sync হয়নি: {e}")),
-                }
+                // Handle এখনই নয়, পালা এলে parent সাপেক্ষে
+                // খুলবে: বদলে symlink বসলে তখনই error।
+                stack.push((
+                    folder,
+                    SyncDirSource::Child(dir.clone(), entry_name),
+                    Some(name),
+                    depth + 1,
+                ));
             }
         }
         if !errors.is_empty() {
@@ -10877,11 +11534,34 @@ impl<T: ChannelTransport> Engine<T> {
         }
         let mut queued = 0;
         let mut errors: Vec<String> = Vec::new();
-        let mut stack: Vec<(FolderId, PathBuf, usize)> = vec![(folder, dir.to_path_buf(), 0)];
-        while let Some((folder, dir, depth)) = stack.pop() {
-            // Identity যাচাইসহ পড়া: মাঝে folder বদলে
-            // symlink/junction বসলে entries বাতিল।
-            let entries = match sync_read_dir(&dir, depth == 0) {
+        let root = SyncDir::open_root(dir)?;
+        let mut stack: Vec<(FolderId, SyncDirSource, Option<String>, usize)> =
+            vec![(folder, SyncDirSource::Open(Arc::new(root)), None, 0)];
+        while let Some((parent, source, sub_name, depth)) = stack.pop() {
+            let dir = match source.resolve() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    errors.push(format!("subfolder sync হয়নি: {e}"));
+                    continue;
+                }
+            };
+            let folder = match &sub_name {
+                Some(name) => {
+                    let child = {
+                        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+                        engine.sync_subfolder(parent, name, now)
+                    };
+                    match child {
+                        Ok(child) => child,
+                        Err(e) => {
+                            errors.push(format!("subfolder sync হয়নি: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                None => parent,
+            };
+            let entries = match dir.entries() {
                 Ok(entries) => entries,
                 Err(e) if depth == 0 => return Err(e.into()),
                 Err(e) => {
@@ -10889,17 +11569,14 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
             };
-            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
-            for (path, is_dir) in entries {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            let mut subdirs: Vec<(std::ffi::OsString, String)> = Vec::new();
+            for (entry_name, is_dir) in entries {
+                let name = entry_name.to_string_lossy().to_string();
                 if name.is_empty() || name.starts_with('.') {
                     continue;
                 }
                 if is_dir {
-                    subdirs.push((path, name));
+                    subdirs.push((entry_name, name));
                     continue;
                 }
                 let (existing, pending_same) = {
@@ -10922,13 +11599,19 @@ impl<T: ChannelTransport> Engine<T> {
                         .any(|p| p.entry.folder == folder && names_collide(&p.entry.name, &name));
                     (existing, pending_same)
                 };
+                let file = match dir.open_file(&entry_name) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        errors.push(format!("file পড়া যায়নি: {e}"));
+                        continue;
+                    }
+                };
                 if let Some((_, hash, len)) = existing {
-                    match open_regular_nofollow(&path).and_then(|f| {
-                        hash_reader(f).map_err(|e| match e {
-                            EngineError::Io(io) => io,
-                            other => std::io::Error::other(other.to_string()),
-                        })
-                    }) {
+                    match file
+                        .try_clone()
+                        .map_err(EngineError::from)
+                        .and_then(hash_reader)
+                    {
                         Ok((file_hash, file_len)) if file_hash == hash && file_len == len => {
                             continue;
                         }
@@ -10948,11 +11631,11 @@ impl<T: ChannelTransport> Engine<T> {
                     let prepared = {
                         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
                         match existing {
-                            Some((id, _, _)) => engine
-                                .prepare_enqueue_replace_upload_file_nofollow(id, &path, now)?,
-                            None => engine.prepare_enqueue_upload_file_as_nofollow(
-                                folder, &path, &name, now,
-                            )?,
+                            Some((id, _, _)) => {
+                                engine.prepare_enqueue_replace_upload_file_handle(id, file, now)?
+                            }
+                            None => engine
+                                .prepare_enqueue_upload_file_as_handle(folder, file, &name, now)?,
                         }
                     };
                     let known = prepared.hash_source()?;
@@ -10970,19 +11653,17 @@ impl<T: ChannelTransport> Engine<T> {
                     Err(e) => errors.push(format!("file queue তে যায়নি: {e}")),
                 }
             }
-            for (path, name) in subdirs.into_iter().rev() {
+            for (entry_name, name) in subdirs.into_iter().rev() {
                 if depth >= 32 {
                     errors.push("folder অনেক গভীর, sync হয়নি".to_string());
                     continue;
                 }
-                let child = {
-                    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    engine.sync_subfolder(folder, &name, now)
-                };
-                match child {
-                    Ok(child) => stack.push((child, path, depth + 1)),
-                    Err(e) => errors.push(format!("subfolder sync হয়নি: {e}")),
-                }
+                stack.push((
+                    folder,
+                    SyncDirSource::Child(dir.clone(), entry_name),
+                    Some(name),
+                    depth + 1,
+                ));
             }
         }
         if !errors.is_empty() {
@@ -11596,11 +12277,12 @@ impl<T: ChannelTransport> Engine<T> {
         // Session wrap key গোপন file এ। State commit এর hash
         // তালিকায় নয়: গোপন চাবির hash রাখার দরকার নেই, নষ্ট
         // হলে session খুলবে না, passphrase পথ আছে।
-        if self.session_wrap_key.is_none() {
+        if self.session_wrap_key.is_none() && !self.rotate_session_wrap_key() {
             // Load ছাড়া save হলেও চাবি বানিয়ে file এই বসবে,
-            // memory তে ঝুলে থাকবে না।
-            self.session_wrap_key = Some(zeroize::Zeroizing::new(MasterKey::generate().0));
-            self.session_wrap_key_persisted = false;
+            // memory তে ঝুলে থাকবে না। বানানো না গেলে পুরনো
+            // চাবির file ও থাকবে না, save থামবে।
+            let _ = std::fs::remove_file(dir.join(SESSION_WRAP_KEY_FILE));
+            return Err(state_err("session wrap key বানানো যায়নি"));
         }
         if let Some(key) = &self.session_wrap_key {
             let key = **key;
@@ -11899,11 +12581,15 @@ impl<T: ChannelTransport> Engine<T> {
             }
             None => {
                 if self.session_wrap_key.is_none() {
-                    self.session_wrap_key = Some(zeroize::Zeroizing::new(MasterKey::generate().0));
-                    self.session_wrap_key_persisted = false;
+                    self.rotate_session_wrap_key();
                 }
-                let key = **self.session_wrap_key.as_ref().unwrap();
-                match write_atomic(&wrap_path, &key) {
+                // চাবি বানানো না গেলে লেখার কিছু নেই: session
+                // মোড়ানো হবে না, passphrase পথ থাকবে।
+                let written = match &self.session_wrap_key {
+                    Some(key) => write_atomic(&wrap_path, &**key),
+                    None => Err(state_err("OS random unavailable")),
+                };
+                match written {
                     Ok(()) => self.session_wrap_key_persisted = true,
                     Err(e) => {
                         // চাবি memory তেই থাকল: session মোড়ানো
@@ -12820,6 +13506,51 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_numeric_ranges_and_sync_folder_round_trip() {
+        // সীমার বাইরের মান default + invalid তালিকায়,
+        // চুপচাপ অসীম cache / সঙ্গে সঙ্গে lock নয়।
+        let (settings, invalid) = Settings::decode_reported(
+            "cache_limit_mb=18446744073709551615\nlock_timeout_min=999999999\nupload_limit_kib_per_sec=0\ndownload_limit_kib_per_sec=99999999999\n",
+        );
+        assert_eq!(
+            invalid,
+            vec![
+                "cache_limit_mb",
+                "lock_timeout_min",
+                "upload_limit_kib_per_sec",
+                "download_limit_kib_per_sec"
+            ]
+        );
+        assert_eq!(settings.cache_limit_mb, Settings::default().cache_limit_mb);
+        assert_eq!(settings.lock_timeout_min, 0);
+        assert_eq!(settings.upload_limit_kib_per_sec, None);
+        // সীমার ভিতরের মান হুবহু থাকে, প্রান্তসহ।
+        let (settings, invalid) = Settings::decode_reported(
+            "cache_limit_mb=1048576\nlock_timeout_min=1440\nupload_limit_kib_per_sec=1\n",
+        );
+        assert!(invalid.is_empty(), "{invalid:?}");
+        assert_eq!(settings.cache_limit_mb, 1_048_576);
+        assert_eq!(settings.lock_timeout_min, 1_440);
+        assert_eq!(settings.upload_limit_kib_per_sec, Some(1));
+        // Newline/CR/space/% থাকা পথ encode-decode এ হুবহু।
+        let settings = Settings {
+            sync_folder: Some("/tmp/my folder\nline2\r100%".to_string()),
+            ..Settings::default()
+        };
+        let (decoded, invalid) = Settings::decode_reported(&settings.encode());
+        assert!(invalid.is_empty(), "{invalid:?}");
+        assert_eq!(decoded.sync_folder, settings.sync_folder);
+        // পুরনো file (শুধু sync_folder লাইন) আগের মতোই পড়ে।
+        let (decoded, _) = Settings::decode_reported("sync_folder=/tmp/old folder\n");
+        assert_eq!(decoded.sync_folder.as_deref(), Some("/tmp/old folder"));
+        // নষ্ট escaped মান invalid, পুরনো লাইনে ফেরত।
+        let (decoded, invalid) =
+            Settings::decode_reported("sync_folder=/tmp/old\nsync_folder_escaped=%zz\n");
+        assert_eq!(invalid, vec!["sync_folder"]);
+        assert_eq!(decoded.sync_folder.as_deref(), Some("/tmp/old"));
     }
 
     #[test]
@@ -14478,6 +15209,46 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_snapshot_head_repair_needs_passphrase() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-head-repair-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.post_snapshot_best_effort(1_700_000_000);
+        engine.save_local_state(&dir).unwrap();
+        let channel = engine.channel.clone().unwrap();
+        let transport = engine.transport_handle();
+
+        std::fs::write(dir.join("snapshot-head.txt"), "garbage row\n").unwrap();
+        let mut fresh = Engine::with_transport_handle(transport.clone(), Settings::default())
+            .with_test_params();
+        fresh.load_local_state(&dir);
+        assert!(fresh.known_head_repair_pending());
+        login_test_engine(&mut fresh);
+        fresh.choose_existing_channel(channel).unwrap();
+        // ভুল passphrase এ repair নয়, flag আগের মতোই।
+        assert!(fresh
+            .repair_known_head_anchor("wrong words here now please")
+            .is_err());
+        assert!(fresh.known_head_repair_pending());
+        assert!(!fresh.is_unlocked());
+        // ঠিক passphrase এ ব্যবহারকারীর নিশ্চিতকরণে repair:
+        // unlock হবে, anchor file আবার লেখা হবে।
+        fresh
+            .repair_known_head_anchor("river lantern mango bridge cloud")
+            .unwrap();
+        assert!(!fresh.known_head_repair_pending());
+        assert!(fresh.is_unlocked());
+        let head_text = std::fs::read_to_string(dir.join("snapshot-head.txt")).unwrap();
+        assert!(!head_text.contains("garbage"));
+        // পরের restart এ আর আটকাবে না।
+        let mut reloaded =
+            Engine::with_transport_handle(transport, Settings::default()).with_test_params();
+        reloaded.load_local_state(&dir);
+        assert!(!reloaded.known_head_repair_pending());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn legacy_head_claimed_only_by_authentic_unlock() {
         let (mut engine, _codes) = setup_engine();
         engine.post_snapshot_best_effort(1_700_000_000);
@@ -14937,14 +15708,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sync_read_dir_refuses_symlink_subfolder() {
-        let base = std::env::temp_dir().join(format!("td-sync-link-{}", std::process::id()));
+    fn sync_dir_refuses_symlink_subfolder_and_parent_swap() {
+        use std::io::Read as _;
+        let base = std::env::temp_dir().join(format!("td-sync-parent-swap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real")).unwrap();
-        std::fs::write(base.join("real").join("a.txt"), b"x").unwrap();
-        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-        assert!(sync_read_dir(&base.join("link"), false).is_err());
-        assert_eq!(sync_read_dir(&base.join("real"), false).unwrap().len(), 1);
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::write(base.join("real").join("a.txt"), b"inside").unwrap();
+        std::fs::write(base.join("outside").join("a.txt"), b"outside").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("link")).unwrap();
+        let root = SyncDir::open_root(&base).unwrap();
+        // Symlink subfolder খুলবে না, আসলটা খুলবে।
+        assert!(root.open_child(std::ffi::OsStr::new("link")).is_err());
+        let real = root.open_child(std::ffi::OsStr::new("real")).unwrap();
+        assert_eq!(real.entries().unwrap().len(), 1);
+        // Parent swap race: child handle খোলার পর আসল
+        // folder সরিয়ে ওই নামে বাইরের symlink বসালেও
+        // handle থেকে ভিতরের file ই পড়া যাবে, বাইরেরটা নয়।
+        std::fs::rename(base.join("real"), base.join("real-moved")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("real")).unwrap();
+        let mut content = String::new();
+        real.open_file(std::ffi::OsStr::new("a.txt"))
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "inside");
+        // Root handle থেকেও এখন বদলে যাওয়া নামটা খুলবে না।
+        assert!(root.open_child(std::ffi::OsStr::new("real")).is_err());
         // Custom state পথের parent symlink ও বাতিল।
         assert!(ensure_state_dir(&base.join("link").join("state")).is_err());
         let _ = std::fs::remove_dir_all(&base);
