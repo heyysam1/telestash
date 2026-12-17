@@ -14748,7 +14748,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
+    // macOS বাদ: APFS/HFS+ non-UTF8 নামের file বানাতেই দেয় না
+    // (Illegal byte sequence), তাই এই অবস্থা সেখানে ঘটতেই পারে না।
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn sync_skips_non_utf8_names_instead_of_collapsing_them() {
         use std::os::unix::ffi::OsStrExt;
