@@ -267,23 +267,66 @@ begin
     RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
 end;
 
-{ A SID string is S- followed by digits and single dashes:
-  the same shape the service validates before trusting it. }
+{ A SID string the service will trust, exactly its shape:
+  S-1-<authority>(-<sub>)+, authority at most 2^48-1, each
+  sub at most 2^32-1, 1 to 15 subs. A weaker check here
+  would preserve an existing pin the service rejects as
+  invalid, and the service then fail-closes the drive
+  instead of this script re-pinning the installing user. }
 function ValidSidString(const S: String): Boolean;
 var
-  I: Integer;
+  I, J, PartStart, PartIndex: Integer;
+  Part: String;
 begin
   Result := False;
-  if (Length(S) < 8) or (Length(S) > 184) then
+  if (Length(S) < 7) or (Length(S) > 184) then
     Exit;
-  if Copy(S, 1, 4) <> 'S-1-' then
-    Exit;
-  if (S[Length(S)] = '-') or (Pos('--', S) > 0) then
-    Exit;
-  for I := 5 to Length(S) do
-    if not ((S[I] >= '0') and (S[I] <= '9') or (S[I] = '-')) then
-      Exit;
-  Result := True;
+  PartIndex := 0;
+  PartStart := 1;
+  for I := 1 to Length(S) + 1 do
+    if (I > Length(S)) or (S[I] = '-') then
+    begin
+      Part := Copy(S, PartStart, I - PartStart);
+      if Length(Part) = 0 then
+        Exit;
+      if PartIndex = 0 then
+      begin
+        if Part <> 'S' then
+          Exit;
+      end
+      else if PartIndex = 1 then
+      begin
+        if Part <> '1' then
+          Exit;
+      end
+      else
+      begin
+        for J := 1 to Length(Part) do
+          if (Part[J] < '0') or (Part[J] > '9') then
+            Exit;
+        { Bounds as text: equal-length digit strings compare
+          lexicographically the same as numerically, and no
+          64-bit literal or parse is needed. Leading zeros
+          only make a part longer, never larger, and the
+          length cap still rejects absurd padding. }
+        if PartIndex = 2 then
+        begin
+          if (Length(Part) > 15) or
+             ((Length(Part) = 15) and (Part > '281474976710655')) then
+            Exit;
+        end
+        else
+        begin
+          if (Length(Part) > 10) or
+             ((Length(Part) = 10) and (Part > '4294967295')) then
+            Exit;
+        end;
+      end;
+      PartIndex := PartIndex + 1;
+      PartStart := I + 1;
+    end;
+  { S, revision, authority and 1 to 15 subs. }
+  Result := (PartIndex >= 4) and (PartIndex <= 18);
 end;
 
 { Pin the drive owner to the user who ran Setup, before the
@@ -292,11 +335,16 @@ end;
   locked out on a shared PC. The app runs as the original
   user and writes its own SID to a fresh file in Setup's
   temp folder; this elevated script validates and stores
-  it. An existing valid owner is preserved on upgrade. If
-  pinning fails (for example Setup was elevated with a
-  different admin and the original user cannot write to
-  this temp folder), the service first-claim fallback
-  remains, exactly as before. }
+  it. An existing valid owner is preserved on upgrade; an
+  existing invalid pin is re-pinned to the installing
+  user here. If pinning fails (for example Setup was
+  elevated with a different admin and the original user
+  cannot write to this temp folder) and no pin exists,
+  the service first-claim fallback remains. But if an
+  invalid pin exists and re-pinning fails, the service
+  fail-closes: it never falls back to first-claim over a
+  present-but-invalid pin, so the drive stays app-off
+  until Setup or an admin repairs the pin. }
 procedure PinDriveOwner;
 var
   Existing: String;
@@ -322,7 +370,7 @@ begin
       Log('Drive owner pin failed: registry write refused.');
   end
   else
-    Log('Drive owner pin skipped; service first-claim remains.');
+    Log('Drive owner pin skipped.');
   DeleteFile(SidFile);
 end;
 
