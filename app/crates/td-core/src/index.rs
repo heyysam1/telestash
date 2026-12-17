@@ -81,7 +81,14 @@ pub fn validate_name(name: &str) -> Result<()> {
     }) {
         return bad();
     }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    // "CON .txt" জাতীয় নামেও Windows stem এর শেষের
+    // space/dot ফেলে reserved ধরতে পারে।
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
     // Windows COM¹/LPT² জাতীয় superscript রূপও reserved ধরে,
     // আর CONIN$/CONOUT$ ও।
     let stem_norm: String = stem
@@ -4459,7 +4466,7 @@ mod tests {
         assert!(validate_name("রিপোর্ট.pdf").is_ok());
         for bad in [
             "", " a.txt", "a.txt ", "a.txt.", ".", "..", "a/b.txt", "a\\b.txt", "a:b.txt", "CON",
-            "con.txt", "COM1.log", "LPT9", "a<b>.txt",
+            "con.txt", "CON .txt", "aux .log", "COM1.log", "LPT9", "a<b>.txt",
         ] {
             assert!(validate_name(bad).is_err(), "{bad:?} চলবে না");
         }
