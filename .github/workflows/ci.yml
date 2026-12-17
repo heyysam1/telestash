@@ -84,6 +84,14 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build app
         working-directory: app
+        # Telegram app identity is baked in at compile time from
+        # repository secrets, never committed. If the secrets are
+        # absent (fork PR, fresh clone) these are empty strings,
+        # the build still succeeds, and the app falls back to a
+        # runtime TD_API_ID/TD_API_HASH or config.txt.
+        env:
+          TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
+          TD_TELEGRAM_API_HASH: ${{ secrets.TD_TELEGRAM_API_HASH }}
         run: cargo build --release --locked -p td-app
       - name: Upload macOS binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -114,6 +122,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release binaries
         working-directory: app
+        # Same compile-time identity injection as the macOS job:
+        # secrets absent means empty values and a normal build
+        # with runtime/config fallback, never a CI failure.
+        env:
+          TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
+          TD_TELEGRAM_API_HASH: ${{ secrets.TD_TELEGRAM_API_HASH }}
         run: cargo build --release --locked -p td-app -p td-service
       - name: Fetch WinFsp (driver installer and DLL)
         shell: pwsh
