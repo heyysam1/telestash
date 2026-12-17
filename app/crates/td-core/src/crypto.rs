@@ -394,7 +394,7 @@ impl ChunkCipher {
                     aad: &self.aad(index),
                 },
             )
-            .expect("chunk encryption cannot fail for valid sizes");
+            .map_err(|_| Error::Malformed("chunk encryption failed"))?;
         self.last_encrypted = Some(index);
         self.encrypt_finished = is_last;
         Ok(ciphertext)
