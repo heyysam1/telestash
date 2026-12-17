@@ -494,7 +494,6 @@ fn session_wrapped_path(session_path: &std::path::Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-#[cfg(windows)]
 fn session_sidecar_path(session_path: &std::path::Path, suffix: &str) -> PathBuf {
     let mut path = session_path.as_os_str().to_os_string();
     path.push(suffix);
@@ -795,6 +794,49 @@ fn is_own_state_folder(parent: &std::path::Path) -> bool {
     )
 }
 
+/// Unix এ session plaintext এর অধিকার: নিজের state folder
+/// 0700, session/WAL/SHM 0600। ব্যর্থ হলে error ফেরে,
+/// চুপচাপ এগোনো নয়: Windows পথের মতোই fail-closed,
+/// নইলে auth key অন্য local user এর পড়ার মতো থেকে যেত
+/// আর কেউ জানতও না। Session file না থাকলে 0600 তে
+/// আগেই বানানো হয়, যাতে sqlite default অধিকারে বানিয়ে
+/// পরে আটকানোর মাঝের ফাঁকটা না থাকে; WAL sqlite মূল
+/// file এর অধিকার ধরেই বানায়।
+#[cfg(unix)]
+fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let fail =
+        |e: std::io::Error| TelegramError::Config(format!("session এর অধিকার আটকানো যায়নি: {e}"));
+    if let Some(parent) = session_path.parent() {
+        if is_own_state_folder(parent) && parent.is_dir() {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(fail)?;
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(session_path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(fail(e)),
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let path = if suffix.is_empty() {
+            session_path.to_path_buf()
+        } else {
+            session_sidecar_path(session_path, suffix)
+        };
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
 /// Session plaintext থাকা অবস্থায় (চলমান/crash) অন্য local
 /// user যেন পড়তে না পারে: state folder এ inheritable
 /// protected DACL, session/WAL/SHM file এও সরাসরি। Folder
@@ -830,17 +872,11 @@ impl TelegramAdapter {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| TelegramError::Config(format!("session folder বানানো যায়নি: {e}")))?;
-                // 0700 শুধু নিজের state folder এ: parent
-                // ব্যবহারকারীর বেছে দেওয়া অন্য folder হলে
-                // (home/Documents/shared) তার অধিকার বদলে
-                // অন্যদের বের করে দেওয়া নয়। Session file
-                // নিজে নিচে 0600 পায়।
-                #[cfg(unix)]
-                if is_own_state_folder(parent) {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
+                // অধিকার আটকানো নিচে restrict_session_
+                // permissions এ, error সহ: 0700 শুধু নিজের
+                // state folder এ, ব্যবহারকারীর বেছে দেওয়া
+                // অন্য folder (home/Documents/shared) এর
+                // অধিকার বদলে অন্যদের বের করে দেওয়া নয়।
             }
         }
         #[cfg(windows)]
@@ -851,6 +887,8 @@ impl TelegramAdapter {
         // না পারলে session খোলা নয়, fail-closed।
         #[cfg(windows)]
         restrict_session_acl(&config.session_path)?;
+        #[cfg(unix)]
+        restrict_session_permissions(&config.session_path)?;
         let session = Arc::new(
             SqliteSession::open(&config.session_path)
                 .await
@@ -858,6 +896,9 @@ impl TelegramAdapter {
         );
         #[cfg(windows)]
         restrict_session_acl(&config.session_path)?;
+        // খোলার পর নতুন তৈরি WAL/SHM সহ আবার আটকানো।
+        #[cfg(unix)]
+        restrict_session_permissions(&config.session_path)?;
         // Proxy: socks5 হলে grammers সরাসরি নেয়। http হলে
         // grammers বোঝে না, তাই স্থানীয় SOCKS5 tunnel বসিয়ে
         // সেটা HTTP CONNECT দিয়ে upstream proxy তে পাঠায়।
@@ -877,18 +918,6 @@ impl TelegramAdapter {
             proxy_url,
             ..Default::default()
         };
-        #[cfg(unix)]
-        {
-            // Session file এ auth key থাকে, শুধু নিজের পড়ার
-            // অধিকার। Windows এ বন্ধের সময় DPAPI মোড়ানো হয়।
-            use std::os::unix::fs::PermissionsExt;
-            if config.session_path.exists() {
-                let _ = std::fs::set_permissions(
-                    &config.session_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
-            }
-        }
         let pool = SenderPool::with_configuration(session, config.api_id, params);
         let client = Client::new(pool.handle);
         let pool_task = tokio::spawn(pool.runner.run());
@@ -2356,6 +2385,34 @@ async fn bridge_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_permissions_restrict_and_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("td-session-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let own = base.join("TeleStash");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let session = own.join("session.sqlite");
+        std::fs::write(&session, b"x").unwrap();
+        std::fs::write(own.join("session.sqlite-wal"), b"x").unwrap();
+        for name in ["session.sqlite", "session.sqlite-wal"] {
+            std::fs::set_permissions(own.join(name), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        restrict_session_permissions(&session).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&own), 0o700);
+        assert_eq!(mode(&session), 0o600);
+        assert_eq!(mode(&own.join("session.sqlite-wal")), 0o600);
+        // নেই এমন জায়গায় বানাতে না পারলে error, চুপচাপ নয়।
+        let missing = base.join("no-such-dir").join("session.sqlite");
+        assert!(restrict_session_permissions(&missing).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn session_bundle_roundtrip() {

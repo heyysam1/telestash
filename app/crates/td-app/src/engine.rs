@@ -28,10 +28,11 @@ use td_core::devices::{
 };
 use td_core::index::{
     choose_latest_valid_snapshot_from_refs, extract_snapshot_descriptor, make_caption,
-    make_snapshot_with_checkpoint, names_collide, open_journal_batch, parse_caption, read_snapshot,
-    rebuild_from_captions, seal_journal_batch, validate_name, DeviceId, DriveId, DriveIndex,
-    FileEntry, FileId, FolderEntry, FolderId, JournalEnvelope, JournalRecord, PartCaption,
-    ScannedCaption, Snapshot, MAX_SNAPSHOT_SCAN_BYTES, MAX_SNAPSHOT_VERSION, ROOT_FOLDER_ID,
+    make_snapshot_with_checkpoint, name_key, names_collide, open_journal_batch, parse_caption,
+    read_snapshot, rebuild_from_captions, seal_journal_batch, validate_name, DeviceId, DriveId,
+    DriveIndex, FileEntry, FileId, FolderEntry, FolderId, JournalEnvelope, JournalRecord,
+    PartCaption, ScannedCaption, Snapshot, MAX_SNAPSHOT_SCAN_BYTES, MAX_SNAPSHOT_VERSION,
+    ROOT_FOLDER_ID,
 };
 use td_core::parts::{split_and_encrypt_streaming, PartMeta, PartSinkEvent, DEFAULT_PART_SIZE};
 use td_core::queue::UploadQueue;
@@ -90,6 +91,14 @@ pub enum EngineError {
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// Auto sync এর একবারের lookup map: প্রতি file এ পুরো index
+/// ঘাঁটলে বড় folder এ খরচ বর্গহারে বাড়ত (n file × n entry,
+/// প্রতিবার নাম folding সহ)। Sync শুরুর আগে একবার map
+/// বানিয়ে তারপর প্রতি lookup ধ্রুবক সময়ে।
+type SyncFileLookup = HashMap<(FolderId, String), (FileId, [u8; 32], u64)>;
+type SyncNameLookup = std::collections::HashSet<(FolderId, String)>;
+type SyncFolderLookup = HashMap<(FolderId, String), FolderId>;
 
 fn state_err(msg: &str) -> EngineError {
     EngineError::State(msg.to_string())
@@ -11606,6 +11615,61 @@ impl<T: ChannelTransport> Engine<T> {
 
     // ---- Auto sync: একটা বেছে দেওয়া folder ----
 
+    /// Sync শুরুর lookup map তিনটা: জীবন্ত file, queue তে
+    /// থাকা নাম, জীবন্ত subfolder। নামের চাবি name_key, তাই
+    /// case/Unicode folding এ মেলা নামও একই চাবিতে পড়ে,
+    /// names_collide এর হুবহু একই নিয়ম।
+    fn sync_lookup_maps(&self) -> (SyncFileLookup, SyncNameLookup, SyncFolderLookup) {
+        let mut files = SyncFileLookup::new();
+        for f in self.index.files.values() {
+            if !f.trashed {
+                files.entry((f.folder, name_key(&f.name))).or_insert((
+                    f.id,
+                    f.manifest.plaintext_blake3,
+                    f.manifest.total_plaintext_len,
+                ));
+            }
+        }
+        let pending = self
+            .pending
+            .values()
+            .map(|p| (p.entry.folder, name_key(&p.entry.name)))
+            .collect();
+        let mut folders = SyncFolderLookup::new();
+        for f in self.index.folders.values() {
+            if !f.trashed {
+                if let Some(parent) = f.parent {
+                    folders.entry((parent, name_key(&f.name))).or_insert(f.id);
+                }
+            }
+        }
+        (files, pending, folders)
+    }
+
+    /// Map ধরে subfolder: থাকলে সেটাই, না থাকলে তৈরি করে
+    /// map এ বসানো। Map বানানোর পর অন্য পথে folder তৈরি
+    /// হয়ে গেলে create AlreadyExists দেবে, তখন আসলটা
+    /// খুঁজে নেওয়া হয়, ভুল করে দ্বিতীয় folder নয়।
+    fn sync_subfolder_cached(
+        &mut self,
+        folders: &mut SyncFolderLookup,
+        parent: FolderId,
+        name: &str,
+        now: i64,
+    ) -> Result<FolderId> {
+        let key = (parent, name_key(name));
+        if let Some(id) = folders.get(&key) {
+            return Ok(*id);
+        }
+        let id = match self.create_folder(parent, name, now) {
+            Ok(id) => id,
+            Err(EngineError::AlreadyExists(_)) => self.sync_subfolder(parent, name, now)?,
+            Err(e) => return Err(e),
+        };
+        folders.insert(key, id);
+        Ok(id)
+    }
+
     /// বেছে দেওয়া folder এর নতুন file queue তে, বদলানো file
     /// নতুন version হিসেবে, একই content আবার নয়। ভিতরের
     /// folder ও sync হয় (F10): drive এ একই নামের folder
@@ -11632,6 +11696,7 @@ impl<T: ChannelTransport> Engine<T> {
         // handle সাপেক্ষে: মাঝে parent বদলে symlink
         // বসালেও বাইরের file sync হবে না।
         let root = SyncDir::open_root(dir)?;
+        let (existing_files, mut pending_names, mut folder_names) = self.sync_lookup_maps();
         // (drive parent folder, local folder এর উৎস,
         // drive এ বানানোর নাম, গভীরতা)। নাম থাকলে folder
         // টা খোলার পরেই drive রূপ বানানো হয়, খুলতে না
@@ -11647,13 +11712,15 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             };
             let folder = match &sub_name {
-                Some(name) => match self.sync_subfolder(parent, name, now) {
-                    Ok(child) => child,
-                    Err(e) => {
-                        errors.push(format!("subfolder sync হয়নি: {e}"));
-                        continue;
+                Some(name) => {
+                    match self.sync_subfolder_cached(&mut folder_names, parent, name, now) {
+                        Ok(child) => child,
+                        Err(e) => {
+                            errors.push(format!("subfolder sync হয়নি: {e}"));
+                            continue;
+                        }
                     }
-                },
+                }
                 None => parent,
             };
             let entries = match dir.entries() {
@@ -11685,18 +11752,8 @@ impl<T: ChannelTransport> Engine<T> {
                     subdirs.push((entry_name, name));
                     continue;
                 }
-                let existing = self
-                    .index
-                    .files
-                    .values()
-                    .find(|f| !f.trashed && f.folder == folder && names_collide(&f.name, &name))
-                    .map(|f| {
-                        (
-                            f.id,
-                            f.manifest.plaintext_blake3,
-                            f.manifest.total_plaintext_len,
-                        )
-                    });
+                let key = (folder, name_key(&name));
+                let existing = existing_files.get(&key).copied();
                 // আগে শুধু hash মিলিয়ে দেখা: একই content হলে
                 // encrypt/spool কিছুই হবে না। প্রতি sync এ পুরো
                 // folder আবার encrypt করা আগের আচরণ ছিল।
@@ -11725,11 +11782,7 @@ impl<T: ChannelTransport> Engine<T> {
                         }
                     }
                 }
-                if self
-                    .pending
-                    .values()
-                    .any(|p| p.entry.folder == folder && names_collide(&p.entry.name, &name))
-                {
+                if pending_names.contains(&key) {
                     continue;
                 }
                 let result = match existing {
@@ -11737,10 +11790,18 @@ impl<T: ChannelTransport> Engine<T> {
                     None => self.enqueue_upload_file_handle(folder, file, &name, now),
                 };
                 match result {
-                    Ok(_) => queued += 1,
+                    Ok(_) => {
+                        queued += 1;
+                        // এই sync এই queue তে গেছে: একই নামের
+                        // আরেকটা local file (case বদলানো) আবার
+                        // queue তে যাবে না।
+                        pending_names.insert(key);
+                    }
                     // একই content বা queue তে আগেই আছে, এটা ব্যর্থতা
                     // নয়, sync এর স্বাভাবিক অবস্থা।
-                    Err(EngineError::Duplicate(_)) => {}
+                    Err(EngineError::Duplicate(_)) => {
+                        pending_names.insert(key);
+                    }
                     // একটা file আটকালে বাকিগুলো থামবে না।
                     Err(e) => errors.push(format!("file queue তে যায়নি: {e}")),
                 }
@@ -11841,11 +11902,12 @@ impl<T: ChannelTransport> Engine<T> {
         dir: &Path,
         now: i64,
     ) -> Result<usize> {
-        {
+        let (existing_files, mut pending_names, mut folder_names) = {
             let engine = engine.lock().unwrap_or_else(|e| e.into_inner());
             engine.require_unlocked()?;
             engine.check_folder_usable(&folder)?;
-        }
+            engine.sync_lookup_maps()
+        };
         let mut queued = 0;
         let mut errors: Vec<String> = Vec::new();
         let root = SyncDir::open_root(dir)?;
@@ -11863,7 +11925,7 @@ impl<T: ChannelTransport> Engine<T> {
                 Some(name) => {
                     let child = {
                         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                        engine.sync_subfolder(parent, name, now)
+                        engine.sync_subfolder_cached(&mut folder_names, parent, name, now)
                     };
                     match child {
                         Ok(child) => child,
@@ -11904,26 +11966,13 @@ impl<T: ChannelTransport> Engine<T> {
                     subdirs.push((entry_name, name));
                     continue;
                 }
-                let (existing, pending_same) = {
-                    let engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    let existing = engine
-                        .index
-                        .files
-                        .values()
-                        .find(|f| !f.trashed && f.folder == folder && names_collide(&f.name, &name))
-                        .map(|f| {
-                            (
-                                f.id,
-                                f.manifest.plaintext_blake3,
-                                f.manifest.total_plaintext_len,
-                            )
-                        });
-                    let pending_same = engine
-                        .pending
-                        .values()
-                        .any(|p| p.entry.folder == folder && names_collide(&p.entry.name, &name));
-                    (existing, pending_same)
-                };
+                // Map sync শুরুর অবস্থার: মাঝে অন্য পথে file
+                // queue/finalize হলে prepare/finish এর duplicate
+                // যাচাই সেটা ধরবে, এখানে শুধু অযথা hash/encrypt
+                // এড়ানো।
+                let key = (folder, name_key(&name));
+                let existing = existing_files.get(&key).copied();
+                let pending_same = pending_names.contains(&key);
                 let file = match dir.open_file(&entry_name) {
                     Ok(file) => file,
                     Err(e) => {
@@ -11973,8 +12022,13 @@ impl<T: ChannelTransport> Engine<T> {
                     engine.finish_enqueue(spool, now)
                 })();
                 match result {
-                    Ok(_) => queued += 1,
-                    Err(EngineError::Duplicate(_)) | Err(EngineError::Unchanged(_)) => {}
+                    Ok(_) => {
+                        queued += 1;
+                        pending_names.insert(key);
+                    }
+                    Err(EngineError::Duplicate(_)) | Err(EngineError::Unchanged(_)) => {
+                        pending_names.insert(key);
+                    }
                     Err(e) => errors.push(format!("file queue তে যায়নি: {e}")),
                 }
             }
