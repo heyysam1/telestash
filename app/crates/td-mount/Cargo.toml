@@ -7,6 +7,8 @@ license.workspace = true
 description = "Tele Stash mount layer: IPC to the main app, WinFsp adapter on Windows, FUSE adapter on Linux/macOS"
 
 [dependencies]
+# নাম folding backend (td-core name_key) এর সাথে একই রাখতে।
+unicode-normalization.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # GPL-3.0, same as the app. The `system` feature is not used:
