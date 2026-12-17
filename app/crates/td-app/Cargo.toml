@@ -32,14 +32,12 @@ grammers-client = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs", "net", "io-util"] }
 getrandom.workspace = true
-# System local timezone offset (DST সহ), দিন/মাসের সীমানার জন্য।
-# Slint এর ভিতর দিয়ে এমনিতেই dependency tree তে আছে।
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 blake3.workspace = true
 zeroize.workspace = true
 
 # Session secret in the OS store: Windows Credential Manager
-# (DPAPI), Mac Keychain, Linux Secret Service। MIT OR Apache-2.0।
+# (DPAPI), Mac Keychain, Linux Secret Service. MIT OR Apache-2.0.
 keyring = { version = "3", default-features = false, features = [
     "apple-native",
     "windows-native",
@@ -72,6 +70,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_Services",
     "Win32_System_Threading",
-    # ConnectNamedPipe এর OVERLAPPED parameter এই feature এ।
+    "Win32_UI_Shell",
     "Win32_System_IO",
 ] }
