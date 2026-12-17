@@ -2390,6 +2390,31 @@ pub struct Snapshot {
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TDSNAP01";
+/// এই build সবচেয়ে নতুন যে snapshot format পড়তে পারে।
+/// Channel এ এর চেয়ে নতুন format এর snapshot থাকলে
+/// সেটা নতুন app এর লেখা: পুরনো build (downgrade) ওটা
+/// পড়তে না পেরে পুরনো অবস্থা থেকে লিখতে গেলে নতুন
+/// device/version হিসাব হারাত। তাই header peek করে
+/// লেখা বন্ধ করে update চাওয়া হয় (engine এ)।
+pub const MAX_SNAPSHOT_VERSION: u8 = 6;
+
+/// Snapshot header এর প্রথম অংশ (version, drive_id,
+/// sequence) decrypt ছাড়াই পড়া, শুধু downgrade
+/// যাচাইয়ের জন্য। Header AEAD তে বাঁধা হলেও এই peek
+/// যাচাই করা নয়: ভুয়া নতুন-format snapshot channel এ
+/// লিখতে পারা কেউ বসালে লেখা বন্ধ হয়ে যাবে, সেটা
+/// fail-closed দিকেই ভুল, পুরনো build দিয়ে নতুন
+/// হিসাব নষ্ট করার চেয়ে নিরাপদ।
+pub fn snapshot_header_peek(blob: &[u8]) -> Option<(u8, DriveId, u64)> {
+    let mut r = Reader::new(blob);
+    if r.take(8).ok()? != SNAPSHOT_MAGIC {
+        return None;
+    }
+    let version = r.u8().ok()?;
+    let drive_id = r.array().ok()?;
+    let sequence = r.varint().ok()?;
+    Some((version, drive_id, sequence))
+}
 /// Snapshot header এ descriptor এর সর্বোচ্চ মাপ। আসল
 /// descriptor কয়েক KB (সর্বোচ্চ 64 recovery entry ধরলেও
 /// 9KB এর নিচে), descriptor message এর scan cap ও 32KiB।
@@ -2498,18 +2523,23 @@ pub fn make_snapshot_with_checkpoint(
     }
     // Version 6: journal ইতিহাসের checkpoint। Cap এর বড়
     // হলে বাদ, নিজের reader ই নইলে snapshot বাতিল করত।
-    plain.bytes(if checkpoint.len() <= MAX_CHECKPOINT_BYTES {
-        checkpoint
-    } else {
-        &[]
-    });
+    // Checkpoint না থাকলে (খালি বা cap এর বড়) format
+    // version 5 ই লেখা হয়, checkpoint field টাই থাকে
+    // না: v6 না চেনা পুরনো build ও snapshot টা পড়তে
+    // পারে, downgrade এ তালিকা হারায় না। Checkpoint
+    // থাকলেই শুধু v6 দরকার।
+    let checkpoint_included = !checkpoint.is_empty() && checkpoint.len() <= MAX_CHECKPOINT_BYTES;
+    let version: u8 = if checkpoint_included { 6 } else { 5 };
+    if checkpoint_included {
+        plain.bytes(checkpoint);
+    }
     // Header আগে বানিয়ে AAD তে বাঁধা হয় (version 2)। আগের
     // version এ header শুধু unkeyed hash দিয়ে ছিল, যে কেউ
     // sequence/journal_sequence/descriptor বদলে hash আবার
     // হিসাব করে বসাতে পারত।
     let mut header = Writer::new();
     header.fixed(SNAPSHOT_MAGIC);
-    header.u8(6);
+    header.u8(version);
     header.fixed(&drive_id);
     header.varint(sequence);
     header.varint(index.last_journal_sequence.min(MAX_JOURNAL_SEQUENCE));
@@ -2538,7 +2568,7 @@ pub fn make_snapshot_with_checkpoint(
             sequence,
             previous_hash,
             hash,
-            version: 6,
+            version,
         },
         blob.0,
     ))
@@ -2573,7 +2603,7 @@ pub fn read_snapshot(
     // বসালে পরের journal record গুলো প্রয়োগ হওয়া বলে ধরে
     // পুরনো অবস্থায় ফিরিয়ে নেওয়া যেত। V1 ই একমাত্র snapshot
     // থাকলে caption+journal rebuild পথ আছে, সেটাই নিরাপদ।
-    if !(2..=6).contains(&version) {
+    if !(2..=MAX_SNAPSHOT_VERSION).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
     let drive_id = r.array()?;
@@ -4063,7 +4093,9 @@ mod tests {
         index.journal_mark_seen(&[11u8; 16], 5);
         let (meta, blob) =
             make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc").unwrap();
-        assert_eq!(meta.version, 6);
+        // Checkpoint নেই বলে v5: পুরনো build ও পড়তে পারে।
+        assert_eq!(meta.version, 5);
+        assert_eq!(snapshot_header_peek(&blob), Some((5, [8u8; 16], 1)));
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, index);
         assert_eq!(extract_snapshot_descriptor(&blob).unwrap().1, b"desc");
@@ -4090,6 +4122,9 @@ mod tests {
         .unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.checkpoint, b"checkpoint-bytes");
+        // Checkpoint থাকলেই v6, peek ও সেটাই বলে।
+        assert_eq!(snap.meta.version, 6);
+        assert_eq!(snapshot_header_peek(&blob), Some((6, [8u8; 16], 1)));
         // Cap এর বড় checkpoint বাদ পড়ে, snapshot তবু পড়া যায়।
         let big = vec![7u8; MAX_CHECKPOINT_BYTES + 1];
         let (_meta, blob) =
@@ -4632,7 +4667,7 @@ mod tests {
         let dmk = MasterKey::generate();
         let (_meta, blob) =
             make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d").unwrap();
-        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 6);
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 5);
         // Header এর sequence বদলে trailer hash আবার হিসাব করে
         // বসালেও AEAD AAD মিলবে না।
         let mut forged = blob.clone();
