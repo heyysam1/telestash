@@ -39,16 +39,17 @@ pub fn wordlist_len() -> usize {
 /// একটা recovery code বানানো, যেমন `river-lantern-mango-bridge-cloud`।
 /// Index বাছাই OS random দিয়ে rejection sampling করে, তাই কোনো
 /// word এর দিকে পক্ষপাত নেই।
-pub fn generate_code() -> String {
+pub fn generate_code() -> Result<String> {
     let list = words();
-    let picked: Vec<&str> = (0..WORDS_PER_CODE)
-        .map(|_| list[random_index(list.len())])
-        .collect();
-    picked.join("-")
+    let mut picked: Vec<&str> = Vec::with_capacity(WORDS_PER_CODE);
+    for _ in 0..WORDS_PER_CODE {
+        picked.push(list[random_index(list.len())?]);
+    }
+    Ok(picked.join("-"))
 }
 
 /// OS random দিয়ে পক্ষপাতহীন index, rejection sampling সহ।
-fn random_index(len: usize) -> usize {
+fn random_index(len: usize) -> Result<usize> {
     let len = len as u32;
     // u32 এর পরিসরকে len দিয়ে ভাগ করে বাড়তি অংশ বাদ দেওয়া হয়,
     // নইলে প্রথম দিকের word গুলো সামান্য বেশি আসত।
@@ -65,11 +66,12 @@ fn random_index(len: usize) -> usize {
             }
         }
         if !filled {
-            panic!("OS random source unavailable after retries");
+            // দুর্বল random দিয়ে code নয়, error ফেরত।
+            return Err(Error::Random);
         }
         let value = u32::from_le_bytes(buf);
         if value < limit {
-            return (value % len) as usize;
+            return Ok((value % len) as usize);
         }
     }
 }
@@ -111,9 +113,9 @@ impl RecoveryCodeSet {
         for _ in 0..CODES_PER_LIST {
             // একই code দুবার এলে একটা ব্যবহারে অন্যটাও Used
             // বলে ধরা পড়ত, তাই তালিকার ভিতরে duplicate নয়।
-            let mut code = generate_code();
+            let mut code = generate_code()?;
             while codes.contains(&code) {
-                code = generate_code();
+                code = generate_code()?;
             }
             let wrapped = wrap_master_key(code.as_bytes(), dmk, kdf)?;
             entries.push(RecoveryEntry {
@@ -170,7 +172,7 @@ impl RecoveryCodeSet {
         if self.entries.len() >= 64 {
             return Err(Error::Malformed("too many recovery codes"));
         }
-        let code = generate_code();
+        let code = generate_code()?;
         let wrapped = wrap_master_key(code.as_bytes(), dmk, kdf)?;
         self.entries.push(RecoveryEntry {
             wrapped,
@@ -191,7 +193,7 @@ mod tests {
 
     #[test]
     fn generated_code_shape() {
-        let code = generate_code();
+        let code = generate_code().unwrap();
         let parts: Vec<&str> = code.split('-').collect();
         assert_eq!(parts.len(), WORDS_PER_CODE);
         assert!(parts.iter().all(|w| words().contains(w)));
@@ -200,7 +202,7 @@ mod tests {
 
     #[test]
     fn codes_are_not_all_the_same() {
-        let codes: Vec<String> = (0..20).map(|_| generate_code()).collect();
+        let codes: Vec<String> = (0..20).map(|_| generate_code().unwrap()).collect();
         let unique: std::collections::HashSet<_> = codes.iter().collect();
         assert!(unique.len() > 15);
     }

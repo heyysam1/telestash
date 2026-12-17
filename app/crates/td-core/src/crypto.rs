@@ -51,6 +51,14 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 pub struct MasterKey(pub [u8; KEY_LEN]);
 
 impl MasterKey {
+    /// আসল কাজের পথে এটাই: OS random ব্যর্থ হলে panic নয়,
+    /// error ফেরত যাবে, caller থামতে পারবে।
+    pub fn try_generate() -> Result<Self> {
+        Ok(Self(try_random_bytes()?))
+    }
+
+    /// Test আর fail-closed constructor এর জন্য। Random না
+    /// পেলে দুর্বল key বানানোর বদলে থেমে যাওয়া।
     pub fn generate() -> Self {
         Self(random_bytes())
     }
@@ -62,6 +70,10 @@ impl MasterKey {
 pub struct FileKey(pub [u8; KEY_LEN]);
 
 impl FileKey {
+    pub fn try_generate() -> Result<Self> {
+        Ok(Self(try_random_bytes()?))
+    }
+
     pub fn generate() -> Self {
         Self(random_bytes())
     }
@@ -158,8 +170,6 @@ pub struct WrappedKey {
     pub kdf: KdfParams,
 }
 
-const WRAP_AAD_V1: &[u8] = b"telegram-drive/wrapped-master-key/v1";
-
 /// মোড়কের AAD: salt আর KDF parameter ও বাঁধা থাকে, তাই
 /// descriptor এ parameter বদলে (দুর্বল করে বা বাড়িয়ে)
 /// মোড়ক খোলা যায় না, AEAD যাচাইতেই আটকায়। Salt বদলালে
@@ -207,26 +217,19 @@ pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKe
     let kek = derive_kek(secret, &wrapped.salt, wrapped.kdf)?;
     let cipher = XChaCha20Poly1305::new((&*kek).into());
     let aad = wrap_aad(&wrapped.salt, wrapped.kdf);
-    let plain = cipher
-        .decrypt(
-            XNonce::from_slice(&wrapped.nonce),
-            Payload {
-                msg: &wrapped.ciphertext,
-                aad: &aad,
-            },
-        )
-        // পুরনো (v1) মোড়ক: AAD তে salt/parameter বাঁধা ছিল
-        // না। সেগুলো এখনো খুলবে, নতুন মোড়ক সব v2। Parameter
-        // বদলালে KEK ই বদলে যায় বলে v1 এও দুর্বল করা যায় না।
-        .or_else(|_| {
-            cipher.decrypt(
-                XNonce::from_slice(&wrapped.nonce),
-                Payload {
-                    msg: &wrapped.ciphertext,
-                    aad: WRAP_AAD_V1,
-                },
-            )
-        });
+    // একটাই AAD, salt আর KDF parameter বাঁধা। পুরনো v1
+    // মোড়কের fallback নেই: কোন মোড়ক আসলেই পুরনো তা
+    // আলাদা করে চেনার চিহ্ন নেই, আর fallback থাকলে
+    // parameter বাঁধার সুরক্ষাটাই অর্থহীন হতো। Release এর
+    // আগেই এই পথ বন্ধ করা হলো, কোনো আসল vault v1
+    // মোড়কে নেই।
+    let plain = cipher.decrypt(
+        XNonce::from_slice(&wrapped.nonce),
+        Payload {
+            msg: &wrapped.ciphertext,
+            aad: &aad,
+        },
+    );
     drop(kek);
     let mut plain = plain.map_err(|_| Error::Decrypt)?;
     let key: [u8; KEY_LEN] = match plain.as_slice().try_into() {
@@ -241,8 +244,8 @@ pub fn unwrap_master_key(secret: &[u8], wrapped: &WrappedKey) -> Result<MasterKe
 }
 
 /// File key কে DMK দিয়ে মোড়ানো (metadata তে রাখার জন্য)।
-pub fn wrap_file_key(dmk: &MasterKey, file_key: &FileKey) -> ([u8; 24], Vec<u8>) {
-    let nonce = random_bytes::<24>();
+pub fn wrap_file_key(dmk: &MasterKey, file_key: &FileKey) -> Result<([u8; 24], Vec<u8>)> {
+    let nonce = try_random_bytes::<24>()?;
     let cipher = XChaCha20Poly1305::new((&dmk.0).into());
     let ct = cipher
         .encrypt(
@@ -252,8 +255,8 @@ pub fn wrap_file_key(dmk: &MasterKey, file_key: &FileKey) -> ([u8; 24], Vec<u8>)
                 aad: b"telegram-drive/wrapped-file-key/v1",
             },
         )
-        .expect("encrypting 32 bytes cannot fail");
-    (nonce, ct)
+        .map_err(|_| Error::Decrypt)?;
+    Ok((nonce, ct))
 }
 
 /// DMK দিয়ে যেকোনো metadata মোড়ানো (snapshot, journal, caption)।
@@ -328,14 +331,14 @@ pub struct ChunkCipher {
 }
 
 impl ChunkCipher {
-    pub fn new(file_key: &FileKey, file_id: [u8; 16]) -> Self {
-        Self {
+    pub fn new(file_key: &FileKey, file_id: [u8; 16]) -> Result<Self> {
+        Ok(Self {
             cipher: XChaCha20Poly1305::new((&file_key.0).into()),
-            prefix: random_bytes(),
+            prefix: try_random_bytes()?,
             file_id,
             last_encrypted: None,
             encrypt_finished: false,
-        }
+        })
     }
 
     /// Decrypt এর জন্য prefix টা manifest থেকে ফেরত বসানো।
@@ -431,6 +434,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v1_wrap_is_rejected() {
+        // পুরনো v1 AAD (salt/parameter বাঁধা নয়) দিয়ে মোড়ানো
+        // key এখন আর খুলবে না: fallback পথটাই নেই।
+        let dmk = MasterKey::generate();
+        let kdf = KdfParams::weak_for_tests();
+        let salt = [3u8; SALT_LEN];
+        let nonce = [4u8; 24];
+        let kek = derive_kek(b"correct horse battery staple", &salt, kdf).unwrap();
+        let cipher = XChaCha20Poly1305::new((&*kek).into());
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &dmk.0,
+                    aad: b"telegram-drive/wrapped-master-key/v1",
+                },
+            )
+            .unwrap();
+        let wrapped = WrappedKey {
+            salt,
+            nonce,
+            ciphertext,
+            kdf,
+        };
+        assert!(unwrap_master_key(b"correct horse battery staple", &wrapped).is_err());
+    }
+
+    #[test]
     fn absurd_kdf_params_are_rejected_before_argon2() {
         // ভুয়া descriptor এ বিশাল memory বসালে unlock এ RAM ভরবে না।
         let dmk = MasterKey::generate();
@@ -474,7 +505,7 @@ mod tests {
     fn file_key_wrap_roundtrip() {
         let dmk = MasterKey::generate();
         let fk = FileKey::generate();
-        let (nonce, ct) = wrap_file_key(&dmk, &fk);
+        let (nonce, ct) = wrap_file_key(&dmk, &fk).unwrap();
         assert_eq!(unwrap_file_key(&dmk, &nonce, &ct).unwrap().0, fk.0);
         let other = MasterKey::generate();
         assert!(unwrap_file_key(&other, &nonce, &ct).is_err());
@@ -483,7 +514,7 @@ mod tests {
     #[test]
     fn chunk_order_and_truncation_are_detected() {
         let fk = FileKey::generate();
-        let mut enc = ChunkCipher::new(&fk, [7u8; 16]);
+        let mut enc = ChunkCipher::new(&fk, [7u8; 16]).unwrap();
         let c0 = enc.encrypt_chunk(0, false, b"hello ").unwrap();
         // একই index আবার encrypt মানেই nonce reuse, বাতিল।
         assert!(enc.encrypt_chunk(0, false, b"again!").is_err());

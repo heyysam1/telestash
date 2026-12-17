@@ -189,7 +189,7 @@ pub fn split_and_encrypt_streaming<R: Read>(
     if part_size == 0 || chunk_size == 0 || chunk_size > 64 * 1024 * 1024 {
         return Err(Error::Malformed("part/chunk size out of range"));
     }
-    let mut cipher = ChunkCipher::new(file_key, file_id);
+    let mut cipher = ChunkCipher::new(file_key, file_id)?;
     let mut whole_hash = blake3::Hasher::new();
     let mut parts: Vec<PartMeta> = Vec::new();
     let mut total: u64 = 0;
