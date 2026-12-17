@@ -1,16 +1,5 @@
-//! Mount স্তর: file manager এর চোখে drive এর মুখ।
-//!
-//! আসল নিয়ম মূল app এর MountBackend এ (index, Telegram,
-//! encryption সব ওখানে), এখানে শুধু অনুবাদ আর বহন:
-//! - `ipc`: Windows service আর মূল app এর মধ্যে path-ভিত্তিক
-//!   protocol, [`ipc::DriveBackend`] তার মুখ।
-//! - `win` (Windows): WinFsp adapter, T: drive।
-//! - `fuse` (Unix): fuser adapter, Mac/Linux folder mount।
-//!
-//! আগে এখানে আলাদা `Vfs`/`ContentStore` স্তরও ছিল, কিন্তু
-//! আসল পথ কখনো সেটা দিয়ে যায়নি, শুধু demo binary আর test
-//! বাঁচিয়ে রেখেছিল। দুই রকম নিয়ম থাকলে আচরণ আলাদা হওয়ার
-//! ঝুঁকি থাকে বলে সেটা সরানো হয়েছে (F14)।
+//! - `win` (Windows): WinFsp adapter, T: drive.
+//! - `fuse` (Unix): fuser adapter, Mac/Linux folder mount.
 
 #[cfg(unix)]
 pub mod fuse;
@@ -20,6 +9,22 @@ pub mod win;
 
 pub type Ino = u64;
 pub const ROOT_INO: Ino = 1;
+
+/// Reported volume size: the channel has no real quota, so the
+/// drive advertises at least 1 TiB and always keeps headroom
+/// above what is stored, so Explorer never shows a full drive
+/// (or a copy dialog refusing for lack of space) just because
+/// stored bytes passed the advertised size.
+pub const VOLUME_MIN_CAPACITY: u64 = 1024 * 1024 * 1024 * 1024;
+pub const VOLUME_HEADROOM: u64 = 64 * 1024 * 1024 * 1024;
+
+pub fn volume_capacity(used_bytes: u64) -> u64 {
+    VOLUME_MIN_CAPACITY.max(used_bytes.saturating_add(VOLUME_HEADROOM))
+}
+
+pub fn volume_free(used_bytes: u64) -> u64 {
+    volume_capacity(used_bytes).saturating_sub(used_bytes)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
@@ -33,28 +38,11 @@ pub struct Node {
     pub kind: NodeKind,
     pub size: u64,
     pub name: String,
-    /// শেষ বদলের unix সময়, 0 মানে অজানা। Index entry তে
-    /// এখনো এই সময় সংরক্ষিত হয় না, তাই channel এর file এ
-    /// 0 থাকে; staged (সম্পাদনা চলমান) file এ আসল mtime
-    /// আসে। বানানো সময় বসানো হয় না: ভুল সময় backup/sync
-    /// tool কে ভুল সিদ্ধান্ত নেওয়াত।
     pub modified_unix: i64,
 }
 
-/// Windows directory pattern মেলানো (`dir *.txt`,
-/// `FindFirstFile("T:\\*.pdf")`): `*` যেকোনো দৈর্ঘ্যের,
-/// `?` ঠিক একটা অক্ষর, বাকি অক্ষর case-insensitive।
-/// WinFsp pattern টা adapter কেই দেয়, ছাঁকনির দায় adapter এর:
-/// pattern ফেলে দিলে সব entry ফিরত, pattern ধরে খোঁজা
-/// program ভুল তালিকা পেত।
 fn fold_for_match(text: &str) -> Vec<char> {
     use unicode_normalization::UnicodeNormalization;
-    // td-core name_key এর হুবহু একই folding: শুধু lowercase এ
-    // ß/SS আর final sigma ς/Σ আলাদা থেকে যেত, অথচ নামের
-    // সংঘর্ষ যাচাইয়ে ওগুলো একই নাম। Pattern খোঁজা আর সংঘর্ষ
-    // যাচাই আলাদা নিয়মে চললে Explorer এ থাকা file pattern
-    // দিয়ে খুঁজে পাওয়া যেত না। Ligature (ﬁ) uppercase এ FI
-    // হয়ে যেত বলে নিজের রূপেই থাকে, ẞ/ß দুটোই ss।
     let folded: String = text
         .nfc()
         .collect::<String>()
@@ -62,9 +50,6 @@ fn fold_for_match(text: &str) -> Vec<char> {
         .flat_map(|c| match c {
             '\u{fb00}'..='\u{fb06}' => vec![c],
             'ß' | 'ẞ' => vec!['s', 's'],
-            // Final sigma ς আর medial σ একই অক্ষর: lowercase
-            // এর রূপ আশপাশের অক্ষরে বদলায়, pattern এ `*`
-            // থাকলে এক রূপ, নামে `.txt` থাকলে আরেক রূপ হতো।
             'ς' | 'σ' | 'Σ' => vec!['σ'],
             _ => c.to_uppercase().collect(),
         })
@@ -76,12 +61,6 @@ fn fold_for_match(text: &str) -> Vec<char> {
 pub fn wildcard_match(pattern: &str, name: &str) -> bool {
     let mut pattern = fold_for_match(pattern);
     let name = fold_for_match(name);
-    // পরপর `*` একটার সমান: গুটিয়ে নিলে লম্বা pattern এও
-    // কাজ সীমিত থাকে। আগের DP প্রতি pattern অক্ষরে নতুন
-    // Vec বানাত, pattern বাইরের program এর দেওয়া বলে সেটা
-    // অকারণ allocation এর পথ ছিল। এখন শুধু দুটো folded
-    // Vec, মেলানো greedy backtracking এ, বাড়তি allocation
-    // ছাড়া।
     pattern.dedup_by(|a, b| *a == '*' && *b == '*');
     if pattern.iter().filter(|c| **c != '*').count() > name.len() {
         return false;
@@ -123,14 +102,6 @@ pub enum VfsError {
     Io,
 }
 
-/// WinFsp ডাক দেওয়া process owner user এর কিনা, তার হিসাব
-/// মনে রাখা (F03)। প্রতি read/write chunk এ process খুলে
-/// token থেকে SID বের করা খরচের, অথচ একই process এর user
-/// তার জীবনকালে বদলায় না। তাই (pid, process তৈরির সময়)
-/// জোড়া ধরে সিদ্ধান্ত মনে থাকে: PID আবার ব্যবহার হলে
-/// তৈরির সময় আলাদা হবে, পুরনো অনুমতি নতুন process পাবে
-/// না। Owner বদলালে পুরো হিসাব ফেলে দেওয়া হয়। তৈরির সময়
-/// জানা না গেলে (0) কিছুই মনে থাকে না, প্রতিবার পুরো যাচাই।
 #[derive(Default)]
 pub struct CallerCache {
     owner: Option<String>,
@@ -173,7 +144,6 @@ impl CallerCache {
             entry.2 = allowed;
             return;
         }
-        // হিসাব ছোটই থাকবে: ভরে গেলে সবচেয়ে পুরনোটা যাবে।
         if self.entries.len() >= 32 {
             self.entries.remove(0);
         }
@@ -181,13 +151,6 @@ impl CallerCache {
     }
 }
 
-/// WinFsp ডাক দেওয়া process এর অনুমতি অবস্থা। সাধারণ
-/// ডাকে শুধু Allowed চলবে। Cleanup আলাদা: process id
-/// জানা না গেলে (kernel/system প্রসঙ্গে handle বন্ধ)
-/// delete/flush জমা রাখা যায়, নইলে staged সম্পাদনা
-/// হারাত; কিন্তু জানা অন্য user (Denied) এর cleanup
-/// জমলে সেটা owner এর পরের ডাকে owner এর অনুমতিতে
-/// চলত, তাই সেটা ফেলে দেওয়া হয়।
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallerGate {
     Allowed,
@@ -205,10 +168,14 @@ impl CallerGate {
     }
 }
 
-/// WinFsp constrained (paging) write এ কত byte লেখা যাবে:
-/// EOF এর বাইরে file বাড়ানো যাবে না, EOF পেরিয়ে থাকা অংশ
-/// কেটে যায়, offset EOF এ বা তার পরে হলে শূন্য byte। সাধারণ
-/// write এ পুরো buffer ই যাবে, file বাড়তে পারে।
+/// A directory continuation page serves entries cached by the
+/// first page, so it must re-check what the first page checked:
+/// if the drive locked (backend off) or the caller is no longer
+/// allowed since then, the cached names must not leak.
+pub fn continuation_allowed(backend_off: bool, caller: CallerGate) -> bool {
+    !backend_off && caller.may_act()
+}
+
 pub fn constrained_write_len(
     offset: u64,
     data_len: usize,
@@ -222,12 +189,6 @@ pub fn constrained_write_len(
     data_len.min(room.min(usize::MAX as u64) as usize)
 }
 
-/// Cleanup এ ব্যর্থ delete/flush এর জমা তালিকা। Cleanup এর
-/// error ফেরত দেওয়ার পথ WinFsp এ নেই বলে পরের অনুমোদিত
-/// ডাকে আবার চেষ্টা হয়। একই path বারবার জমবে না (ব্যর্থ
-/// delete এর handle বারবার বন্ধ হলেও তালিকা বাড়বে না), আর
-/// drive এর owner বদলালে আগের owner এর জমা কাজ নতুন owner
-/// এর drive এ চলবে না বলে পুরোটা ফেলে দেওয়া হয়।
 const MAX_PENDING_CLEANUP: usize = 1024;
 
 #[derive(Default)]
@@ -242,9 +203,6 @@ impl PendingCleanup {
     }
 
     pub fn enqueue_delete(&mut self, path: String, directory: bool) {
-        // সীমা: ব্যর্থ cleanup বারবার এলে তালিকা অনন্ত
-        // বাড়বে না। সীমা পেরোলে নতুনটা জমে না, পুরনো
-        // জমা কাজ আগে শেষ হওয়ার সুযোগ পায়।
         if self.deletes.len() < MAX_PENDING_CLEANUP
             && !self.deletes.contains(&(path.clone(), directory))
         {
@@ -267,40 +225,21 @@ impl PendingCleanup {
         self.deletes.is_empty() && self.flushes.is_empty()
     }
 
-    /// জমা delete আবার চেষ্টা: সফলগুলো সরে, ব্যর্থ থাকে।
-    /// Flush এর আগে delete: মুছতে চাওয়া file আগে upload
-    /// queue তে উঠে যাবে না।
     pub fn retry_deletes(&mut self, mut remove: impl FnMut(&str, bool) -> bool) {
         self.deletes
             .retain(|(path, directory)| !remove(path, *directory));
     }
 
-    /// জমা flush আবার চেষ্টা: সফলগুলো সরে, ব্যর্থ থাকে।
     pub fn retry_flushes(&mut self, mut flush: impl FnMut(&str) -> bool) {
         self.flushes.retain(|path| !flush(path));
     }
 }
 
-/// খোলা handle গুলোর বর্তমান path এর হিসাব (Windows):
-/// প্রতিটা handle নিজের path ধরে রাখলে rename শুধু ডাক
-/// দেওয়া handle এরটাই বদলাত, একই file এর অন্য খোলা
-/// handle পুরনো path এ পড়া/লেখা চালিয়ে যেত (সেখানে
-/// নতুন file বসলে সেটাই নষ্ট হতো)। Registry সব খোলা
-/// handle কে একসাথে সরায়; replace এ গন্তব্যের খোলা
-/// handle detached হয় (None), নতুন file এ কাজ করবে না।
-/// Path তুলনা case-insensitive (Windows নিয়ম), folder
-/// rename এ ভিতরের খোলা handle ও prefix ধরে সরে।
 #[derive(Default)]
 pub struct OpenPaths {
     entries: Vec<std::sync::Weak<std::sync::Mutex<Option<String>>>>,
 }
 
-/// নামের একটা অংশের folding, backend এর name_key
-/// (td-core index.rs) এর হুবহু একই নিয়ম: NFC, ß/ẞ থেকে
-/// ss, uppercase হয়ে lowercase, আবার NFC। আলাদা নিয়ম
-/// হলে backend যেই নামদুটোকে একই ধরে (K/K, ß/SS,
-/// NFC/NFD), registry সেগুলোকে আলাদা ভেবে handle সরাত
-/// না, পুরনো path এ আটকে থাকত।
 pub(crate) fn fold_component(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let folded: String = name
@@ -310,9 +249,6 @@ pub(crate) fn fold_component(name: &str) -> String {
         .flat_map(|c| match c {
             '\u{fb00}'..='\u{fb06}' => vec![c],
             'ß' | 'ẞ' => vec!['s', 's'],
-            // Final sigma ς আর medial σ একই অক্ষর: lowercase
-            // এর রূপ আশপাশের অক্ষরে বদলায়, pattern এ `*`
-            // থাকলে এক রূপ, নামে `.txt` থাকলে আরেক রূপ হতো।
             'ς' | 'σ' | 'Σ' => vec!['σ'],
             _ => c.to_uppercase().collect(),
         })
@@ -325,10 +261,6 @@ fn path_components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
 }
 
-/// Path টা root এর সমান বা তার ভিতরে কিনা, অংশ ধরে
-/// folding মিলিয়ে। Byte prefix দিয়ে নয়: folding এ
-/// byte দৈর্ঘ্য বদলায় (K তিন byte, k এক byte), মূল
-/// path ওই দৈর্ঘ্যে কাটলে char boundary ভেঙে panic হতো।
 fn path_at_or_under(path: &str, root: &str) -> bool {
     let path = path_components(path);
     let root = path_components(root);
@@ -344,9 +276,6 @@ impl OpenPaths {
         Self::default()
     }
 
-    /// নতুন খোলা handle নথিভুক্ত করা। ফেরত Arc টাই
-    /// handle এর path ধারক; handle বন্ধ হলে Weak মরে
-    /// যায়, পরের rename এ হিসাব থেকে সরে।
     pub fn register(&mut self, path: String) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
         self.entries.retain(|entry| entry.strong_count() > 0);
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(path)));
@@ -354,12 +283,7 @@ impl OpenPaths {
         shared
     }
 
-    /// Rename সফল হওয়ার পর সব খোলা handle হালনাগাদ:
-    /// উৎসের (ও folder হলে ভিতরের) handle নতুন path এ,
-    /// replace হলে গন্তব্যের পুরনো handle detached।
     pub fn rename(&mut self, from: &str, to: &str, replace: bool) {
-        // শুধু রূপ বদল (case/folding একই): handle এর path
-        // ইতিমধ্যেই একই file কে নির্দেশ করে, সরানোর নেই।
         if path_at_or_under(from, to) && path_at_or_under(to, from) {
             return;
         }
@@ -379,8 +303,6 @@ impl OpenPaths {
             if replace && path_at_or_under(&path, to) {
                 *slot = None;
             } else if path_at_or_under(&path, from) {
-                // অংশ গুনে suffix: মূল path byte দৈর্ঘ্যে
-                // কাটা নয় (folding এ দৈর্ঘ্য বদলায়)।
                 let suffix = path_components(&path)[from_depth..].join("/");
                 *slot = Some(if suffix.is_empty() {
                     to.to_string()
@@ -391,19 +313,10 @@ impl OpenPaths {
         }
     }
 
-    /// File/folder মুছে গেলে তার খোলা handle detached:
-    /// একই path এ নতুন file বসলে পুরনো handle সেটায়
-    /// পড়া/লেখা করবে না।
     pub fn detach(&mut self, path: &str) {
         self.detach_except(path, None);
     }
 
-    /// মোছার ডাক দেওয়া handle টা বাদে বাকি সব detached।
-    /// Windows এ delete-pending file মোছার handle দিয়ে
-    /// বন্ধ হওয়া পর্যন্ত পড়া যায়; ওই handle টাকেও
-    /// detached করলে cleanup এর পরের পড়া (mapped file
-    /// জাতীয়) অকারণে NotFound পেত। বাকি handle detached
-    /// থাকে, একই path এ নতুন file বসলে সেটায় যাবে না।
     pub fn detach_except(
         &mut self,
         path: &str,
@@ -447,23 +360,17 @@ mod tests {
         assert!(!wildcard_match("*.*", "noext"));
         assert!(wildcard_match("exact", "EXACT"));
         assert!(!wildcard_match("exact", "exact2"));
-        // নাম সংঘর্ষের folding এর সাথেই মিলবে: ß/SS, final
-        // sigma, NFC/NFD রূপ।
         assert!(wildcard_match("strasse*", "straße.txt"));
         assert!(wildcard_match("STRASSE*", "Straße.txt"));
         assert!(wildcard_match("οδοσ*", "ΟΔΟΣ.txt"));
         assert!(wildcard_match("cafe\u{301}*", "café.txt"));
         assert!(!wildcard_match("fi*", "ﬁle.txt"));
-        // লম্বা তারকা-ভরা pattern এও ঠিক ফল, allocation
-        // pattern দৈর্ঘ্যের সাথে বাড়ে না।
         assert!(wildcard_match(&"*".repeat(10_000), "anything"));
         assert!(!wildcard_match(&"*a".repeat(5_000), "bbbb"));
     }
 
     #[test]
     fn caller_cache_keys_on_pid_and_creation_time() {
-        // F03: একই process এ সিদ্ধান্ত মনে থাকে, PID আবার
-        // ব্যবহার হলে (তৈরির সময় আলাদা) পুরনো অনুমতি নয়।
         let mut cache = CallerCache::new();
         assert_eq!(cache.get("S-1-5-21-1", 42, 100), None);
         cache.put("S-1-5-21-1", 42, 100, true);
@@ -472,21 +379,17 @@ mod tests {
         cache.put("S-1-5-21-1", 42, 200, false);
         assert_eq!(cache.get("S-1-5-21-1", 42, 200), Some(false));
         assert_eq!(cache.get("S-1-5-21-1", 42, 100), Some(true));
-        // Owner বদলালে আগের হিসাব চলবে না।
         assert_eq!(cache.get("S-1-5-21-2", 42, 100), None);
-        // তৈরির সময় অজানা হলে কিছুই মনে থাকে না।
         cache.put("S-1-5-21-2", 7, 0, true);
         assert_eq!(cache.get("S-1-5-21-2", 7, 0), None);
     }
 
     #[test]
     fn constrained_write_never_extends_past_eof() {
-        // Paging write EOF পেরোলে কেটে যায়, file বাড়ে না।
         assert_eq!(constrained_write_len(8, 10, 12, true), 4);
         assert_eq!(constrained_write_len(12, 10, 12, true), 0);
         assert_eq!(constrained_write_len(99, 10, 12, true), 0);
         assert_eq!(constrained_write_len(0, 10, 12, true), 10);
-        // সাধারণ write এ সীমা নেই।
         assert_eq!(constrained_write_len(99, 10, 12, false), 10);
     }
 
@@ -497,21 +400,40 @@ mod tests {
         pending.enqueue_delete("/a.txt".into(), false);
         pending.enqueue_flush("/b.txt".into());
         pending.enqueue_flush("/b.txt".into());
-        // Delete সফল, flush ব্যর্থ: শুধু flush টা থাকে।
         pending.retry_deletes(|_, _| true);
         pending.retry_flushes(|_| false);
         assert!(!pending.is_empty());
         pending.retry_flushes(|_| true);
         assert!(pending.is_empty());
-        // Owner বদলালে আগের জমা কাজ ফেলে দেওয়া হয়।
         pending.enqueue_delete("/c.txt".into(), false);
         pending.clear();
         assert!(pending.is_empty());
-        // সীমার বেশি জমে না।
         for i in 0..MAX_PENDING_CLEANUP + 10 {
             pending.enqueue_flush(format!("/f{i}.txt"));
         }
         assert_eq!(pending.flushes.len(), MAX_PENDING_CLEANUP);
+    }
+
+    #[test]
+    fn volume_capacity_keeps_headroom_above_used() {
+        assert_eq!(volume_capacity(0), VOLUME_MIN_CAPACITY);
+        assert_eq!(volume_free(0), VOLUME_MIN_CAPACITY);
+        let small = 5 * 1024 * 1024 * 1024;
+        assert_eq!(volume_capacity(small), VOLUME_MIN_CAPACITY);
+        assert_eq!(volume_free(small), VOLUME_MIN_CAPACITY - small);
+        let big = 2 * VOLUME_MIN_CAPACITY;
+        assert_eq!(volume_capacity(big), big + VOLUME_HEADROOM);
+        assert_eq!(volume_free(big), VOLUME_HEADROOM);
+        assert_eq!(volume_free(u64::MAX), 0);
+    }
+
+    #[test]
+    fn continuation_page_rechecks_locked_and_caller() {
+        assert!(continuation_allowed(false, CallerGate::Allowed));
+        assert!(!continuation_allowed(true, CallerGate::Allowed));
+        assert!(!continuation_allowed(false, CallerGate::Denied));
+        assert!(!continuation_allowed(false, CallerGate::UnknownPid));
+        assert!(!continuation_allowed(true, CallerGate::Denied));
     }
 
     #[test]
@@ -520,8 +442,6 @@ mod tests {
         assert!(CallerGate::Allowed.may_enqueue_cleanup());
         assert!(!CallerGate::Denied.may_act());
         assert!(!CallerGate::Denied.may_enqueue_cleanup());
-        // Pid অজানা হলে সরাসরি কাজ নয়, কিন্তু cleanup জমা
-        // রাখা যায় যাতে সম্পাদনা না হারায়।
         assert!(!CallerGate::UnknownPid.may_act());
         assert!(CallerGate::UnknownPid.may_enqueue_cleanup());
     }
@@ -534,40 +454,29 @@ mod tests {
         let dest = open.register("/Docs/b.txt".into());
         let child = open.register("/Docs/sub/c.txt".into());
         let other = open.register("/Elsewhere/a.txt".into());
-        // Replace rename: উৎসের দুটো handle ই সরে, গন্তব্যের
-        // খোলা handle detached, অন্য folder এরটা অক্ষত।
         open.rename("/Docs/a.txt", "/Docs/b.txt", true);
         assert_eq!(a.lock().unwrap().as_deref(), Some("/Docs/b.txt"));
         assert_eq!(b.lock().unwrap().as_deref(), Some("/Docs/b.txt"));
         assert_eq!(dest.lock().unwrap().as_deref(), None);
         assert_eq!(other.lock().unwrap().as_deref(), Some("/Elsewhere/a.txt"));
-        // Folder rename: ভিতরের খোলা handle prefix ধরে সরে।
         open.rename("/Docs", "/Papers", false);
         assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
         assert_eq!(a.lock().unwrap().as_deref(), Some("/Papers/b.txt"));
-        // মোছা হলে খোলা handle detached, কিন্তু মোছার
-        // handle টা নিজে নয়: delete-pending file ওই
-        // handle দিয়ে বন্ধ হওয়া পর্যন্ত পড়া যায়।
         open.detach_except("/Papers/b.txt", Some(&a));
         assert_eq!(a.lock().unwrap().as_deref(), Some("/Papers/b.txt"));
         assert_eq!(b.lock().unwrap().as_deref(), None);
         assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
         open.detach("/Papers/b.txt");
         assert_eq!(a.lock().unwrap().as_deref(), None);
-        // Folding এ byte দৈর্ঘ্য বদলানো নাম: K (Kelvin,
-        // ৩ byte) folder K নামে rename হলে ভিতরের handle
-        // panic ছাড়াই সরে, ß/SS রূপেও একই।
         let kelvin = open.register("/\u{212a}/a.txt".to_string());
         open.rename("/K", "/Moved", false);
         assert_eq!(kelvin.lock().unwrap().as_deref(), Some("/Moved/a.txt"));
         let sharp = open.register("/SS/b.txt".to_string());
         open.rename("/ß", "/Sharp", false);
         assert_eq!(sharp.lock().unwrap().as_deref(), Some("/Sharp/b.txt"));
-        // NFD রূপে খোলা handle NFC rename এও সরে।
         let nfd = open.register("/cafe\u{301}/c.txt".to_string());
         open.rename("/caf\u{e9}", "/Cafe", false);
         assert_eq!(nfd.lock().unwrap().as_deref(), Some("/Cafe/c.txt"));
-        // বন্ধ handle হিসাব থেকে সরে, rename এ ভাঙে না।
         drop(other);
         open.rename("/Papers", "/Docs", false);
         assert_eq!(child.lock().unwrap().as_deref(), Some("/Docs/sub/c.txt"));
