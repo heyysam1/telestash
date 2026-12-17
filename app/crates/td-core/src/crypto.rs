@@ -261,14 +261,20 @@ pub fn wrap_file_key(dmk: &MasterKey, file_key: &FileKey) -> Result<([u8; 24], V
 
 /// DMK দিয়ে যেকোনো metadata মোড়ানো (snapshot, journal, caption)।
 /// AAD দিয়ে উদ্দেশ্য বাঁধা থাকে, এক জায়গার ciphertext অন্য জায়গায়
-/// চালানো যাবে না। ফেরত: (nonce, ciphertext)।
-pub fn seal_with_master_key(dmk: &MasterKey, aad: &[u8], plain: &[u8]) -> ([u8; 24], Vec<u8>) {
-    let nonce = random_bytes::<24>();
+/// চালানো যাবে না। ফেরত: (nonce, ciphertext)। OS random ব্যর্থ
+/// হলে panic নয়, Error::Random: caller কাজটা থামিয়ে error
+/// জানাতে পারবে, দুর্বল বা পুনঃব্যবহৃত nonce দিয়ে এগোনো নয়।
+pub fn seal_with_master_key(
+    dmk: &MasterKey,
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<([u8; 24], Vec<u8>)> {
+    let nonce = try_random_bytes::<24>()?;
     let cipher = XChaCha20Poly1305::new((&dmk.0).into());
     let ct = cipher
         .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
-        .expect("metadata encryption cannot fail for valid sizes");
-    (nonce, ct)
+        .map_err(|_| Error::Decrypt)?;
+    Ok((nonce, ct))
 }
 
 /// `seal_with_master_key` এর উল্টো। ভুল key, ভুল AAD বা নষ্ট data

@@ -2258,7 +2258,7 @@ pub fn seal_journal_batch(
     dmk: &MasterKey,
     drive_id: &DriveId,
     records: &[JournalEnvelope],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut plain = Writer::new();
     plain.fixed(drive_id);
     plain.varint(records.len() as u64);
@@ -2271,12 +2271,12 @@ pub fn seal_journal_batch(
     }
     let mut aad = JOURNAL_AAD.to_vec();
     aad.extend_from_slice(drive_id);
-    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0);
+    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0)?;
     let mut out = Vec::with_capacity(8 + 24 + ct.len());
     out.extend_from_slice(JOURNAL_MAGIC);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
-    out
+    Ok(out)
 }
 
 /// V3 batch drive_id তে বাঁধা (AAD + plaintext মাথা): অন্য
@@ -2412,7 +2412,7 @@ pub fn make_snapshot(
     previous_hash: [u8; 32],
     created_unix: i64,
     descriptor: &[u8],
-) -> (SnapshotMeta, Vec<u8>) {
+) -> Result<(SnapshotMeta, Vec<u8>)> {
     make_snapshot_with_checkpoint(
         index,
         drive_id,
@@ -2438,7 +2438,7 @@ pub fn make_snapshot_with_checkpoint(
     created_unix: i64,
     descriptor: &[u8],
     checkpoint: &[u8],
-) -> (SnapshotMeta, Vec<u8>) {
+) -> Result<(SnapshotMeta, Vec<u8>)> {
     // Writer নিজের reader এর নিয়মেই লিখবে: sequence 0 বা
     // সীমার বাইরে, আর প্রথম snapshot এ অশূন্য previous_hash
     // থাকলে reader পুরো snapshot বাতিল করত, অথচ caller
@@ -2518,7 +2518,7 @@ pub fn make_snapshot_with_checkpoint(
     });
     let mut aad = SNAPSHOT_AAD.to_vec();
     aad.extend_from_slice(&header.0);
-    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0);
+    let (nonce, ct) = seal_with_master_key(dmk, &aad, &plain.0)?;
 
     let mut blob = Writer(header.0);
     blob.fixed(&nonce);
@@ -2526,7 +2526,7 @@ pub fn make_snapshot_with_checkpoint(
     let hash = *blake3::hash(&blob.0).as_bytes();
     blob.fixed(&hash);
 
-    (
+    Ok((
         SnapshotMeta {
             sequence,
             previous_hash,
@@ -2534,7 +2534,7 @@ pub fn make_snapshot_with_checkpoint(
             version: 6,
         },
         blob.0,
-    )
+    ))
 }
 
 /// Snapshot blob পড়া আর যাচাই করা। `expected_previous` দিলে hash
@@ -3096,7 +3096,7 @@ pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
     // সময় অংশটা থাকলে নেওয়া হয়, না থাকলে None।
     plain.opt_i64(caption.trashed_unix);
 
-    let (nonce, ct) = seal_with_master_key(dmk, CAPTION_AAD, &plain.0);
+    let (nonce, ct) = seal_with_master_key(dmk, CAPTION_AAD, &plain.0)?;
     let mut blob = Vec::with_capacity(24 + ct.len());
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&ct);
@@ -3771,7 +3771,8 @@ mod tests {
             [0u8; 32],
             100,
             b"descriptor-bytes",
-        );
+        )
+        .unwrap();
         let snap = read_snapshot(&blob1, &dmk, Some(&[0u8; 32])).unwrap();
         assert_eq!(snap.index, index);
         assert_eq!(snap.journal_sequence, 42);
@@ -3787,7 +3788,8 @@ mod tests {
             meta1.hash,
             200,
             b"descriptor-bytes",
-        );
+        )
+        .unwrap();
         assert!(read_snapshot(&blob2, &dmk, Some(&meta1.hash)).is_ok());
         assert!(matches!(
             read_snapshot(&blob2, &dmk, Some(&[0u8; 32])),
@@ -3815,7 +3817,9 @@ mod tests {
     }
 
     fn chosen_index_blob(dmk: &MasterKey) -> Vec<u8> {
-        make_snapshot(&DriveIndex::new(), [8u8; 16], dmk, 1, [0u8; 32], 0, b"").1
+        make_snapshot(&DriveIndex::new(), [8u8; 16], dmk, 1, [0u8; 32], 0, b"")
+            .unwrap()
+            .1
     }
 
     #[test]
@@ -4050,7 +4054,8 @@ mod tests {
         index.journal_mark_applied(&[10u8; 16], 3);
         index.journal_mark_applied(&[11u8; 16], 1);
         index.journal_mark_seen(&[11u8; 16], 5);
-        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc");
+        let (meta, blob) =
+            make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc").unwrap();
         assert_eq!(meta.version, 6);
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, index);
@@ -4074,13 +4079,15 @@ mod tests {
             0,
             b"desc",
             b"checkpoint-bytes",
-        );
+        )
+        .unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.checkpoint, b"checkpoint-bytes");
         // Cap এর বড় checkpoint বাদ পড়ে, snapshot তবু পড়া যায়।
         let big = vec![7u8; MAX_CHECKPOINT_BYTES + 1];
         let (_meta, blob) =
-            make_snapshot_with_checkpoint(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc", &big);
+            make_snapshot_with_checkpoint(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc", &big)
+                .unwrap();
         assert!(read_snapshot(&blob, &dmk, None)
             .unwrap()
             .checkpoint
@@ -4164,7 +4171,7 @@ mod tests {
                 },
             ),
         ];
-        let blob = seal_journal_batch(&dmk, &[8u8; 16], &records);
+        let blob = seal_journal_batch(&dmk, &[8u8; 16], &records).unwrap();
         assert_eq!(
             open_journal_batch(&dmk, &[8u8; 16], &blob).unwrap(),
             records
@@ -4259,7 +4266,7 @@ mod tests {
         assert_eq!(report.applied, 0);
         assert!(!index.files.contains_key(&file.id));
         let dmk = MasterKey::generate();
-        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"");
+        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"").unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert!(snap.index.purged.contains(&file.id));
     }
@@ -4398,10 +4405,13 @@ mod tests {
     fn snapshot_fork_same_sequence_prefers_chain_linked() {
         let dmk = MasterKey::generate();
         let index = DriveIndex::new();
-        let (meta1, blob1) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 100, b"d");
-        let (meta2, blob2) = make_snapshot(&index, [8u8; 16], &dmk, 2, meta1.hash, 200, b"d");
+        let (meta1, blob1) =
+            make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 100, b"d").unwrap();
+        let (meta2, blob2) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, meta1.hash, 200, b"d").unwrap();
         // একই sequence 2, কিন্তু previous_hash অজানা fork।
-        let (_fork_meta, fork) = make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d");
+        let (_fork_meta, fork) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d").unwrap();
         let chosen = choose_latest_valid_snapshot(&[blob1, fork, blob2], &dmk).unwrap();
         assert_eq!(chosen.meta.hash, meta2.hash);
     }
@@ -4416,7 +4426,8 @@ mod tests {
         index.last_journal_sequence = 10;
         index.journal_watermarks.insert([5u8; 16], 10);
         index.journal_seen.insert([5u8; 16], 10);
-        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"descriptor");
+        let (_meta, blob) =
+            make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"descriptor").unwrap();
 
         let mut restored = read_snapshot(&blob, &dmk, None).unwrap().index;
         let file = test_file(1, folder.id, "new.jpg", 1);
@@ -4612,7 +4623,8 @@ mod tests {
     #[test]
     fn snapshot_header_tampering_is_detected() {
         let dmk = MasterKey::generate();
-        let (_meta, blob) = make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d");
+        let (_meta, blob) =
+            make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d").unwrap();
         assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 6);
         // Header এর sequence বদলে trailer hash আবার হিসাব করে
         // বসালেও AEAD AAD মিলবে না।
@@ -4700,7 +4712,8 @@ mod tests {
         assert_eq!(report.incomplete_files, vec![file.id]);
         // সন্দেহজনক part missing চিহ্নিত entry snapshot এ
         // লিখে আবার পড়া যাবে, পুরো snapshot নষ্ট হবে না।
-        let (_meta, blob) = make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_meta, blob) =
+            make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, report.index);
     }
@@ -4716,7 +4729,7 @@ mod tests {
         file.missing_parts = vec![1];
         let mut index = DriveIndex::new();
         index.files.insert(file.id, file);
-        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.index, index);
         assert!(!snap.index.files[&[1u8; 16]].is_complete());
@@ -4781,7 +4794,7 @@ mod tests {
             write_folder(&mut plain, folder);
         }
         plain.varint(0);
-        let (nonce, ct) = seal_with_master_key(&dmk, SNAPSHOT_AAD, &plain.0);
+        let (nonce, ct) = seal_with_master_key(&dmk, SNAPSHOT_AAD, &plain.0).unwrap();
         let mut blob = Writer::new();
         blob.fixed(SNAPSHOT_MAGIC);
         blob.u8(1);
@@ -4972,7 +4985,8 @@ mod tests {
         let name_b = &report.index.folders[&folder_b].name;
         assert_ne!(name_a, name_b);
         // Snapshot এ লিখে পড়া যায়, নাম সংঘর্ষে নষ্ট নয়।
-        let (_meta, blob) = make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_meta, blob) =
+            make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert_eq!(
             read_snapshot(&blob, &dmk, None).unwrap().index,
             report.index
@@ -4996,13 +5010,13 @@ mod tests {
         let dmk = MasterKey::generate();
         let big = vec![7u8; MAX_DESCRIPTOR_BYTES + 1];
         let (_meta, blob) =
-            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &big);
+            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &big).unwrap();
         // বড় descriptor বাদ পড়ে, snapshot তবু পড়া যায়।
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
         assert!(extract_snapshot_descriptor(&blob).is_none());
         let ok = vec![7u8; MAX_DESCRIPTOR_BYTES];
         let (_meta, blob) =
-            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &ok);
+            make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &ok).unwrap();
         assert_eq!(extract_snapshot_descriptor(&blob).unwrap().1, ok);
     }
 
@@ -5035,15 +5049,17 @@ mod tests {
         header.bytes(b"d");
         let mut aad = SNAPSHOT_AAD.to_vec();
         aad.extend_from_slice(&header.0);
-        let (nonce, ct) = seal_with_master_key(&dmk, &aad, &plain.0);
+        let (nonce, ct) = seal_with_master_key(&dmk, &aad, &plain.0).unwrap();
         let mut v3 = Writer(header.0);
         v3.fixed(&nonce);
         v3.bytes(&ct);
         let v3_hash = *blake3::hash(&v3.0).as_bytes();
         v3.fixed(&v3_hash);
 
-        let (_meta, genuine) = make_snapshot(&index, [8u8; 16], &dmk, 2, v3_hash, 200, b"d");
-        let (_meta, fork) = make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d");
+        let (_meta, genuine) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, v3_hash, 200, b"d").unwrap();
+        let (_meta, fork) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d").unwrap();
         let chosen = choose_latest_valid_snapshot(&[v3.0, fork, genuine], &dmk).unwrap();
         assert_eq!(chosen.meta.sequence, 2);
         assert_eq!(chosen.meta.previous_hash, v3_hash);
@@ -5078,13 +5094,13 @@ mod tests {
         // অবস্থা, roundtrip চলবে। জীবন্ত file purging হলে নষ্ট।
         let mut index = DriveIndex::new();
         index.purging.insert([9u8; 16]);
-        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().index, index);
         let mut index = DriveIndex::new();
         let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
         index.purging.insert(file.id);
         index.files.insert(file.id, file);
-        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert!(matches!(
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
@@ -5097,7 +5113,7 @@ mod tests {
         index.folders.insert(folder.id, folder);
         let file = test_file(1, [2u8; 16], "a.jpg", 1);
         index.files.insert(file.id, file);
-        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert!(matches!(
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
@@ -5105,7 +5121,7 @@ mod tests {
         // Root revision শূন্য নয়।
         let mut index = DriveIndex::new();
         index.folders.get_mut(&ROOT_FOLDER_ID).unwrap().revision = 1;
-        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d");
+        let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert!(matches!(
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
@@ -5116,11 +5132,12 @@ mod tests {
     fn snapshot_writer_never_writes_what_reader_rejects() {
         let dmk = MasterKey::generate();
         let index = DriveIndex::new();
-        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 0, [7u8; 32], 0, b"d");
+        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 0, [7u8; 32], 0, b"d").unwrap();
         assert_eq!(meta.sequence, 1);
         assert_eq!(meta.previous_hash, [0u8; 32]);
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
-        let (meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, u64::MAX, [7u8; 32], 0, b"d");
+        let (meta, blob) =
+            make_snapshot(&index, [8u8; 16], &dmk, u64::MAX, [7u8; 32], 0, b"d").unwrap();
         assert_eq!(meta.sequence, MAX_JOURNAL_SEQUENCE);
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
         // Descriptor anchor drive মিলিয়ে।
