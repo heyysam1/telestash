@@ -21,6 +21,8 @@
 //! file এর উত্তর দিতে বা পড়তে পারবে না।
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use crate::{constrained_write_len, Node, NodeKind, VfsError, ROOT_INO};
 
@@ -70,9 +72,10 @@ pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
     let sid = name.strip_prefix(PIPE_NAME_PREFIX)?;
     pipe_name_for_sid(sid).map(|_| sid)
 }
-// v2: Write request এ constrained (paging) flag। পুরনো
-// service/app জুটি handshake এই আটকাবে, ভুল বোঝাবুঝি নয়।
-pub const PROTOCOL_VERSION: u16 = 2;
+// v2: Write request এ constrained (paging) flag।
+// v3: Node এ modified_unix। পুরনো service/app জুটি
+// handshake এই আটকাবে, ভুল বোঝাবুঝি নয়।
+pub const PROTOCOL_VERSION: u16 = 3;
 /// এক frame এর সর্বোচ্চ মাপ। Read/write টুকরো এর চেয়ে ছোট রাখতে
 /// হবে, বড় file অনেক ডাকে আসবে।
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -181,6 +184,9 @@ impl<'a> Reader<'a> {
     }
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> io::Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = self.u32()? as usize;
@@ -341,6 +347,7 @@ fn put_node(out: &mut Vec<u8>, node: &Node) {
         NodeKind::RegularFile => 2,
     });
     out.extend_from_slice(&node.size.to_le_bytes());
+    out.extend_from_slice(&node.modified_unix.to_le_bytes());
     put_str(out, &node.name);
 }
 
@@ -351,6 +358,7 @@ fn get_node(r: &mut Reader) -> io::Result<Node> {
         _ => return Err(bad_frame()),
     };
     let size = r.u64()?;
+    let modified_unix = r.i64()?;
     let name = r.string()?;
     // Ino pipe এর ওপারে অর্থহীন, Windows path দিয়েই চেনে।
     Ok(Node {
@@ -358,6 +366,7 @@ fn get_node(r: &mut Reader) -> io::Result<Node> {
         kind,
         size,
         name,
+        modified_unix,
     })
 }
 
@@ -417,9 +426,9 @@ pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
         2 => Response::Node(get_node(&mut r)?),
         3 => {
             let count = r.u32()? as usize;
-            // প্রতিটা entry অন্তত 13 byte, তার বেশি count মানেই
+            // প্রতিটা entry অন্তত 21 byte, তার বেশি count মানেই
             // ভুয়া frame, আগেই বড় allocation নয়।
-            if count > (payload.len() - r.pos) / 13 + 1 {
+            if count > (payload.len() - r.pos) / 21 + 1 {
                 return Err(bad_frame());
             }
             let mut entries = Vec::with_capacity(count.min(4096));
@@ -472,9 +481,13 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// Windows adapter আর IPC দুটোই path দিয়ে কথা বলে। আসল file
 /// মূল app এ থাকলে [`IpcClient`], না থাকলে [`AppOffBackend`]।
 pub trait DriveBackend {
-    fn lookup(&mut self, path: &str) -> Result<Node, VfsError>;
-    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError>;
-    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
+    // পড়ার ডাকগুলো &self: বড় file download এর সময়
+    // backend এর exclusive lock ধরে থাকলে lookup/readdir/
+    // অন্য read সব আটকে যেত। Shared (RwLock) backend এ
+    // পড়া সমান্তরাল, লেখা একটার পর একটা (single writer)।
+    fn lookup(&self, path: &str) -> Result<Node, VfsError>;
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError>;
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
     /// Constrained (paging) write: EOF পেরিয়ে file বাড়বে না।
     /// Default এ lookup এর মাপ ধরে কেটে সাধারণ write; আসল
@@ -500,22 +513,27 @@ pub trait DriveBackend {
     /// App unlock করা আছে কিনা। Folder mount (Mac/Linux) lock
     /// অবস্থায় আসল file এর বদলে notice file দেখায়, Windows
     /// service এর app-off রূপের মতোই।
-    fn state(&mut self) -> AppState {
+    fn state(&self) -> AppState {
         AppState::Ready
     }
+    /// জমে থাকা হিসাব মেলানো (finalize হওয়া staged
+    /// সরানো জাতীয়)। পড়ার ডাকের আগে সুযোগ পেলে
+    /// (exclusive lock ফাঁকা থাকলে) ডাকা হয়; download
+    /// চললে বাদ, পরের লেখার ডাকে হবেই।
+    fn prune(&mut self) {}
 }
 
 /// Shared backend: মূল app একই backend ধরে রাখে (lock এ staged
 /// plaintext মোছার জন্য), mount thread ও সেটাই ডাকে। Lock শুধু
 /// একটা ডাকের সময়।
 impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
-    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+    fn lookup(&self, path: &str) -> Result<Node, VfsError> {
         self.lock().unwrap_or_else(|e| e.into_inner()).lookup(path)
     }
-    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
         self.lock().unwrap_or_else(|e| e.into_inner()).readdir(path)
     }
-    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .read(path, offset, size)
@@ -553,20 +571,93 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
     fn flush(&mut self, path: &str) -> Result<(), VfsError> {
         self.lock().unwrap_or_else(|e| e.into_inner()).flush(path)
     }
-    fn state(&mut self) -> AppState {
+    fn state(&self) -> AppState {
         self.lock().unwrap_or_else(|e| e.into_inner()).state()
+    }
+    fn prune(&mut self) {
+        self.lock().unwrap_or_else(|e| e.into_inner()).prune()
+    }
+}
+
+/// Shared backend, পড়া সমান্তরাল: download চলার সময়
+/// lookup/readdir/অন্য read আটকায় না, লেখা exclusive।
+impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::RwLock<B>> {
+    fn lookup(&self, path: &str) -> Result<Node, VfsError> {
+        std::sync::RwLock::read(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(path)
+    }
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
+        std::sync::RwLock::read(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .readdir(path)
+    }
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        std::sync::RwLock::read(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .read(path, offset, size)
+    }
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .write(path, offset, data)
+    }
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .write_constrained(path, offset, data)
+    }
+    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .create(path, directory)
+    }
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path, directory)
+    }
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .rename(from, to, replace)
+    }
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .truncate(path, size)
+    }
+    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .flush(path)
+    }
+    fn state(&self) -> AppState {
+        std::sync::RwLock::read(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .state()
+    }
+    fn prune(&mut self) {
+        // Exclusive lock ফাঁকা থাকলেই: download চললে
+        // prune এর জন্য পড়া আটকানো নয়।
+        if let Ok(mut backend) = std::sync::RwLock::try_write(self) {
+            backend.prune();
+        }
     }
 }
 
 /// মূল app এর দিকে client। একবারে একটা ডাক, উত্তর না এলে
 /// পরেরটা নয়, single writer নিয়মের সাথে মেলে।
 pub struct IpcClient<T: Read + Write> {
-    stream: T,
-    pub state: AppState,
+    // Stream একটাই request/response জোড়া বহন করে, তাই
+    // ডাকগুলো এই lock এ একটার পর একটা; তবু &self পড়া
+    // যায় বলে shared backend এর read lock আটকে থাকে না।
+    stream: Mutex<T>,
+    state: Mutex<AppState>,
     /// শেষ ব্যর্থতা pipe ভেঙে যাওয়া কিনা, backend এর Io
     /// error নয়। Service এটা দেখে app-off তে যাবে কিনা ঠিক
     /// করে, নইলে একটা file এর error এ সব file হারিয়ে যেত।
-    disconnected: bool,
+    disconnected: AtomicBool,
 }
 
 impl<T: Read + Write> IpcClient<T> {
@@ -582,9 +673,9 @@ impl<T: Read + Write> IpcClient<T> {
         let payload = read_frame(&mut stream)?;
         match decode_response(&payload)? {
             Response::Hello { version, state } if version == PROTOCOL_VERSION => Ok(Self {
-                stream,
-                state,
-                disconnected: false,
+                stream: Mutex::new(stream),
+                state: Mutex::new(state),
+                disconnected: AtomicBool::new(false),
             }),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -594,36 +685,66 @@ impl<T: Read + Write> IpcClient<T> {
     }
 
     pub fn disconnected(&self) -> bool {
-        self.disconnected
+        self.disconnected.load(Ordering::Relaxed)
+    }
+
+    pub fn state(&self) -> AppState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Handshake এর state পুরনো হয়ে যায়: app Ready অবস্থায়
     /// জুড়ে পরে lock হলে service এর কাছে সেটা জানার পথ
     /// ছিল না, drive এ lock notice এর বদলে error দেখাত।
     /// Hello আবার পাঠিয়ে বর্তমান state নেওয়া।
-    pub fn refresh_state(&mut self) -> AppState {
-        match self.call(&Request::Hello {
-            version: PROTOCOL_VERSION,
-        }) {
-            Ok(Response::Hello { version, state }) if version == PROTOCOL_VERSION => {
-                self.state = state;
-            }
-            _ => {
-                self.disconnected = true;
-            }
-        }
-        self.state
+    pub fn refresh_state(&self) -> AppState {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_state_locked(&mut stream)
     }
 
-    fn call(&mut self, req: &Request) -> Result<Response, VfsError> {
-        if write_frame(&mut self.stream, &encode_request(req)).is_err() {
-            self.disconnected = true;
+    /// Stream ব্যস্ত থাকলে (বড় download চলছে) অপেক্ষা না
+    /// করে None: state যাচাইয়ের জন্য download এর পেছনে
+    /// সব mount ডাক আটকে যাবে না। Service তখন অন্য pipe
+    /// connection দিয়ে যাচাই করতে পারে।
+    pub fn try_refresh_state(&self) -> Option<AppState> {
+        let mut stream = match self.stream.try_lock() {
+            Ok(stream) => stream,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.refresh_state_locked(&mut stream))
+    }
+
+    fn refresh_state_locked(&self, stream: &mut T) -> AppState {
+        match self.call_locked(
+            stream,
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        ) {
+            Ok(Response::Hello { version, state }) if version == PROTOCOL_VERSION => {
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+            }
+            _ => {
+                self.disconnected.store(true, Ordering::Relaxed);
+            }
+        }
+        self.state()
+    }
+
+    fn call(&self, req: &Request) -> Result<Response, VfsError> {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_locked(&mut stream, req)
+    }
+
+    fn call_locked(&self, stream: &mut T, req: &Request) -> Result<Response, VfsError> {
+        if write_frame(stream, &encode_request(req)).is_err() {
+            self.disconnected.store(true, Ordering::Relaxed);
             return Err(VfsError::Io);
         }
-        let payload = match read_frame(&mut self.stream) {
+        let payload = match read_frame(stream) {
             Ok(payload) => payload,
             Err(_) => {
-                self.disconnected = true;
+                self.disconnected.store(true, Ordering::Relaxed);
                 return Err(VfsError::Io);
             }
         };
@@ -631,7 +752,7 @@ impl<T: Read + Write> IpcClient<T> {
             Ok(Response::Error(err)) => Err(err),
             Ok(other) => Ok(other),
             Err(_) => {
-                self.disconnected = true;
+                self.disconnected.store(true, Ordering::Relaxed);
                 Err(VfsError::Io)
             }
         }
@@ -640,22 +761,28 @@ impl<T: Read + Write> IpcClient<T> {
 
 impl<T: Read + Write> IpcClient<T> {
     fn write_inner(
-        &mut self,
+        &self,
         path: &str,
         offset: u64,
         data: &[u8],
         constrained: bool,
     ) -> Result<u32, VfsError> {
-        // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা নয়।
+        // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা
+        // নয়। Stream lock পুরো লেখা জুড়ে: একই connection
+        // ভাগ হলে মাঝখানে অন্য ডাক ঢুকে আংশিক লেখা দেখবে না।
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0u32;
         for chunk in data.chunks(MAX_FRAME / 2) {
             let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
-            match self.call(&Request::Write {
-                path: path.into(),
-                offset: chunk_offset,
-                data: chunk.to_vec(),
-                constrained,
-            })? {
+            match self.call_locked(
+                &mut stream,
+                &Request::Write {
+                    path: path.into(),
+                    offset: chunk_offset,
+                    data: chunk.to_vec(),
+                    constrained,
+                },
+            )? {
                 // পাঠানোর বেশি লিখেছে বললে সেটা ভুয়া উত্তর,
                 // মোট লেখা buffer ছাড়িয়ে যাবে না।
                 Response::Written(n) if (n as usize) <= chunk.len() => {
@@ -665,29 +792,77 @@ impl<T: Read + Write> IpcClient<T> {
                     }
                 }
                 _ => {
-                    self.disconnected = true;
+                    self.disconnected.store(true, Ordering::Relaxed);
                     return Err(VfsError::Io);
                 }
             }
         }
         Ok(written)
     }
+
+    fn create_inner(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        match self.call(&Request::Create {
+            path: path.into(),
+            directory,
+        })? {
+            Response::Node(node) => Ok(node),
+            _ => Err(VfsError::Io),
+        }
+    }
+
+    fn remove_inner(&self, path: &str, directory: bool) -> Result<(), VfsError> {
+        match self.call(&Request::Remove {
+            path: path.into(),
+            directory,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+
+    fn rename_inner(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        match self.call(&Request::Rename {
+            from: from.into(),
+            to: to.into(),
+            replace,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+
+    fn truncate_inner(&self, path: &str, size: u64) -> Result<(), VfsError> {
+        match self.call(&Request::Truncate {
+            path: path.into(),
+            size,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
+
+    fn flush_inner(&self, path: &str) -> Result<(), VfsError> {
+        match self.call(&Request::Flush { path: path.into() })? {
+            Response::Ok => Ok(()),
+            _ => Err(VfsError::Io),
+        }
+    }
 }
 
 impl<T: Read + Write> DriveBackend for IpcClient<T> {
-    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+    fn lookup(&self, path: &str) -> Result<Node, VfsError> {
         match self.call(&Request::Lookup { path: path.into() })? {
             Response::Node(node) => Ok(node),
             _ => Err(VfsError::Io),
         }
     }
-    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
         match self.call(&Request::ReadDir { path: path.into() })? {
             Response::Entries(entries) => Ok(entries),
             _ => Err(VfsError::Io),
         }
     }
-    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         // এক frame এ ধরবে এমন মাপেই চাওয়া, ছোট পড়া বৈধ।
         let size = size.min((MAX_FRAME / 2) as u32);
         match self.call(&Request::Read {
@@ -699,7 +874,7 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
             // গিয়ে কেটে ফেলা বা উপচে পড়া নয়।
             Response::Data(data) if data.len() <= size as usize => Ok(data),
             _ => {
-                self.disconnected = true;
+                self.disconnected.store(true, Ordering::Relaxed);
                 Err(VfsError::Io)
             }
         }
@@ -711,50 +886,63 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
         self.write_inner(path, offset, data, true)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
-        match self.call(&Request::Create {
-            path: path.into(),
-            directory,
-        })? {
-            Response::Node(node) => Ok(node),
-            _ => Err(VfsError::Io),
-        }
+        self.create_inner(path, directory)
     }
     fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
-        match self.call(&Request::Remove {
-            path: path.into(),
-            directory,
-        })? {
-            Response::Ok => Ok(()),
-            _ => Err(VfsError::Io),
-        }
+        self.remove_inner(path, directory)
     }
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
-        match self.call(&Request::Rename {
-            from: from.into(),
-            to: to.into(),
-            replace,
-        })? {
-            Response::Ok => Ok(()),
-            _ => Err(VfsError::Io),
-        }
+        self.rename_inner(from, to, replace)
     }
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
-        match self.call(&Request::Truncate {
-            path: path.into(),
-            size,
-        })? {
-            Response::Ok => Ok(()),
-            _ => Err(VfsError::Io),
-        }
+        self.truncate_inner(path, size)
     }
     fn flush(&mut self, path: &str) -> Result<(), VfsError> {
-        match self.call(&Request::Flush { path: path.into() })? {
-            Response::Ok => Ok(()),
-            _ => Err(VfsError::Io),
-        }
+        self.flush_inner(path)
     }
-    fn state(&mut self) -> AppState {
-        self.state
+    fn state(&self) -> AppState {
+        IpcClient::state(self)
+    }
+}
+
+/// Shared client: Windows service একাধিক pipe connection
+/// রাখে, প্রতিটা connection একটা ডাক বহন করে। একটা
+/// connection এ বড় download চললেও অন্য connection দিয়ে
+/// lookup/readdir/read এগোয়; app এর backend lock ই
+/// single-writer নিয়ম ধরে রাখে।
+impl<T: Read + Write> DriveBackend for std::sync::Arc<IpcClient<T>> {
+    fn lookup(&self, path: &str) -> Result<Node, VfsError> {
+        (**self).lookup(path)
+    }
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
+        (**self).readdir(path)
+    }
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        (**self).read(path, offset, size)
+    }
+    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, offset, data, false)
+    }
+    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, offset, data, true)
+    }
+    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        self.create_inner(path, directory)
+    }
+    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        self.remove_inner(path, directory)
+    }
+    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        self.rename_inner(from, to, replace)
+    }
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+        self.truncate_inner(path, size)
+    }
+    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+        self.flush_inner(path)
+    }
+    fn state(&self) -> AppState {
+        (**self).state()
     }
 }
 
@@ -796,12 +984,13 @@ impl AppOffBackend {
             kind: NodeKind::RegularFile,
             size: self.content().len() as u64,
             name: self.file_name().to_string(),
+            modified_unix: 0,
         }
     }
 }
 
 impl DriveBackend for AppOffBackend {
-    fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+    fn lookup(&self, path: &str) -> Result<Node, VfsError> {
         let path = normalize_path(path);
         if path == "/" {
             return Ok(Node {
@@ -809,6 +998,7 @@ impl DriveBackend for AppOffBackend {
                 kind: NodeKind::Directory,
                 size: 0,
                 name: String::new(),
+                modified_unix: 0,
             });
         }
         if path == format!("/{}", self.file_name()) {
@@ -816,14 +1006,14 @@ impl DriveBackend for AppOffBackend {
         }
         Err(VfsError::NotFound)
     }
-    fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+    fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
         if normalize_path(path) == "/" {
             Ok(vec![self.readme_node()])
         } else {
             Err(VfsError::NotFound)
         }
     }
-    fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+    fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         if normalize_path(path) != format!("/{}", self.file_name()) {
             return Err(VfsError::NotFound);
         }
@@ -858,7 +1048,7 @@ impl DriveBackend for AppOffBackend {
             Err(VfsError::ReadOnly)
         }
     }
-    fn state(&mut self) -> AppState {
+    fn state(&self) -> AppState {
         AppState::Locked
     }
 }
@@ -936,6 +1126,7 @@ mod tests {
                 kind: NodeKind::RegularFile,
                 size: 7,
                 name: "a.txt".into(),
+                modified_unix: 1_700_000_000,
             }),
             Response::Entries(vec![]),
             Response::Data(vec![9, 9]),
@@ -1052,6 +1243,7 @@ mod tests {
                     kind: NodeKind::Directory,
                     size: 0,
                     name,
+                    modified_unix: 0,
                 });
             }
             let data = self.files.get(path).ok_or(VfsError::NotFound)?;
@@ -1060,16 +1252,17 @@ mod tests {
                 kind: NodeKind::RegularFile,
                 size: data.len() as u64,
                 name,
+                modified_unix: 0,
             })
         }
     }
 
     #[cfg(unix)]
     impl DriveBackend for FakeBackend {
-        fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+        fn lookup(&self, path: &str) -> Result<Node, VfsError> {
             self.node(path)
         }
-        fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+        fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
             let prefix = if path == "/" {
                 "/".to_string()
             } else {
@@ -1089,7 +1282,7 @@ mod tests {
             }
             Ok(out)
         }
-        fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
             let data = self.files.get(path).ok_or(VfsError::NotFound)?;
             let start = (offset as usize).min(data.len());
             let end = data.len().min(start + size as usize);
@@ -1211,8 +1404,10 @@ mod tests {
                 write_frame(&mut server_stream, &encode_response(&resp)).unwrap();
             }
         });
-        let mut client = IpcClient::connect(client_stream).unwrap();
-        assert_eq!(client.state, AppState::Ready);
+        // Shared (Arc) client দিয়েই পুরো পথ: Windows
+        // service এর pooled connection এই রূপেই ডাকে।
+        let mut client = std::sync::Arc::new(IpcClient::connect(client_stream).unwrap());
+        assert_eq!(client.state(), AppState::Ready);
 
         client.create("/Docs", true).unwrap();
         client.create("/Docs/note.txt", false).unwrap();

@@ -18,7 +18,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
@@ -313,27 +313,68 @@ fn connect_one_pipe(pipe_name: &str, expected_sid: &str) -> io::Result<(File, St
 
 enum Backend {
     Off(AppOffBackend),
-    App(IpcClient<File>),
+    App(Arc<IpcClient<File>>),
+}
+
+/// Backend এর snapshot: আসল ডাক চলার সময় WinFs এর
+/// backend lock ধরে থাকা নয়। App client Arc বলে ডাকটা
+/// lock ছেড়েই চলতে পারে, বড় download অন্য ডাক আটকায় না।
+enum BackendSnapshot {
+    Off(AppOffBackend),
+    App(Arc<IpcClient<File>>),
 }
 
 impl Backend {
-    fn as_mut(&mut self) -> &mut dyn DriveBackend {
+    fn snapshot(&self) -> BackendSnapshot {
         match self {
-            Backend::Off(off) => off,
-            Backend::App(client) => client,
+            Backend::Off(off) => BackendSnapshot::Off(AppOffBackend { locked: off.locked }),
+            Backend::App(client) => BackendSnapshot::App(client.clone()),
         }
     }
     fn is_off(&self) -> bool {
         matches!(self, Backend::Off(_))
     }
-    fn disconnected(&self) -> bool {
-        matches!(self, Backend::App(client) if client.disconnected())
+}
+
+impl BackendSnapshot {
+    fn is_off(&self) -> bool {
+        matches!(self, BackendSnapshot::Off(_))
     }
+}
+
+/// অতিরিক্ত pipe connection এর হিসাব। মূল connection
+/// ছাড়াও সর্বোচ্চ তিনটা: একটায় বড় download চললেও
+/// lookup/readdir/অন্য read বাকিগুলো দিয়ে এগোয়। App
+/// এর backend lock ই single-writer নিয়ম ধরে রাখে,
+/// service এর একটা mutex নয়।
+#[derive(Default)]
+struct ClientPool {
+    idle: Vec<Arc<IpcClient<File>>>,
+    total: usize,
+    /// Backend বদলালে বাড়ে: আগের app এর pooled client
+    /// নতুন backend এর pool এ ফিরবে না। Generation pool
+    /// lock এর ভিতরেই থাকে, হিসাব (total) আর generation
+    /// একসাথে বদলায়, মাঝের race এ হিসাব ভাঙে না।
+    generation: u64,
+}
+
+const MAX_EXTRA_PIPE_CLIENTS: usize = 3;
+
+struct CheckedOutClient {
+    client: Arc<IpcClient<File>>,
+    pooled: bool,
+    generation: u64,
+}
+
+enum Checkout {
+    Client(CheckedOutClient),
+    Locked,
 }
 
 /// T: drive এর filesystem। Service এটা mount করে ধরে রাখে।
 pub struct WinFs {
     backend: Mutex<Backend>,
+    client_pool: Mutex<ClientPool>,
     last_connect_try: Mutex<Option<std::time::Instant>>,
     last_state_try: Mutex<Option<std::time::Instant>>,
     /// Cleanup এ remove/flush ব্যর্থ হলে এখানে জমে, পরের
@@ -420,6 +461,7 @@ impl WinFs {
     ) -> Self {
         Self {
             backend: Mutex::new(Backend::Off(AppOffBackend { locked: false })),
+            client_pool: Mutex::new(ClientPool::default()),
             last_connect_try: Mutex::new(None),
             last_state_try: Mutex::new(None),
             pending_cleanup: Mutex::new(PendingCleanup::new()),
@@ -436,68 +478,80 @@ impl WinFs {
 
     /// মূল app এসেছে কিনা দেখা। App বন্ধ থাকলে প্রতিবার pipe
     /// খোলার চেষ্টা হয়, খরচ নামমাত্র, app চালু হলেই ধরা পড়ে।
-    fn ensure_backend(&self) -> std::sync::MutexGuard<'_, Backend> {
-        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-        if backend.is_off() {
-            // প্রতি ডাকে pipe খোলার চেষ্টা নয়, দুই second পরপর।
-            // Explorer এক folder খুললেই অনেক ডাক আসে।
-            let mut last = self
-                .last_connect_try
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let due = last
-                .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
-                .unwrap_or(true);
-            if due {
-                *last = Some(std::time::Instant::now());
-                drop(last);
-                let preferred = self
-                    .owner_sid
+    fn ensure_backend(&self) -> BackendSnapshot {
+        let primary = {
+            let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if backend.is_off() {
+                // প্রতি ডাকে pipe খোলার চেষ্টা নয়, দুই second পরপর।
+                // Explorer এক folder খুললেই অনেক ডাক আসে।
+                let mut last = self
+                    .last_connect_try
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Ok((file, claimed_sid)) = connect_verified_pipe(preferred.as_deref()) {
-                    // Owner দাবি (M2): জানা owner এর বাইরে
-                    // কেউ নয় (filter আগেই করেছে), অজানা
-                    // থাকলে প্রথম যাচাই হওয়া app ই owner,
-                    // কিন্তু স্থায়ীভাবে লেখা সফল হলেই। লেখা
-                    // ব্যর্থ হলে backend বসে না, app-off
-                    // notice থাকে, পরের চেষ্টায় আবার হবে।
-                    let claim_ok = match &preferred {
-                        Some(owner) => owner == &claimed_sid,
-                        None => self
-                            .owner_persist
-                            .as_ref()
-                            .map(|persist| persist(&claimed_sid))
-                            .unwrap_or(true),
-                    };
-                    if claim_ok {
-                        {
-                            let mut owner =
-                                self.owner_sid.lock().unwrap_or_else(|e| e.into_inner());
-                            if owner.as_deref().is_some_and(|old| old != claimed_sid) {
-                                self.pending_cleanup
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clear();
+                    .unwrap_or_else(|e| e.into_inner());
+                let due = last
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+                    .unwrap_or(true);
+                if due {
+                    *last = Some(std::time::Instant::now());
+                    drop(last);
+                    let preferred = self
+                        .owner_sid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Ok((file, claimed_sid)) = connect_verified_pipe(preferred.as_deref()) {
+                        // Owner দাবি (M2): জানা owner এর বাইরে
+                        // কেউ নয় (filter আগেই করেছে), অজানা
+                        // থাকলে প্রথম যাচাই হওয়া app ই owner,
+                        // কিন্তু স্থায়ীভাবে লেখা সফল হলেই। লেখা
+                        // ব্যর্থ হলে backend বসে না, app-off
+                        // notice থাকে, পরের চেষ্টায় আবার হবে।
+                        let claim_ok = match &preferred {
+                            Some(owner) => owner == &claimed_sid,
+                            None => self
+                                .owner_persist
+                                .as_ref()
+                                .map(|persist| persist(&claimed_sid))
+                                .unwrap_or(true),
+                        };
+                        if claim_ok {
+                            {
+                                let mut owner =
+                                    self.owner_sid.lock().unwrap_or_else(|e| e.into_inner());
+                                if owner.as_deref().is_some_and(|old| old != claimed_sid) {
+                                    self.pending_cleanup
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clear();
+                                }
+                                *owner = Some(claimed_sid);
                             }
-                            *owner = Some(claimed_sid);
-                        }
-                        if let Ok(client) = IpcClient::connect(file) {
-                            *backend = match client.state {
-                                AppState::Ready => Backend::App(client),
-                                AppState::Locked => Backend::Off(AppOffBackend { locked: true }),
-                            };
+                            if let Ok(client) = IpcClient::connect(file) {
+                                *backend = match client.state() {
+                                    AppState::Ready => Backend::App(Arc::new(client)),
+                                    AppState::Locked => {
+                                        Backend::Off(AppOffBackend { locked: true })
+                                    }
+                                };
+                                self.clear_client_pool();
+                            }
                         }
                     }
                 }
+                return backend.snapshot();
             }
-        } else if let Backend::App(client) = &mut *backend {
-            // App lock/unlock হলে handshake এর state পুরনো:
-            // দুই second পরপর Hello দিয়ে নতুন state, lock
-            // হলে drive এ lock notice, app বন্ধ হলে app-off
-            // notice। নইলে lock এর পর Explorer শুধু error
-            // দেখত, notice file আসত না।
+            match &*backend {
+                Backend::App(client) => client.clone(),
+                Backend::Off(_) => unreachable!(),
+            }
+        };
+        // App lock/unlock হলে handshake এর state পুরনো:
+        // দুই second পরপর Hello দিয়ে নতুন state, lock
+        // হলে drive এ lock notice, app বন্ধ হলে app-off
+        // notice। মূল connection এ download চললে সেটার
+        // পেছনে অপেক্ষা নয়: অতিরিক্ত connection দিয়ে
+        // যাচাই, না পেলে এই round বাদ।
+        let due = {
             let mut last = self
                 .last_state_try
                 .lock()
@@ -507,16 +561,169 @@ impl WinFs {
                 .unwrap_or(true);
             if due {
                 *last = Some(std::time::Instant::now());
-                drop(last);
-                let state = client.refresh_state();
-                if client.disconnected() {
-                    *backend = Backend::Off(AppOffBackend { locked: false });
-                } else if state == AppState::Locked {
-                    *backend = Backend::Off(AppOffBackend { locked: true });
-                }
+            }
+            due
+        };
+        if due {
+            let state = match primary.try_refresh_state() {
+                Some(state) => Some(state),
+                None => match self.checkout_client(&primary) {
+                    Checkout::Locked => {
+                        return BackendSnapshot::Off(AppOffBackend { locked: true });
+                    }
+                    Checkout::Client(checked) if checked.pooled => {
+                        let state = checked.client.refresh_state();
+                        let disconnected = checked.client.disconnected();
+                        self.return_client(checked);
+                        if disconnected {
+                            self.transition_off(false, Some(&primary));
+                            return BackendSnapshot::Off(AppOffBackend { locked: false });
+                        }
+                        Some(state)
+                    }
+                    Checkout::Client(_) => None,
+                },
+            };
+            if primary.disconnected() {
+                self.transition_off(false, Some(&primary));
+            } else if state == Some(AppState::Locked) {
+                self.transition_off(true, Some(&primary));
             }
         }
-        backend
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    fn clear_client_pool(&self) {
+        let mut pool = self.client_pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.idle.clear();
+        pool.total = 0;
+        pool.generation = pool.generation.wrapping_add(1);
+    }
+
+    fn transition_off(&self, locked: bool, expected: Option<&Arc<IpcClient<File>>>) {
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = expected {
+            match &*backend {
+                Backend::App(client) if Arc::ptr_eq(client, expected) => {}
+                _ => return,
+            }
+        }
+        *backend = Backend::Off(AppOffBackend { locked });
+        self.clear_client_pool();
+    }
+
+    /// ডাকের জন্য pipe connection: ফাঁকা pooled থাকলে
+    /// সেটা, না থাকলে সীমার ভিতরে নতুন যাচাই করা
+    /// connection, তাও না হলে মূলটাই (তার stream lock এ
+    /// সারি)। নতুন connection ও owner SID যাচাই পেরিয়েই
+    /// আসে, মূলটার মতোই।
+    fn checkout_client(&self, primary: &Arc<IpcClient<File>>) -> Checkout {
+        let generation;
+        {
+            let mut pool = self.client_pool.lock().unwrap_or_else(|e| e.into_inner());
+            generation = pool.generation;
+            while let Some(client) = pool.idle.pop() {
+                if client.disconnected() {
+                    pool.total = pool.total.saturating_sub(1);
+                    continue;
+                }
+                return Checkout::Client(CheckedOutClient {
+                    client,
+                    pooled: true,
+                    generation,
+                });
+            }
+            if pool.total >= MAX_EXTRA_PIPE_CLIENTS {
+                return Checkout::Client(CheckedOutClient {
+                    client: primary.clone(),
+                    pooled: false,
+                    generation,
+                });
+            }
+            pool.total += 1;
+        }
+        let owner = self
+            .owner_sid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let connected = owner.as_deref().and_then(|owner| {
+            // App এর accept loop একটা করে instance বানায়:
+            // একসাথে কয়েকটা extra connection এলে মাঝের
+            // মুহূর্তে pipe busy হতে পারে, অল্প retry তে
+            // পরের instance টা পাওয়া যায়। না পেলে মূল
+            // connection এই fallback।
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let Some((file, claimed_sid)) = connect_verified_pipe(Some(owner)).ok() else {
+                    continue;
+                };
+                if claimed_sid != owner {
+                    return None;
+                }
+                if let Ok(client) = IpcClient::connect(file) {
+                    return Some(client);
+                }
+            }
+            None
+        });
+        // Reservation এর হিসাব generation মিললেই কমবে:
+        // মাঝখানে pool reset হয়ে থাকলে total আগেই শূন্য,
+        // পুরনো reservation নতুন generation এর হিসাব খাবে
+        // না, আর পুরনো app এর connection দিয়ে ডাকও নয়।
+        let still_current = {
+            let mut pool = self.client_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.generation != generation {
+                false
+            } else {
+                if !matches!(&connected, Some(client) if client.state() == AppState::Ready) {
+                    pool.total = pool.total.saturating_sub(1);
+                }
+                true
+            }
+        };
+        if !still_current {
+            return Checkout::Locked;
+        }
+        match connected {
+            Some(client) if client.state() == AppState::Ready => {
+                Checkout::Client(CheckedOutClient {
+                    client: Arc::new(client),
+                    pooled: true,
+                    generation,
+                })
+            }
+            Some(_) => {
+                self.transition_off(true, Some(primary));
+                Checkout::Locked
+            }
+            None => Checkout::Client(CheckedOutClient {
+                client: primary.clone(),
+                pooled: false,
+                generation,
+            }),
+        }
+    }
+
+    fn return_client(&self, checked: CheckedOutClient) {
+        if !checked.pooled {
+            return;
+        }
+        let mut pool = self.client_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.generation != pool.generation {
+            // Pool আগেই reset হয়েছে, হিসাব আবার কমানো নয়।
+            return;
+        }
+        if checked.client.disconnected() {
+            pool.total = pool.total.saturating_sub(1);
+        } else {
+            pool.idle.push(checked.client);
+        }
     }
 
     /// পড়ার ডাক। Pipe ভেঙে গেলে backend app-off হয়ে যায়,
@@ -525,16 +732,27 @@ impl WinFs {
     /// Backend এর নিজের Io error এ backend বদলায় না।
     /// জমে থাকা delete আবার চেষ্টা। সফল হলে তালিকা থেকে
     /// সরে, ব্যর্থ হলে থাকে।
-    fn retry_pending_cleanup(&self, backend: &mut Backend) {
-        let mut pending = self
-            .pending_cleanup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if pending.is_empty() || backend.is_off() {
+    fn retry_pending_cleanup(&self, client: &Arc<IpcClient<File>>, try_only: bool) {
+        let mut pending = if try_only {
+            match self.pending_cleanup.try_lock() {
+                Ok(pending) => pending,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                // অন্য ডাক cleanup চালাচ্ছে (download এর
+                // পেছনে আটকে থাকতে পারে): পড়ার ডাক তার
+                // জন্য থামবে না, পরের ডাকে আবার হবে।
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        } else {
+            self.pending_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        if pending.is_empty() {
             return;
         }
-        pending.retry_deletes(|path, directory| backend.as_mut().remove(path, directory).is_ok());
-        pending.retry_flushes(|path| backend.as_mut().flush(path).is_ok());
+        let mut backend = client.clone();
+        pending.retry_deletes(|path, directory| backend.remove(path, directory).is_ok());
+        pending.retry_flushes(|path| backend.flush(path).is_ok());
     }
 
     fn security_descriptor(&self) -> Vec<u8> {
@@ -633,16 +851,7 @@ impl WinFs {
         &self,
         op: impl Fn(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
-        let mut backend = self.ensure_backend();
-        if !backend.is_off() && !self.caller_allowed() {
-            return Err(VfsError::ReadOnly);
-        }
-        self.retry_pending_cleanup(&mut backend);
-        let result = op(backend.as_mut());
-        if result.is_err() && backend.disconnected() {
-            *backend = Backend::Off(AppOffBackend { locked: false });
-        }
-        result
+        self.run_op(op, false)
     }
 
     /// লেখার ডাক: app বন্ধ হলে error ই ফেরত, ভান নয়।
@@ -650,16 +859,51 @@ impl WinFs {
         &self,
         op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
-        let mut backend = self.ensure_backend();
-        if !backend.is_off() && !self.caller_allowed() {
+        self.run_op(op, true)
+    }
+
+    /// ডাকটা backend lock ছেড়ে, নিজের pipe connection এ:
+    /// একটা বড় download চললেও lookup/readdir/অন্য read
+    /// অন্য connection দিয়ে এগোয়। লেখা app এর backend
+    /// lock এ সারি দেয় (single writer), service এর
+    /// mutex এ নয়। Pipe ভেঙে গেলে backend app-off হয়ে
+    /// যায়, কিন্তু এই ডাকের error টাই ফেরত যায়, notice
+    /// file দিয়ে আবার চেষ্টা নয়।
+    fn run_op<T>(
+        &self,
+        op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
+        write: bool,
+    ) -> std::result::Result<T, VfsError> {
+        let snapshot = self.ensure_backend();
+        if !snapshot.is_off() && !self.caller_allowed() {
             return Err(VfsError::ReadOnly);
         }
-        self.retry_pending_cleanup(&mut backend);
-        let result = op(backend.as_mut());
-        if result.is_err() && backend.disconnected() {
-            *backend = Backend::Off(AppOffBackend { locked: false });
+        match snapshot {
+            BackendSnapshot::Off(mut off) => op(&mut off),
+            BackendSnapshot::App(primary) => {
+                let checked = match self.checkout_client(&primary) {
+                    Checkout::Locked => {
+                        let mut off = AppOffBackend { locked: true };
+                        return op(&mut off);
+                    }
+                    Checkout::Client(checked) => checked,
+                };
+                // জমে থাকা cleanup: লেখার ডাকে সবসময়,
+                // পড়ার ডাকে শুধু অতিরিক্ত connection
+                // পেলে (মূলটায় download চললে তার পেছনে
+                // পড়া আটকানো নয়)।
+                if write || checked.pooled {
+                    self.retry_pending_cleanup(&checked.client, !write);
+                }
+                let mut backend = checked.client.clone();
+                let result = op(&mut backend);
+                if result.is_err() && checked.client.disconnected() {
+                    self.transition_off(false, Some(&primary));
+                }
+                self.return_client(checked);
+                result
+            }
         }
-        result
     }
 }
 

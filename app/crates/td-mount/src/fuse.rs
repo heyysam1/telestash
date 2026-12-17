@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -135,7 +136,7 @@ pub type FolderMount = fuser::BackgroundSession;
 /// আসল app এর backend folder হিসেবে mount করা (Mac/Linux)।
 /// Mount ব্যর্থ হলে (macFUSE নেই, extension বন্ধ, folder
 /// ব্যস্ত) error সঙ্গে সঙ্গে ফেরত আসে, চুপচাপ ভান নয়।
-pub fn spawn_mount_backend<B: DriveBackend + Send + 'static>(
+pub fn spawn_mount_backend<B: DriveBackend + Send + Sync + 'static>(
     backend: B,
     mountpoint: &Path,
 ) -> std::io::Result<FolderMount> {
@@ -188,6 +189,17 @@ struct PathEntry {
     path: String,
     lookups: u64,
     opens: u64,
+    /// Unlink/replace এর সময় খোলা থাকায় backing লুকানো
+    /// নামে সরানো হয়েছে: আসল নামটা এখানে, শেষ handle
+    /// বন্ধ আর forget এলে backing মুছে যায়। POSIX এ খোলা
+    /// file unlink হলেও handle দিয়ে পড়া/লেখা চলবে।
+    detached_name: Option<String>,
+}
+
+const DETACHED_PREFIX: &str = ".telestash-open-";
+
+fn is_detached_name(name: &str) -> bool {
+    name.starts_with(DETACHED_PREFIX)
 }
 
 /// Readdir এ দেখা কিন্তু kernel কখনো lookup করেনি এমন entry
@@ -195,24 +207,30 @@ struct PathEntry {
 /// ধরে না রাখা entry ঝরে যায়।
 const MAX_PATH_ENTRIES: usize = 8192;
 
-pub struct BackendFs<B: DriveBackend + Send> {
-    backend: Mutex<B>,
+pub struct BackendFs<B: DriveBackend + Send + Sync> {
+    // RwLock: পড়া (download সহ) সমান্তরাল, লেখা
+    // exclusive। একটা বড় download lookup/readdir/
+    // অন্য read আটকে রাখবে না।
+    backend: RwLock<B>,
+    detached_counter: AtomicU64,
     /// ino থেকে path। Backend এর ino id অনুযায়ী স্থির, staged
     /// নতুন file এর ino flush এর পর বদলাতে পারে বলে path ই
     /// আসল পরিচয়, ino শুধু kernel এর জন্য।
     paths: Mutex<HashMap<u64, PathEntry>>,
 }
 
-impl<B: DriveBackend + Send> BackendFs<B> {
+impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     pub fn new(backend: B) -> Self {
         Self {
-            backend: Mutex::new(backend),
+            backend: RwLock::new(backend),
+            detached_counter: AtomicU64::new(0),
             paths: Mutex::new(HashMap::from([(
                 ROOT_INO,
                 PathEntry {
                     path: "/".to_string(),
                     lookups: 0,
                     opens: 0,
+                    detached_name: None,
                 },
             )])),
         }
@@ -222,7 +240,7 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         &self,
         f: impl FnOnce(&mut dyn DriveBackend) -> Result<T, VfsError>,
     ) -> Result<T, VfsError> {
-        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.backend.write().unwrap_or_else(|e| e.into_inner());
         if guard.state() == AppState::Locked {
             let mut off = AppOffBackend { locked: true };
             f(&mut off)
@@ -231,9 +249,44 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         }
     }
 
+    /// পড়ার ডাক shared lock এ: download চললেও অন্য
+    /// lookup/readdir/read এগোয়। Exclusive lock ফাঁকা
+    /// থাকলে আগে prune (finalize হওয়া staged সরানো),
+    /// তারপর downgrade করে পড়া; ব্যস্ত থাকলে prune
+    /// বাদ, পরের লেখার ডাকে হবে।
+    fn with_read<T>(
+        &self,
+        f: impl FnOnce(&dyn DriveBackend) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        let guard = match self.backend.try_write() {
+            Ok(mut write) => {
+                if write.state() != AppState::Locked {
+                    write.prune();
+                }
+                {
+                    drop(write);
+                    self.backend.read().unwrap_or_else(|e| e.into_inner())
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.backend.read().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                drop(e.into_inner());
+                self.backend.read().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        if guard.state() == AppState::Locked {
+            let off = AppOffBackend { locked: true };
+            f(&off)
+        } else {
+            f(&*guard)
+        }
+    }
+
     fn locked(&self) -> bool {
         self.backend
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .state()
             == AppState::Locked
@@ -271,8 +324,13 @@ impl<B: DriveBackend + Send> BackendFs<B> {
                 path: path.to_string(),
                 lookups: 0,
                 opens: 0,
+                detached_name: None,
             });
-            entry.path = path.to_string();
+            // Detached entry র লুকানো path বাইরের lookup এ
+            // বদলাবে না।
+            if entry.detached_name.is_none() {
+                entry.path = path.to_string();
+            }
             if counted {
                 entry.lookups += 1;
             }
@@ -287,13 +345,67 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         if ino == ROOT_INO || ino == NOTICE_INO {
             return;
         }
-        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = paths.get_mut(&ino) {
-            entry.lookups = entry.lookups.saturating_sub(nlookup);
-            if entry.lookups == 0 && entry.opens == 0 {
-                paths.remove(&ino);
+        {
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = paths.get_mut(&ino) {
+                entry.lookups = entry.lookups.saturating_sub(nlookup);
             }
         }
+        self.cleanup_detached(ino);
+    }
+
+    /// Detached backing এর শেষ handle আর lookup দুটোই গেলে
+    /// আসল remove এখনই: তার আগে খোলা handle পড়া/লেখা
+    /// চালিয়ে যাবে।
+    fn cleanup_detached(&self, ino: u64) {
+        // Lock থাকলে remove AppOff এ গিয়ে হারাত: entry রেখে
+        // দেওয়া, unlock এর পর sweep এ মুছবে।
+        if self.locked() {
+            return;
+        }
+        let path = {
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            let done = paths.get(&ino).is_some_and(|entry| {
+                entry.detached_name.is_some() && entry.opens == 0 && entry.lookups == 0
+            });
+            if done {
+                paths.remove(&ino).map(|entry| entry.path)
+            } else {
+                // সাধারণ entry: দুটোই শূন্য হলে map থেকে সরবে।
+                if paths
+                    .get(&ino)
+                    .is_some_and(|e| e.opens == 0 && e.lookups == 0)
+                {
+                    paths.remove(&ino);
+                }
+                None
+            }
+        };
+        if let Some(path) = path {
+            let _ = self.with(|b| b.remove(&path, false));
+        }
+    }
+
+    fn sweep_detached(&self) {
+        if self.locked() {
+            return;
+        }
+        let done: Vec<u64> = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, e)| e.detached_name.is_some() && e.opens == 0 && e.lookups == 0)
+            .map(|(ino, _)| *ino)
+            .collect();
+        for ino in done {
+            self.cleanup_detached(ino);
+        }
+    }
+
+    fn detached_path(&self, parent_path: &str, ino: u64) -> String {
+        let n = self.detached_counter.fetch_add(1, Ordering::Relaxed);
+        join_path(parent_path, &format!("{DETACHED_PREFIX}{ino}-{n}"))
     }
 
     fn open_ino(&self, ino: u64) {
@@ -314,13 +426,13 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         if ino == ROOT_INO || ino == NOTICE_INO {
             return;
         }
-        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = paths.get_mut(&ino) {
-            entry.opens = entry.opens.saturating_sub(1);
-            if entry.lookups == 0 && entry.opens == 0 {
-                paths.remove(&ino);
+        {
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = paths.get_mut(&ino) {
+                entry.opens = entry.opens.saturating_sub(1);
             }
         }
+        self.cleanup_detached(ino);
     }
 
     fn lookup_ino(&self, parent: u64, name: &str) -> Result<Node, VfsError> {
@@ -328,6 +440,10 @@ impl<B: DriveBackend + Send> BackendFs<B> {
     }
 
     fn lookup_ino_counted(&self, parent: u64, name: &str, counted: bool) -> Result<Node, VfsError> {
+        self.sweep_detached();
+        if is_detached_name(name) {
+            return Err(VfsError::NotFound);
+        }
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
             return Err(VfsError::NotFound);
@@ -338,13 +454,22 @@ impl<B: DriveBackend + Send> BackendFs<B> {
             ".." => parent_path(&parent),
             _ => join_path(&parent, name),
         };
-        let node = self.with(|b| b.lookup(&path))?;
+        let node = self.with_read(|b| b.lookup(&path))?;
         Ok(self.remember(node, &path, counted))
     }
 
     fn getattr_ino(&self, ino: u64) -> Result<Node, VfsError> {
         let path = self.path_of(ino)?;
-        let mut node = self.with(|b| b.lookup(&path))?;
+        let mut node = self.with_read(|b| b.lookup(&path))?;
+        if let Some(name) = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ino)
+            .and_then(|entry| entry.detached_name.clone())
+        {
+            node.name = name;
+        }
         // Kernel যে ino চেয়েছে সেটাই ফেরত: staged file index এ
         // ঢুকলে backend ino বদলায়, মাঝপথে ino বদলে গেলে
         // Finder file হারিয়ে ফেলত।
@@ -353,13 +478,15 @@ impl<B: DriveBackend + Send> BackendFs<B> {
     }
 
     fn readdir_ino(&self, ino: u64) -> Result<Vec<Node>, VfsError> {
+        self.sweep_detached();
         let path = self.path_of(ino)?;
-        let entries = self.with(|b| b.readdir(&path))?;
+        let entries = self.with_read(|b| b.readdir(&path))?;
         Ok(entries
             .into_iter()
             // আগের/অন্য platform থেকে index এ ঢুকে থাকা Mac
             // জঞ্জাল Finder এ দেখানো নয়, lookup ও ENOENT
             // দেয় বলে ghost entry হয়ে থাকত।
+            .filter(|node| !is_detached_name(&node.name))
             .filter(|node| {
                 #[cfg(target_os = "macos")]
                 {
@@ -379,6 +506,9 @@ impl<B: DriveBackend + Send> BackendFs<B> {
     }
 
     fn create_ino(&self, parent: u64, name: &str, directory: bool) -> Result<Node, VfsError> {
+        if is_detached_name(name) {
+            return Err(VfsError::InvalidName);
+        }
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
             return Err(VfsError::ReadOnly);
@@ -395,7 +525,34 @@ impl<B: DriveBackend + Send> BackendFs<B> {
     }
 
     fn remove_ino(&self, parent: u64, name: &str, directory: bool) -> Result<(), VfsError> {
-        let path = join_path(&self.path_of(parent)?, name);
+        let parent_path = self.path_of(parent)?;
+        let path = join_path(&parent_path, name);
+        // খোলা handle থাকলে backing লুকানো নামে সরিয়ে
+        // বাঁচিয়ে রাখা: unlink এর পরও handle পড়া/লেখা
+        // চলবে, শেষ release+forget এ আসল remove হবে।
+        let open_ino = if directory {
+            None
+        } else {
+            self.paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(_, entry)| entry.path.eq_ignore_ascii_case(&path) && entry.opens > 0)
+                .map(|(ino, _)| *ino)
+        };
+        if let Some(ino) = open_ino {
+            let hidden = self.detached_path(&parent_path, ino);
+            self.with(|b| b.rename(&path, &hidden, false))?;
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in paths.values_mut() {
+                if entry.path.eq_ignore_ascii_case(&path) && entry.opens > 0 {
+                    entry.path = hidden.clone();
+                    entry.detached_name = Some(name.to_string());
+                }
+            }
+            paths.retain(|_, entry| entry.path != path);
+            return Ok(());
+        }
         self.with(|b| b.remove(&path, directory))?;
         self.paths
             .lock()
@@ -412,13 +569,96 @@ impl<B: DriveBackend + Send> BackendFs<B> {
         new_name: &str,
         replace: bool,
     ) -> Result<(), VfsError> {
+        if is_detached_name(new_name) {
+            return Err(VfsError::InvalidName);
+        }
         #[cfg(target_os = "macos")]
         if is_mac_junk(new_name) {
             return Err(VfsError::ReadOnly);
         }
         let from = join_path(&self.path_of(parent)?, name);
-        let to = join_path(&self.path_of(new_parent)?, new_name);
-        self.with(|b| b.rename(&from, &to, replace))?;
+        let to_parent_path = self.path_of(new_parent)?;
+        let to = join_path(&to_parent_path, new_name);
+        // গন্তব্য খোলা থাকলে আগে লুকানো নামে সরানো: replace
+        // এর পরও পুরনো handle পুরনো content ই পড়বে, নতুন
+        // file নয়। ব্যর্থ হলে গন্তব্য ফিরিয়ে আনা হয়।
+        let dest_prefix0 = format!("{to}/");
+        let dest_open_ino = if replace && from != to {
+            self.paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(_, entry)| {
+                    (entry.path == to || entry.path.starts_with(&dest_prefix0)) && entry.opens > 0
+                })
+                .map(|(ino, _)| *ino)
+        } else {
+            None
+        };
+        // Dest সরানোর আগেই যাচাই: নইলে backend এর ধরন/
+        // খালি-folder যাচাই এড়িয়ে ভুল rename সফল হতো আর
+        // পুরনো dest hidden orphan হয়ে থাকত।
+        if dest_open_ino.is_some() {
+            let from_node = self.with(|b| b.lookup(&from))?;
+            if let Ok(to_node) = self.with(|b| b.lookup(&to)) {
+                match (from_node.kind, to_node.kind) {
+                    (NodeKind::RegularFile, NodeKind::RegularFile) => {}
+                    (NodeKind::Directory, NodeKind::Directory) => {
+                        if !self.with(|b| b.readdir(&to))?.is_empty() {
+                            return Err(VfsError::DirectoryNotEmpty);
+                        }
+                    }
+                    (NodeKind::Directory, NodeKind::RegularFile) => {
+                        return Err(VfsError::NotDirectory);
+                    }
+                    (NodeKind::RegularFile, NodeKind::Directory) => {
+                        return Err(VfsError::IsDirectory);
+                    }
+                }
+            }
+        }
+        let mut moved_aside: Option<String> = None;
+        if let Some(ino) = dest_open_ino {
+            let hidden = self.detached_path(&to_parent_path, ino);
+            // গন্তব্য আসলেই আছে কিনা backend rename ই বলবে;
+            // না থাকলে সাধারণ rename পথেই যাবে।
+            match self.with(|b| b.rename(&to, &hidden, false)) {
+                Ok(()) => {
+                    let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+                    for entry in paths.values_mut() {
+                        if entry.path == to && entry.opens > 0 {
+                            entry.path = hidden.clone();
+                            entry.detached_name = Some(new_name.to_string());
+                        } else if let Some(rest) =
+                            entry.path.strip_prefix(&dest_prefix0).map(str::to_string)
+                        {
+                            if entry.opens > 0 {
+                                entry.path = format!("{hidden}/{rest}");
+                                entry.detached_name = Some(new_name.to_string());
+                            }
+                        }
+                    }
+                    moved_aside = Some(hidden);
+                }
+                Err(VfsError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Err(e) = self.with(|b| b.rename(&from, &to, replace)) {
+            if let Some(hidden) = moved_aside {
+                let _ = self.with(|b| b.rename(&hidden, &to, false));
+                let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in paths.values_mut() {
+                    if entry.detached_name.is_some()
+                        && (entry.path == hidden || entry.path.starts_with(&format!("{hidden}/")))
+                    {
+                        entry.path = format!("{}{}", to, &entry.path[hidden.len()..]);
+                        entry.detached_name = None;
+                    }
+                }
+            }
+            return Err(e);
+        }
         // Ino map এ path prefix বদল, folder সরলে ভিতরের সব।
         // গন্তব্যে আগে থাকা file/folder এর ino বাতিল: replace
         // এর পর ওই ino একই path দেখালে পুরনো handle নতুন
@@ -446,7 +686,7 @@ impl<B: DriveBackend + Send> BackendFs<B> {
 
     fn read_ino(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         let path = self.path_of(ino)?;
-        self.with(|b| b.read(&path, offset, size))
+        self.with_read(|b| b.read(&path, offset, size))
     }
 
     fn write_ino(&self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
@@ -460,12 +700,24 @@ impl<B: DriveBackend + Send> BackendFs<B> {
     }
 
     fn flush_ino(&self, ino: u64) -> Result<(), VfsError> {
+        // Detached (unlink/replace হওয়া খোলা) file এর লেখা
+        // upload হবে না: POSIX এ ওই content হারানোরই কথা,
+        // লুকানো নামে channel এ ওঠা নয়।
+        let detached = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ino)
+            .is_some_and(|entry| entry.detached_name.is_some());
+        if detached {
+            return Ok(());
+        }
         let path = self.path_of(ino)?;
         self.with(|b| b.flush(&path))
     }
 }
 
-impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
+impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let Some(name) = name.to_str() else {
             reply.error(Errno::EINVAL);
@@ -841,9 +1093,20 @@ mod backend_tests {
         dirs: Vec<String>,
         locked: bool,
         flushed: Vec<String>,
+        inos: Mutex<HashMap<String, u64>>,
+        next_ino: AtomicU64,
     }
 
     impl FakeBackend {
+        fn ino_for(&self, path: &str) -> u64 {
+            let mut inos = self.inos.lock().unwrap();
+            if let Some(ino) = inos.get(path) {
+                return *ino;
+            }
+            let ino = 101 + self.next_ino.fetch_add(1, Ordering::Relaxed);
+            inos.insert(path.to_string(), ino);
+            ino
+        }
         fn node(&self, path: &str) -> Result<Node, VfsError> {
             if path == "/" || self.dirs.iter().any(|d| d == path) {
                 return Ok(Node {
@@ -854,11 +1117,12 @@ mod backend_tests {
                     modified_unix: 0,
                 });
             }
-            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let size = self.files.get(path).ok_or(VfsError::NotFound)?.len() as u64;
+            let ino = self.ino_for(path);
             Ok(Node {
-                ino: 20 + path.bytes().map(u64::from).sum::<u64>(),
+                ino,
                 kind: NodeKind::RegularFile,
-                size: data.len() as u64,
+                size,
                 name: path.rsplit('/').next().unwrap_or("").to_string(),
                 modified_unix: 0,
             })
@@ -866,23 +1130,23 @@ mod backend_tests {
     }
 
     impl DriveBackend for FakeBackend {
-        fn lookup(&mut self, path: &str) -> Result<Node, VfsError> {
+        fn lookup(&self, path: &str) -> Result<Node, VfsError> {
             self.node(path)
         }
-        fn readdir(&mut self, path: &str) -> Result<Vec<Node>, VfsError> {
+        fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
             if path != "/" {
                 return Err(VfsError::NotFound);
             }
             let mut out = Vec::new();
-            for dir in &self.dirs {
-                out.push(self.node(dir)?);
+            for dir in self.dirs.clone() {
+                out.push(self.node(&dir)?);
             }
-            for file in self.files.keys() {
-                out.push(self.node(file)?);
+            for file in self.files.keys().cloned().collect::<Vec<_>>() {
+                out.push(self.node(&file)?);
             }
             Ok(out)
         }
-        fn read(&mut self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
             let data = self.files.get(path).ok_or(VfsError::NotFound)?;
             let start = (offset as usize).min(data.len());
             let end = data.len().min(start + size as usize);
@@ -910,6 +1174,7 @@ mod backend_tests {
                 self.dirs.retain(|d| d != path);
                 Ok(())
             } else {
+                self.inos.lock().unwrap().remove(path);
                 self.files
                     .remove(path)
                     .map(|_| ())
@@ -918,6 +1183,12 @@ mod backend_tests {
         }
         fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
             let data = self.files.remove(from).ok_or(VfsError::NotFound)?;
+            {
+                let mut inos = self.inos.lock().unwrap();
+                if let Some(ino) = inos.remove(from) {
+                    inos.insert(to.to_string(), ino);
+                }
+            }
             self.files.insert(to.to_string(), data);
             Ok(())
         }
@@ -930,7 +1201,7 @@ mod backend_tests {
             self.flushed.push(path.to_string());
             Ok(())
         }
-        fn state(&mut self) -> AppState {
+        fn state(&self) -> AppState {
             if self.locked {
                 AppState::Locked
             } else {
@@ -962,7 +1233,7 @@ mod backend_tests {
     }
 
     #[test]
-    fn backend_fs_rename_replace_invalidates_dest_ino() {
+    fn backend_fs_rename_replace_preserves_open_dest_ino() {
         let backend = Arc::new(Mutex::new(FakeBackend::default()));
         let fs = BackendFs::new(backend);
         let src = fs.create_ino(ROOT_INO, "a.txt", false).unwrap();
@@ -972,10 +1243,47 @@ mod backend_tests {
         assert_ne!(src.ino, dst.ino);
         fs.rename_ino(ROOT_INO, "a.txt", ROOT_INO, "b.txt", true)
             .unwrap();
-        // Source ino নতুন path এ চলবে, dest ino বাতিল।
+        // Source ino নতুন path এ, খোলা dest handle পুরনো
+        // content ই পড়বে (POSIX), নতুন file নয়।
         assert_eq!(fs.read_ino(src.ino, 0, 3).unwrap(), b"new");
-        assert_eq!(fs.getattr_ino(dst.ino), Err(VfsError::NotFound));
+        assert_eq!(fs.getattr_ino(dst.ino).unwrap().name, "b.txt");
+        assert_eq!(fs.read_ino(dst.ino, 0, 3).unwrap(), b"old");
+        // লুকানো backing তালিকায় দেখা যাবে না।
+        let listed = fs.readdir_ino(ROOT_INO).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "b.txt");
+        // শেষ handle বন্ধ + forget এ backing মুছে যায়।
+        fs.release_ino(dst.ino);
+        fs.forget_ino(dst.ino, 1);
         assert_eq!(fs.read_ino(dst.ino, 0, 3), Err(VfsError::NotFound));
+    }
+
+    #[test]
+    fn backend_fs_unlink_preserves_open_handle() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend.clone());
+        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
+        // নাম গেছে, তালিকায় নেই, কিন্তু খোলা handle চলবে।
+        assert_eq!(fs.lookup_ino(ROOT_INO, "note.txt"), Err(VfsError::NotFound));
+        assert!(fs.readdir_ino(ROOT_INO).unwrap().is_empty());
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"hello");
+        fs.write_ino(file.ino, 0, b"HELLO").unwrap();
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"HELLO");
+        // Detached flush upload করে না।
+        fs.flush_ino(file.ino).unwrap();
+        assert!(backend.lock().unwrap().flushed.is_empty());
+        // একই নামে নতুন file বানানো যাবে।
+        let again = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        fs.write_ino(again.ino, 0, b"new").unwrap();
+        assert_eq!(fs.read_ino(again.ino, 0, 3).unwrap(), b"new");
+        assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"HELLO");
+        // শেষ handle বন্ধ + forget এ backing মুছে যায়।
+        fs.release_ino(file.ino);
+        fs.forget_ino(file.ino, 1);
+        assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
+        assert_eq!(fs.read_ino(again.ino, 0, 3).unwrap(), b"new");
     }
 
     #[test]
