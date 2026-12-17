@@ -148,7 +148,7 @@ impl UploadQueue {
         if let Some(existing) = self
             .jobs
             .iter()
-            .find(|j| j.file_id == file_id && !j.is_finished())
+            .find(|j| j.file_id == file_id && (!j.is_finished() || j.next_retry_unix.is_some()))
         {
             return existing.id;
         }
@@ -342,11 +342,13 @@ impl UploadQueue {
     /// Upload চলা অবস্থায় app বন্ধ বা PC shutdown করতে গেলে
     /// সতর্ক করতে হবে কিনা।
     pub fn has_unfinished_work(&self) -> bool {
+        // Done অথচ next_retry আছে মানে finalize বাকি:
+        // worker না উঠলে file index এ ঢুকবে না।
         self.jobs.iter().any(|j| {
             matches!(
                 j.state,
                 JobState::Active | JobState::Queued | JobState::WaitingRetry
-            )
+            ) || (j.state == JobState::Done && j.next_retry_unix.is_some())
         })
     }
 
@@ -356,7 +358,9 @@ impl UploadQueue {
         let mut done_ids: Vec<u64> = self
             .jobs
             .iter()
-            .filter(|j| j.is_finished())
+            .filter(|j| {
+                j.is_finished() && (j.state != JobState::Done || j.next_retry_unix.is_none())
+            })
             .map(|j| j.id)
             .collect();
         done_ids.sort_unstable();
