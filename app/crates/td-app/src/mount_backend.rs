@@ -59,6 +59,13 @@ pub struct MountBackend<T: ChannelTransport> {
     engine: Arc<Mutex<Engine<T>>>,
     staging_dir: PathBuf,
     staged: HashMap<String, StagedFile>,
+    /// মোছা ব্যর্থ হওয়া staged plaintext এর path। Map থেকে
+    /// entry সরলেও হিসাব থাকে, পরের ডাকে আবার মোছার চেষ্টা
+    /// হয়; নইলে ব্যর্থ মোছা মানেই plaintext orphan হয়ে
+    /// disk এ পড়ে থাকা, কেউ জানতও না। Staging নাম random
+    /// বলে path আবার ব্যবহার হয় না, দেরিতে মোছা নিরাপদ।
+    /// RefCell: engine guard ধরা অবস্থায়ও discard ডাকা হয়।
+    pending_delete: RefCell<Vec<PathBuf>>,
     /// File/folder id থেকে ino: id এর প্রথম 8 byte কেটে নিলে
     /// দুটো আলাদা id একই ino পেতে পারত (truncation), তাই
     /// backend নিজে ক্রমিক ino বসায়, এক id এক ino ই থাকে।
@@ -72,6 +79,16 @@ pub struct MountBackend<T: ChannelTransport> {
     /// যাতে upload worker তখনই ওঠে। না থাকলে job টা
     /// পরের মিনিটের tick পর্যন্ত বসে থাকত।
     on_flush_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Staged file এর আসল mtime (unix second), জানা না গেলে 0।
+fn staged_modified_unix(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn components(path: &str) -> Vec<String> {
@@ -134,6 +151,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             engine,
             staging_dir,
             staged: HashMap::new(),
+            pending_delete: RefCell::new(Vec::new()),
             ino_map: RefCell::new(HashMap::new()),
             next_ino: Cell::new(ROOT_INO + 1),
             child_cache: RefCell::new(None),
@@ -168,6 +186,45 @@ impl<T: ChannelTransport> MountBackend<T> {
         ino
     }
 
+    /// একটা staged plaintext মোছা, ব্যর্থ হলে হিসাব রেখে
+    /// পরে আবার চেষ্টা। মোছা সফল হলেও dir sync ব্যর্থ হলে
+    /// power loss এ entry ফিরতে পারে, সেটাও ব্যর্থই ধরা হয়।
+    fn discard_staged_path(&self, path: PathBuf) {
+        if self.try_discard(&path).is_err() {
+            let mut pending = self.pending_delete.borrow_mut();
+            if !pending.contains(&path) {
+                pending.push(path);
+            }
+        }
+    }
+
+    fn try_discard(&self, path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => sync_dir(&self.staging_dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => sync_dir(&self.staging_dir),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// আগের ব্যর্থ মোছাগুলো আবার চেষ্টা। যেটা এবারও ব্যর্থ
+    /// সেটা হিসাবে থেকে যায়, প্রথম error টা ফেরে।
+    fn retry_pending_deletes(&self) -> std::io::Result<()> {
+        let pending = std::mem::take(&mut *self.pending_delete.borrow_mut());
+        let mut first_error: Option<std::io::Error> = None;
+        for path in pending {
+            if let Err(e) = self.try_discard(&path) {
+                if first_error.is_none() {
+                    first_error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                self.pending_delete.borrow_mut().push(path);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// সব staged plaintext ফেলে দেওয়া (lock/quit)। সম্পাদনা
     /// queue তে না গিয়ে থাকলে সেটা হারাবে, কিন্তু lock এর
     /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ।
@@ -183,8 +240,24 @@ impl<T: ChannelTransport> MountBackend<T> {
                 }
             }
         };
-        for (_, staged) in self.staged.drain() {
-            note(std::fs::remove_file(&staged.path));
+        // আগের ব্যর্থ মোছা আগে: এবারও ব্যর্থ হলে error
+        // ফিরবে আর হিসাব থেকে যাবে, lock সফল বলে ভান নয়।
+        note(self.retry_pending_deletes());
+        let staged: Vec<StagedFile> = self.staged.drain().map(|(_, staged)| staged).collect();
+        for staged in staged {
+            // এখানে ব্যর্থ হলে হিসাবেও থাকে, পরের clear/ডাকে
+            // আবার চেষ্টা হবে; শুধু error ফিরিয়ে ভুলে যাওয়া নয়।
+            let path = staged.path.clone();
+            match self.try_discard(&path) {
+                Ok(()) => {}
+                Err(e) => {
+                    let mut pending = self.pending_delete.borrow_mut();
+                    if !pending.contains(&path) {
+                        pending.push(path);
+                    }
+                    note(Err(e));
+                }
+            }
         }
         // Map এ নেই এমন stage-* file ও (আগের crash এর) যাবে।
         match std::fs::read_dir(&self.staging_dir) {
@@ -193,7 +266,14 @@ impl<T: ChannelTransport> MountBackend<T> {
                     match entry {
                         Ok(entry) => {
                             if entry.file_name().to_string_lossy().starts_with("stage-") {
-                                note(std::fs::remove_file(entry.path()));
+                                let path = entry.path();
+                                if let Err(e) = self.try_discard(&path) {
+                                    let mut pending = self.pending_delete.borrow_mut();
+                                    if !pending.contains(&path) {
+                                        pending.push(path);
+                                    }
+                                    note(Err(e));
+                                }
                             }
                         }
                         Err(e) => note(Err(e)),
@@ -316,6 +396,8 @@ impl<T: ChannelTransport> MountBackend<T> {
     /// Dirty staged (queue এর পর আবার লেখা) এখানে ছোঁয়া হয়
     /// না, flush নিজে সেটা সামলায়।
     fn prune_queued(&mut self) {
+        // আগের ব্যর্থ staged মোছা প্রতি ডাকেই আবার চেষ্টা।
+        let _ = self.retry_pending_deletes();
         // Staging file বাইরে থেকে মোছা হয়ে থাকলে: dirty নয়,
         // queue তেও নেই এমন staged ফেলে দেওয়া (পরের লেখায়
         // আবার stage হবে)। Dirty আর queued টা থাকে: queued
@@ -341,9 +423,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             keep
         });
         for path in dropped {
-            let _ = std::fs::remove_file(&path);
+            self.discard_staged_path(path);
         }
-        let _ = sync_dir(&self.staging_dir);
         if !self.staged.values().any(|s| s.queued.is_some() && !s.dirty) {
             return;
         }
@@ -374,8 +455,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 && engine.index.files.contains_key(&file_id);
             if finalized {
                 if let Some(staged) = self.staged.remove(&key) {
-                    let _ = std::fs::remove_file(&staged.path);
-                    let _ = sync_dir(&self.staging_dir);
+                    self.discard_staged_path(staged.path);
                 }
             } else if !staged.path.exists() && engine.cancel_upload(job_id) {
                 // Queued staged এর staging file বাইরে থেকে
@@ -475,6 +555,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 kind: NodeKind::RegularFile,
                 size,
                 name: staged.name.clone(),
+                modified_unix: staged_modified_unix(&staged.path),
             });
         }
         match self.resolve(engine, path)? {
@@ -501,6 +582,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     kind: NodeKind::Directory,
                     size: 0,
                     name,
+                    modified_unix: 0,
                 })
             }
             Resolved::File(id) => {
@@ -512,6 +594,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     kind: NodeKind::RegularFile,
                     size,
                     name,
+                    modified_unix: 0,
                 })
             }
         }
@@ -597,10 +680,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             // মোছা: map থেকে সরিয়ে file রেখে দিলে কাটা/
             // বদলানো plaintext orphan হয়ে থাকত।
             if let Some(old) = self.staged.remove(&staged_key(path)) {
-                let _ = std::fs::remove_file(&old.path);
-                // মোছা টেকসই: dir sync না হলে power loss এ
-                // plaintext entry ফিরে আসতে পারত।
-                let _ = sync_dir(&self.staging_dir);
+                self.discard_staged_path(old.path);
             }
         }
         let (parent, name) = parent_and_name(path)?;
@@ -688,10 +768,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             Ok(len) => len,
             Err(e) => {
                 // আংশিক plaintext staging পড়ে থাকবে না।
-                let _ = std::fs::remove_file(&staging_path);
-                // মোছা টেকসই: dir sync না হলে power loss এ
-                // plaintext entry ফিরে আসতে পারত।
-                let _ = sync_dir(&self.staging_dir);
+                self.discard_staged_path(staging_path.clone());
                 return Err(e);
             }
         };
@@ -702,10 +779,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             let engine = match Self::lock_ready_engine(&self.engine) {
                 Ok(engine) => engine,
                 Err(e) => {
-                    let _ = std::fs::remove_file(&staging_path);
-                    // মোছা টেকসই: dir sync না হলে power loss এ
-                    // plaintext entry ফিরে আসতে পারত।
-                    let _ = sync_dir(&self.staging_dir);
+                    self.discard_staged_path(staging_path.clone());
                     return Err(e);
                 }
             };
@@ -720,10 +794,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                     None => true,
                 };
             if !still_valid {
-                let _ = std::fs::remove_file(&staging_path);
-                // মোছা টেকসই: dir sync না হলে power loss এ
-                // plaintext entry ফিরে আসতে পারত।
-                let _ = sync_dir(&self.staging_dir);
+                self.discard_staged_path(staging_path.clone());
                 return Err(VfsError::Io);
             }
         }
@@ -811,6 +882,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 kind: NodeKind::Directory,
                 size: 0,
                 name,
+                modified_unix: 0,
             });
         }
         for (id, name, size) in child_files {
@@ -821,17 +893,18 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             } else {
                 format!("{path}/{name}")
             };
-            let size = self
-                .staged
-                .get(&staged_key(&staged_path))
+            let staged = self.staged.get(&staged_key(&staged_path));
+            let size = staged
                 .and_then(|s| std::fs::metadata(&s.path).ok())
                 .map(|m| m.len())
                 .unwrap_or(size);
+            let modified_unix = staged.map(|s| staged_modified_unix(&s.path)).unwrap_or(0);
             nodes.push(Node {
                 ino: self.ino_for(&id),
                 kind: NodeKind::RegularFile,
                 size,
                 name,
+                modified_unix,
             });
         }
         // এখনো index এ না যাওয়া নতুন staging file।
@@ -855,6 +928,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     .map(|m| m.len())
                     .unwrap_or(0),
                 name: staged.name.clone(),
+                modified_unix: staged_modified_unix(&staged.path),
             })
             .collect();
         nodes.extend(staged_nodes);
@@ -943,6 +1017,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 kind: NodeKind::Directory,
                 size: 0,
                 name,
+                modified_unix: now_unix(),
             })
         } else {
             {
@@ -967,6 +1042,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 kind: NodeKind::RegularFile,
                 size: 0,
                 name,
+                modified_unix: now_unix(),
             })
         }
     }
@@ -1019,10 +1095,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 drop(engine);
             }
             if let Some(staged) = self.staged.remove(&staged_key(path)) {
-                let _ = std::fs::remove_file(&staged.path);
-                // মোছা টেকসই: dir sync না হলে power loss এ
-                // plaintext entry ফিরে আসতে পারত।
-                let _ = sync_dir(&self.staging_dir);
+                self.discard_staged_path(staged.path);
             }
             return Ok(());
         }
@@ -1224,10 +1297,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             // Guard ধরে staged সরানো: মাঝপথে lock ঢুকবে না।
             if destination_staged {
                 if let Some(old) = self.staged.remove(&staged_key(to)) {
-                    let _ = std::fs::remove_file(&old.path);
-                    // মোছা টেকসই: dir sync না হলে power loss এ
-                    // plaintext entry ফিরে আসতে পারত।
-                    let _ = sync_dir(&self.staging_dir);
+                    self.discard_staged_path(old.path);
                 }
             }
             let mut staged = self
@@ -1429,10 +1499,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // lock ঢুকবে না।
         // গন্তব্যের পুরনো staged সম্পাদনা replace এ বাতিল।
         if let Some(old) = self.staged.remove(&staged_key(to)) {
-            let _ = std::fs::remove_file(&old.path);
-            // মোছা টেকসই: dir sync না হলে power loss এ
-            // plaintext entry ফিরে আসতে পারত।
-            let _ = sync_dir(&self.staging_dir);
+            self.discard_staged_path(old.path);
         }
         // Staged key নতুন path এ: file নিজে, আর folder হলে
         // তার ভিতরের সব staged file এর path prefix।
@@ -1568,10 +1635,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     }
                     None => {
                         if let Some(staged) = self.staged.remove(&staged_key(path)) {
-                            let _ = std::fs::remove_file(&staged.path);
-                            // মোছা টেকসই: dir sync না হলে power loss এ
-                            // plaintext entry ফিরে আসতে পারত।
-                            let _ = sync_dir(&self.staging_dir);
+                            self.discard_staged_path(staged.path);
                         }
                     }
                 }
@@ -1586,10 +1650,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             // নেই, সেটা সফলই, staged ফেলা নিরাপদ।
             Err(EngineError::Unchanged(_)) => {
                 if let Some(staged) = self.staged.remove(&staged_key(path)) {
-                    let _ = std::fs::remove_file(&staged.path);
-                    // মোছা টেকসই: dir sync না হলে power loss এ
-                    // plaintext entry ফিরে আসতে পারত।
-                    let _ = sync_dir(&self.staging_dir);
+                    self.discard_staged_path(staged.path);
                 }
                 Ok(())
             }
@@ -2498,6 +2559,42 @@ mod tests {
         backend.prune_queued();
         assert!(backend.staged.is_empty());
         assert!(!staged_path.exists(), "staged plaintext orphan থেকে গেছে");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_staged_delete_is_retried_not_forgotten() {
+        // মোছা ব্যর্থ হলে path হিসাবে থাকে, পরের চেষ্টায়
+        // মোছে; map থেকে সরলেই plaintext ভুলে যাওয়া নয়।
+        let dir =
+            std::env::temp_dir().join(format!("td-pending-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(Mutex::new(Engine::new(
+            FakeTransport::default(),
+            Settings::default(),
+        )));
+        let backend = MountBackend::new(engine, dir.clone());
+        // Directory কে file বলে মোছা ব্যর্থ হবে।
+        let stuck = dir.join("stage-stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        backend.discard_staged_path(stuck.clone());
+        assert_eq!(*backend.pending_delete.borrow(), vec![stuck.clone()]);
+        // এবারও ব্যর্থ: হিসাব থাকে, error ফেরে।
+        assert!(backend.retry_pending_deletes().is_err());
+        assert_eq!(*backend.pending_delete.borrow(), vec![stuck.clone()]);
+        // বাধা সরে গেলে retry তেই মোছে, হিসাব খালি।
+        std::fs::remove_dir_all(&stuck).unwrap();
+        std::fs::write(&stuck, b"plaintext").unwrap();
+        backend.retry_pending_deletes().unwrap();
+        assert!(backend.pending_delete.borrow().is_empty());
+        assert!(!stuck.exists());
+        // সফল মোছা হিসাবে জমে না।
+        let gone = dir.join("stage-gone");
+        std::fs::write(&gone, b"x").unwrap();
+        backend.discard_staged_path(gone.clone());
+        assert!(backend.pending_delete.borrow().is_empty());
+        assert!(!gone.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

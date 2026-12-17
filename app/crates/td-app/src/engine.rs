@@ -6885,12 +6885,10 @@ impl<T: ChannelTransport> Engine<T> {
         let mut sim = seeded_sim.unwrap_or_default();
         for env in records {
             let mut duplicate_tightening = false;
-            let accepted = match sim.apply_journal(env) {
-                Ok(()) => true,
-                Err(c) if matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. }) => {
-                    sim.journal_applied(&env.device_id, env.sequence)
-                }
-                Err(c)
+            let accepted = match sim.apply_journal_outcome(env) {
+                td_core::index::ApplyOutcome::Applied
+                | td_core::index::ApplyOutcome::AppliedWithGap(_) => true,
+                td_core::index::ApplyOutcome::Rejected(c)
                     if matches!(c.kind, td_core::index::ConflictKind::DuplicateSequence)
                         && match &env.record {
                             // Clone করা device একই counter এ
@@ -6927,7 +6925,7 @@ impl<T: ChannelTransport> Engine<T> {
                     duplicate_tightening = true;
                     true
                 }
-                Err(_) => false,
+                td_core::index::ApplyOutcome::Rejected(_) => false,
             };
             if !accepted {
                 continue;
@@ -7579,16 +7577,11 @@ impl<T: ChannelTransport> Engine<T> {
         // channel থেকে এগিয়ে গিয়ে দুই device দুই রকম দেখত।
         let backup = self.index.clone();
         for env in &envs {
-            if let Err(c) = self.index.apply_journal(env) {
-                // SequenceGap সতর্কতা, record প্রয়োগ হয়ে থাকলে
-                // ব্যর্থতা নয়, channel এ যাবে। প্রয়োগ না হলে
-                // আসল conflict টাই ব্যর্থতা।
-                if !(matches!(c.kind, td_core::index::ConflictKind::SequenceGap { .. })
-                    && self.index.journal_applied(&env.device_id, env.sequence))
-                {
-                    self.index = backup;
-                    return Err(state_err(&format!("journal conflict: {:?}", c.kind)));
-                }
+            // Gap সহ প্রয়োগ ব্যর্থতা নয়, channel এ যাবে।
+            if let td_core::index::ApplyOutcome::Rejected(c) = self.index.apply_journal_outcome(env)
+            {
+                self.index = backup;
+                return Err(state_err(&format!("journal conflict: {:?}", c.kind)));
             }
         }
         let drive_id = self

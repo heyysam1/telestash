@@ -312,10 +312,17 @@ fn mountpoint_still_mounted(path: &std::path::Path) -> bool {
 /// engine চাইতে পারে, lock ধরে থাকলে deadlock হতো।
 #[cfg(unix)]
 fn try_unmount_path(path: &std::path::Path) -> bool {
+    // Bare নাম নয়: PATH এ বসানো ভুয়া helper চলবে না,
+    // শুধু নির্দিষ্ট system জায়গার আসলটা।
     for (cmd, args) in [
-        ("fusermount3", vec!["-u"]),
-        ("fusermount", vec!["-u"]),
-        ("umount", vec![]),
+        ("/usr/bin/fusermount3", vec!["-u"]),
+        ("/bin/fusermount3", vec!["-u"]),
+        ("/usr/bin/fusermount", vec!["-u"]),
+        ("/bin/fusermount", vec!["-u"]),
+        ("/sbin/umount", vec![]),
+        ("/usr/sbin/umount", vec![]),
+        ("/bin/umount", vec![]),
+        ("/usr/bin/umount", vec![]),
     ] {
         let ok = std::process::Command::new(cmd)
             .args(&args)
@@ -1144,6 +1151,29 @@ impl UploadWorkerGate {
     }
 }
 
+/// Background channel sync ব্যর্থ হলে কারণটা last_error এ:
+/// চুপচাপ গিলে ফেললে revoke/block এর খবর পুরনো থেকে যেত
+/// আর user জানতই না sync হচ্ছে না। Prefix আলাদা, যাতে
+/// auto-sync সফল হলেই এই error মুছে না যায়।
+fn note_channel_sync_error<T: ChannelTransport>(
+    engine: &mut Engine<T>,
+    error: &dyn std::fmt::Display,
+) {
+    engine.last_error = Some(format!("channel sync এ সমস্যা: {error}"));
+}
+
+/// সফল channel sync এর পর আগের channel sync error আর
+/// থাকে না, নইলে সেরে গেলেও UI তে ভুল সতর্কতা ঝুলত।
+fn clear_channel_sync_error<T: ChannelTransport>(engine: &mut Engine<T>) {
+    if engine
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.starts_with("channel sync এ সমস্যা:"))
+    {
+        engine.last_error = None;
+    }
+}
+
 fn spawn_upload_worker(
     engine: &Arc<Mutex<AppEngine>>,
     dir: &std::path::Path,
@@ -1163,10 +1193,18 @@ fn spawn_upload_worker(
         // চলার সময় UI আর Explorer আটকাবে না। Metered
         // connection এ sync scan ও নয়, শুধু upload থামানো
         // যথেষ্ট নয়।
+        let mut sync_ok = true;
         let scan = {
-            let engine = engine.lock().unwrap();
+            let mut engine = engine.lock().unwrap();
             if engine.is_unlocked() && !engine.queue.metered_pause {
-                engine.begin_channel_sync().ok()
+                match engine.begin_channel_sync() {
+                    Ok(scan) => Some(scan),
+                    Err(e) => {
+                        note_channel_sync_error(&mut engine, &e);
+                        sync_ok = false;
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -1175,8 +1213,18 @@ fn spawn_upload_worker(
             let scanned = scan.scan();
             let engine_arc = engine.clone();
             let mut engine = engine.lock().unwrap();
-            if let Ok(messages) = scanned {
-                let _ = engine.finish_channel_sync(&scan, messages);
+            match scanned {
+                Ok(messages) => match engine.finish_channel_sync(&scan, messages) {
+                    Ok(_) => clear_channel_sync_error(&mut engine),
+                    Err(e) => {
+                        note_channel_sync_error(&mut engine, &e);
+                        sync_ok = false;
+                    }
+                },
+                Err(e) => {
+                    note_channel_sync_error(&mut engine, &e);
+                    sync_ok = false;
+                }
             }
             if !engine.is_unlocked() {
                 // Remote revoke/block: staged plaintext
@@ -1188,13 +1236,30 @@ fn spawn_upload_worker(
                 running.abort();
                 return;
             }
-            let should_sync = engine.is_unlocked() && !engine.queue.metered_pause;
+            let should_sync = sync_ok && engine.is_unlocked() && !engine.queue.metered_pause;
             drop(engine);
             if should_sync {
                 // Hash/encrypt engine lock ছেড়ে, UI আটকাবে না।
                 let _ = AppEngine::auto_sync_once_shared(&engine_arc, now_unix());
             }
             let _ = engine_arc.lock().unwrap().save_local_state(&dir);
+        }
+        if !sync_ok {
+            // Channel sync ব্যর্থ: অন্য device এর revoke/block
+            // অজানা থাকা অবস্থায় upload নয়। এই পাক থামে,
+            // timer এক মিনিটের মধ্যে আবার worker তুলবে, তখন
+            // sync আবার চেষ্টা হবে। Error UI তে দেখানো হয়।
+            let weak2 = weak.clone();
+            let engine2 = engine.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak2.upgrade() {
+                    if let Ok(engine) = engine2.try_lock() {
+                        refresh(&window, &engine, "");
+                    }
+                }
+            });
+            running.abort();
+            return;
         }
         loop {
             // Part পাঠানোর সময় engine lock ধরা থাকে না: বড়
@@ -1305,6 +1370,9 @@ fn spawn_manual_sync(
                                 e.to_string()
                             }
                             Ok(_) => {
+                                // হাতে sync সফল: আগের background
+                                // channel sync সতর্কতা আর থাকে না।
+                                clear_channel_sync_error(&mut engine);
                                 drop(engine);
                                 match AppEngine::auto_sync_once_shared(&engine_arc, now_unix()) {
                                     Ok(queued) => {
@@ -1874,7 +1942,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             // channel scan (network) lock ছেড়ে
                             // নিচে: scan চলার সময় UI/mount
                             // আটকাবে না।
-                            sync_scan = engine.begin_channel_sync().ok();
+                            match engine.begin_channel_sync() {
+                                Ok(scan) => sync_scan = Some(scan),
+                                Err(e) => {
+                                    note_channel_sync_error(&mut engine, &e);
+                                    sync_failed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1883,8 +1957,19 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let engine_arc = engine.clone();
                     let mut engine = engine.lock().unwrap();
                     let was_unlocked = engine.is_unlocked();
-                    if let Ok(messages) = scanned {
-                        let _ = engine.finish_channel_sync(&scan, messages);
+                    let mut channel_sync_ok = true;
+                    match scanned {
+                        Ok(messages) => match engine.finish_channel_sync(&scan, messages) {
+                            Ok(_) => clear_channel_sync_error(&mut engine),
+                            Err(e) => {
+                                note_channel_sync_error(&mut engine, &e);
+                                channel_sync_ok = false;
+                            }
+                        },
+                        Err(e) => {
+                            note_channel_sync_error(&mut engine, &e);
+                            channel_sync_ok = false;
+                        }
                     }
                     if was_unlocked && !engine.is_unlocked() {
                         // Remote revoke/block ও manual lock এর
@@ -1893,22 +1978,29 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         // মিথ্যা, দ্বিতীয় cleanup নয়।
                         locked_now = true;
                     }
-                    let should_sync = engine.is_unlocked() && !engine.queue.metered_pause;
+                    // Channel sync ব্যর্থ হলে auto-sync enqueue ও
+                    // নয়: revoke/block অজানা অবস্থায় নতুন কাজ
+                    // সারিতে তোলা হবে না, পরের tick এ আবার চেষ্টা।
+                    let should_sync =
+                        channel_sync_ok && engine.is_unlocked() && !engine.queue.metered_pause;
                     drop(engine);
                     if should_sync {
+                        // আগের queued (unfinished work) মুছে নয়:
+                        // auto-sync কিছু না তুললেও worker উঠবে।
                         queued = AppEngine::auto_sync_once_shared(&engine_arc, now_unix())
                             .map(|n| n > 0)
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || queued;
                     }
                     let mut engine = engine_arc.lock().unwrap();
                     let _ = engine.save_local_state(&dir);
                     // Background auto-sync এর partial/hard error
                     // queue খালি থাকলেও UI তে উঠবে; শুধু
                     // last_error এ রেখে চুপ থাকা নয়।
-                    sync_failed = engine
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|error| error.starts_with("sync এ সমস্যা:"));
+                    sync_failed = engine.last_error.as_deref().is_some_and(|error| {
+                        error.starts_with("sync এ সমস্যা:")
+                            || error.starts_with("channel sync এ সমস্যা:")
+                    });
                 }
                 if sync_failed && !locked_now {
                     let weak2 = weak.clone();
@@ -2635,9 +2727,12 @@ fn open_external(path: &PathBuf) -> bool {
             .is_ok();
     }
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("open").arg(path).spawn().is_ok();
+    return std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .spawn()
+        .is_ok();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    return std::process::Command::new("xdg-open")
+    return std::process::Command::new("/usr/bin/xdg-open")
         .arg(path)
         .spawn()
         .is_ok();
@@ -2646,11 +2741,34 @@ fn open_external(path: &PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        action_requires_unlock, cleanup_failure, clear_plaintext, last_sync_text, merge_api_config,
-        resolve_api_config, save_recovery_codes_to, submit_requires_unlock, sync_dir,
-        tray_settings_page, AppTransport, ChannelTransport, SetupState, UploadWorkerGate,
+        action_requires_unlock, cleanup_failure, clear_channel_sync_error, clear_plaintext,
+        last_sync_text, merge_api_config, note_channel_sync_error, resolve_api_config,
+        save_recovery_codes_to, submit_requires_unlock, sync_dir, tray_settings_page, AppTransport,
+        ChannelTransport, Engine, SetupState, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
+
+    #[test]
+    fn channel_sync_error_surfaces_and_clears() {
+        let mut engine = Engine::new(
+            UnavailableTransport {
+                reason: "test".into(),
+            },
+            super::Settings::default(),
+        );
+        note_channel_sync_error(&mut engine, &"network নেই");
+        assert_eq!(
+            engine.last_error.as_deref(),
+            Some("channel sync এ সমস্যা: network নেই")
+        );
+        // অন্য error সফল sync এ মোছে না, শুধু channel sync এরটা।
+        engine.last_error = Some("অন্য সমস্যা".into());
+        clear_channel_sync_error(&mut engine);
+        assert_eq!(engine.last_error.as_deref(), Some("অন্য সমস্যা"));
+        note_channel_sync_error(&mut engine, &"আবার");
+        clear_channel_sync_error(&mut engine);
+        assert_eq!(engine.last_error, None);
+    }
 
     #[test]
     fn tray_settings_does_not_bypass_lock() {

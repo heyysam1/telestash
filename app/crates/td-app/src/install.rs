@@ -1035,9 +1035,15 @@ pub fn uninstall_delete_state(state_dir: &std::path::Path, cache_only: bool) -> 
     if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err("state folder আসল folder নয়, মোছা হয়নি".into());
     }
+    // Marker আসল file হতে হবে: symlink/reparse marker
+    // দিয়ে অন্য folder কে Tele Stash এর বলে চালানো যাবে না।
     let has_marker = ["settings.txt", "channel.txt", "device-id.txt"]
         .iter()
-        .any(|name| state_dir.join(name).is_file());
+        .any(|name| {
+            std::fs::symlink_metadata(state_dir.join(name))
+                .map(|meta| meta.is_file() && !is_link_or_reparse(&meta))
+                .unwrap_or(false)
+        });
     if !has_marker {
         return Err("state folder এ Tele Stash এর চিহ্ন নেই, মোছা হয়নি".into());
     }
@@ -1578,6 +1584,16 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         assert!(uninstall_delete_state(&state, false).is_err());
         assert!(state.exists());
+
+        // শুধু symlinked marker থাকলেও মোছা নয়।
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("keep.txt"), state.join("settings.txt"))
+                .unwrap();
+            assert!(uninstall_delete_state(&state, false).is_err());
+            assert!(state.exists());
+            assert!(outside.join("keep.txt").exists());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

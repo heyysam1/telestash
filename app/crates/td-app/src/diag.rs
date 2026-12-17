@@ -1306,21 +1306,47 @@ pub fn save_report(dir: &Path, version: &str, os: &str) -> std::io::Result<(Path
     Ok((path, copy_to_clipboard(&report)))
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
+/// Clipboard helper শুধু নির্দিষ্ট system জায়গা থেকে:
+/// bare নাম দিলে PATH বা app এর folder এ বসানো ভুয়া
+/// clip.exe/wl-copy চলতে পারত।
+fn clipboard_candidates() -> Vec<(PathBuf, &'static [&'static str])> {
     #[cfg(windows)]
-    let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
+    {
+        let windir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        vec![(windir.join("System32").join("clip.exe"), &[])]
+    }
     #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    {
+        vec![(PathBuf::from("/usr/bin/pbcopy"), &[])]
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-    for (program, args) in candidates {
-        let mut command = std::process::Command::new(program);
+    {
+        let mut out = Vec::new();
+        for (name, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+                let path = PathBuf::from(dir).join(name);
+                if path.is_file() {
+                    out.push((path, args));
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    for (program, args) in clipboard_candidates() {
+        let mut command = std::process::Command::new(&program);
         command
-            .args(*args)
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1352,6 +1378,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn clipboard_helpers_are_absolute_paths() {
+        // Bare নাম নয়: PATH/app folder এর ভুয়া helper
+        // চলার পথ বন্ধ।
+        for (program, _) in clipboard_candidates() {
+            assert!(program.is_absolute(), "{program:?}");
+        }
     }
 
     #[test]

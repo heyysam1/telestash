@@ -473,6 +473,19 @@ fn decode_session_bundle(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((main.to_vec(), wal.to_vec()))
 }
 
+/// WAL পড়া: file না থাকলে খালি, কিন্তু অন্য error (permission,
+/// sharing violation) খালি ধরা নয়। খালি ধরলে wrap এর পর
+/// আসল WAL মুছে যেত আর শেষ transaction চুপচাপ হারাত;
+/// error ফিরলে wrap হয় না, plaintext যেমন আছে থাকে।
+#[cfg(any(windows, test))]
+fn read_session_wal(wal_path: &std::path::Path) -> Result<Vec<u8>> {
+    match std::fs::read(wal_path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(windows)]
 fn session_wrapped_path(session_path: &std::path::Path) -> PathBuf {
     let mut path = session_path.as_os_str().to_os_string();
@@ -655,9 +668,9 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     let wal_path = session_sidecar_path(session_path, "-wal");
     let mut pair = None;
     for _ in 0..8 {
-        let wal_before = std::fs::read(&wal_path).unwrap_or_default();
+        let wal_before = read_session_wal(&wal_path)?;
         let main = std::fs::read(session_path)?;
-        let wal_after = std::fs::read(&wal_path).unwrap_or_default();
+        let wal_after = read_session_wal(&wal_path)?;
         if wal_before == wal_after {
             pair = Some((main, wal_after));
             break;
@@ -1857,15 +1870,21 @@ impl ChannelTransport for GrammersTransport {
                 snapshot_ids.push(message.message_id);
             }
         }
-        descriptor_ids.sort_unstable_by(|a, b| b.cmp(a));
+        descriptor_ids.sort_unstable();
         snapshot_ids.sort_unstable_by(|a, b| b.cmp(a));
         // Descriptor ছোট (কয়েক KB), তাই অনেকগুলো রাখা যায়:
         // মাত্র 32টা রাখলে ভুয়া descriptor বন্যা বসিয়ে আসলটা
-        // scan এর বাইরে ঠেলে unlock আটকানো যেত।
+        // scan এর বাইরে ঠেলে unlock আটকানো যেত। শুধু
+        // নতুনগুলো রাখলেও flood আসল পুরনোটা ঠেলে দিত,
+        // তাই সবচেয়ে পুরনো 128 আর সবচেয়ে নতুন 128।
         let descriptor_truncated = descriptor_ids.len() > 256;
         let snapshot_truncated = snapshot_ids.len() > 32;
-        let keep_descriptors: std::collections::HashSet<i64> =
-            descriptor_ids.into_iter().take(256).collect();
+        let keep_descriptors: std::collections::HashSet<i64> = descriptor_ids
+            .iter()
+            .take(128)
+            .chain(descriptor_ids.iter().rev().take(128))
+            .copied()
+            .collect();
         let keep_snapshots: std::collections::HashSet<i64> =
             snapshot_ids.into_iter().take(32).collect();
         // Per-record cap এর পাশাপাশি মোট budget: ভুয়া
@@ -2348,6 +2367,24 @@ mod tests {
         let mut truncated = bundle.clone();
         truncated.pop();
         assert!(decode_session_bundle(&truncated).is_none());
+    }
+
+    #[test]
+    fn session_wal_read_error_is_not_empty() {
+        let dir = std::env::temp_dir().join(format!("td-wal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // নেই: খালি।
+        assert_eq!(
+            read_session_wal(&dir.join("nope-wal")).unwrap(),
+            Vec::<u8>::new()
+        );
+        // আছে: আসল byte।
+        std::fs::write(dir.join("s-wal"), b"wal").unwrap();
+        assert_eq!(read_session_wal(&dir.join("s-wal")).unwrap(), b"wal");
+        // Directory পড়তে গেলে error, খালি WAL বলে চালানো নয়।
+        assert!(read_session_wal(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
