@@ -6,4 +6,5 @@ pub mod diag;
 pub mod engine;
 pub mod install;
 pub mod mount_backend;
+pub mod singleton;
 pub mod telegram;

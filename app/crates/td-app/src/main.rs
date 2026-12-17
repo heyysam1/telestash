@@ -5,13 +5,14 @@
 //! UI (Slint, 440x640, dark/light, software renderer) engine এর
 //! সাথে জোড়া: বোতাম engine এর আসল কাজে যায়, পর্দার সংখ্যা
 //! engine এর আসল হিসাব থেকে আসে, dummy data নেই। api_id/api_hash
-//! config file বা environment থেকে, code এ বসানো নেই। Config না
-//! থাকলে app খোলে কিন্তু login এ পরিষ্কার error দেখায়, ভুয়া
-//! সাফল্য নয়।
+//! release build এ compile-time environment থেকে বসে (CI secret),
+//! secret code বা repository তে থাকে না। Runtime environment বা
+//! config file দিয়ে সেটা বদলানো যায়। কোনোটাই না থাকলে app
+//! খোলে কিন্তু login এ পরিষ্কার error দেখায়, ভুয়া সাফল্য নয়।
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 
 use slint::ComponentHandle;
 use td_app::engine::{
@@ -113,9 +114,15 @@ impl ChannelTransport for AppTransport {
     }
 }
 
-/// Config: TD_API_ID/TD_API_HASH environment, নয়তো state dir এর
-/// config.txt তে api_id= আর api_hash= লাইন। Public build এ কোনো
-/// আসল credential থাকে না।
+/// Release build এর Telegram app পরিচয়: compile করার সময়
+/// environment থেকে বসে, CI তে GitHub secret থেকে আসে। মান
+/// code, repository বা log এ কখনো লেখা হয় না। Secret ছাড়া
+/// build হলে দুটোই None/খালি থাকে, তখন runtime environment
+/// (TD_API_ID/TD_API_HASH) নয়তো state dir এর config.txt তে
+/// api_id= আর api_hash= লাইন থেকে আসে। Runtime মান থাকলে
+/// সেটাই জেতে, যাতে নিজের পরিচয় দিয়ে পরীক্ষা করা যায়।
+const BUILT_IN_API_ID: Option<&str> = option_env!("TD_TELEGRAM_API_ID");
+const BUILT_IN_API_HASH: Option<&str> = option_env!("TD_TELEGRAM_API_HASH");
 /// Environment আর config.txt মেলানো: environment এ যা
 /// আছে সেটাই থাকে, config শুধু ফাঁকা জায়গা পূরণ করে।
 /// আংশিক config (শুধু একটা লাইন, বা ভুল/খালি মান) দিয়ে
@@ -158,9 +165,14 @@ fn merge_api_config(
 /// খালি, whitespace, বা ভুল হলে সেটা নেই ধরে config.txt
 /// পড়া হয়: আগে env hash খালি string থাকলেই config পড়া
 /// হতো না, ঠিক config থাকলেও app API config নেই বলত।
+/// তারপরও ফাঁক থাকলে compile-time বসানো পরিচয় পূরণ করে:
+/// সাধারণ user এর কাছে config.txt থাকে না, release build এর
+/// পরিচয় দিয়েই login হয়। বসানো মান খালি/ভুল হলে (secret
+/// ছাড়া build) সেটা নেই ধরেই এগোয়।
 fn resolve_api_config(
     env_id: Option<String>,
     env_hash: Option<String>,
+    built_in: (Option<&str>, Option<&str>),
     read_config: impl FnOnce() -> Option<String>,
 ) -> (Option<i32>, Option<String>) {
     let env_id = env_id
@@ -174,13 +186,27 @@ fn resolve_api_config(
     } else {
         None
     };
-    merge_api_config(env_id, env_hash, config_text.as_deref())
+    let (api_id, api_hash) = merge_api_config(env_id, env_hash, config_text.as_deref());
+    let api_id = api_id.or_else(|| {
+        built_in
+            .0
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|id| *id > 0)
+    });
+    let api_hash = api_hash.or_else(|| {
+        built_in
+            .1
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+    });
+    (api_id, api_hash)
 }
 
 fn load_transport(dir: &std::path::Path) -> AppTransport {
     let (api_id, api_hash) = resolve_api_config(
         std::env::var("TD_API_ID").ok(),
         std::env::var("TD_API_HASH").ok(),
+        (BUILT_IN_API_ID, BUILT_IN_API_HASH),
         || std::fs::read_to_string(dir.join("config.txt")).ok(),
     );
     let (Some(api_id), Some(api_hash)) = (api_id, api_hash) else {
@@ -278,6 +304,47 @@ fn set_autostart(enabled: bool) {
 }
 
 type AppEngine = Engine<AppTransport>;
+
+/// Engine mutex poison হলে GUI callback panic করে পুরো app
+/// ভাঙবে না: আগের কাজ মাঝপথে panic করলেও guard ফিরিয়ে
+/// আনা হয়, poison মুছে যায়, আর কারণটা last_error এ ওঠে
+/// যাতে user জানতে পারে একটা কাজ অর্ধেক অবস্থায় ভেঙেছে।
+fn lock_recover<T>(mutex: &Mutex<T>) -> (MutexGuard<'_, T>, bool) {
+    match mutex.lock() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => {
+            mutex.clear_poison();
+            (poisoned.into_inner(), true)
+        }
+    }
+}
+
+fn note_poisoned_engine(engine: &mut AppEngine) {
+    engine.last_error = Some("আগের একটা কাজ মাঝপথে ভেঙেছে, অবস্থা যাচাই করে আবার চেষ্টা করুন".into());
+}
+
+fn lock_engine(engine: &Mutex<AppEngine>) -> MutexGuard<'_, AppEngine> {
+    let (mut guard, poisoned) = lock_recover(engine);
+    if poisoned {
+        note_poisoned_engine(&mut guard);
+    }
+    guard
+}
+
+/// Refresh এর try_lock: ব্যস্ত থাকলে বাদ, কিন্তু poison
+/// থাকলে refresh চিরদিন বন্ধ থাকবে না, guard ফিরিয়ে আনে।
+fn try_lock_engine(engine: &Mutex<AppEngine>) -> Option<MutexGuard<'_, AppEngine>> {
+    match engine.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => {
+            engine.clear_poison();
+            let mut guard = poisoned.into_inner();
+            note_poisoned_engine(&mut guard);
+            Some(guard)
+        }
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 type MountBackendShared = Arc<RwLock<td_app::mount_backend::MountBackend<AppTransport>>>;
 #[cfg(unix)]
 enum FolderMountState {
@@ -357,7 +424,7 @@ fn apply_drive_present(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (letter, lock_gen) = {
-            let engine = engine.lock().unwrap();
+            let engine = lock_engine(engine.as_ref());
             if !engine.is_unlocked() {
                 return "Locked: unlock first".into();
             }
@@ -374,7 +441,7 @@ fn apply_drive_present(
         match result {
             Ok(outcome) => {
                 {
-                    let engine = engine.lock().unwrap();
+                    let engine = lock_engine(engine.as_ref());
                     if !engine.is_unlocked() || engine.lock_generation != lock_gen {
                         drop(engine);
                         // IO চলার মাঝে lock হয়েছে: ফলাফল
@@ -390,7 +457,7 @@ fn apply_drive_present(
                         return "Locked: drive change cancelled".into();
                     }
                 }
-                engine.lock().unwrap().settings.drive_enabled = present;
+                lock_engine(engine.as_ref()).settings.drive_enabled = present;
                 match outcome.warning {
                     Some(warning) => format!(
                         "{} Logo could not be updated: {warning}",
@@ -415,14 +482,14 @@ fn apply_drive_present(
     #[cfg(unix)]
     {
         let lock_gen = {
-            let engine = engine.lock().unwrap();
+            let engine = lock_engine(engine.as_ref());
             if !engine.is_unlocked() {
                 return "Locked: unlock first".into();
             }
             engine.lock_generation
         };
         let still_unlocked = |engine: &Arc<Mutex<AppEngine>>| {
-            let engine = engine.lock().unwrap();
+            let engine = lock_engine(engine.as_ref());
             engine.is_unlocked() && engine.lock_generation == lock_gen
         };
         if present {
@@ -447,12 +514,12 @@ fn apply_drive_present(
                 };
                 match state {
                     SlotState::Live => {
-                        engine.lock().unwrap().settings.drive_enabled = true;
+                        lock_engine(engine.as_ref()).settings.drive_enabled = true;
                         return "Drive added".into();
                     }
                     SlotState::Unknown(mountpoint) => {
                         if mountpoint_still_mounted(&mountpoint) {
-                            engine.lock().unwrap().settings.drive_enabled = true;
+                            lock_engine(engine.as_ref()).settings.drive_enabled = true;
                             return format!("Drive added: {}", mountpoint.display());
                         }
                         *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -469,7 +536,7 @@ fn apply_drive_present(
                     }
                     *folder_mount.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(FolderMountState::Live(session, mountpoint.clone()));
-                    engine.lock().unwrap().settings.drive_enabled = true;
+                    lock_engine(engine.as_ref()).settings.drive_enabled = true;
                     format!("Drive added: {}", mountpoint.display())
                 }
                 Err(e) => e,
@@ -508,7 +575,7 @@ fn apply_drive_present(
                 }
                 return "Locked: drive change cancelled".into();
             }
-            engine.lock().unwrap().settings.drive_enabled = false;
+            lock_engine(engine.as_ref()).settings.drive_enabled = false;
             "Drive removed".into()
         }
     }
@@ -532,7 +599,7 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
         Err(e) => return e,
     };
     let (old, drive_enabled, lock_gen) = {
-        let engine = engine.lock().unwrap();
+        let engine = lock_engine(engine.as_ref());
         if !engine.is_unlocked() {
             return "Locked: unlock first".into();
         }
@@ -557,7 +624,7 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
     ) {
         Ok(outcome) => {
             {
-                let engine = engine.lock().unwrap();
+                let engine = lock_engine(engine.as_ref());
                 if !engine.is_unlocked() || engine.lock_generation != lock_gen {
                     drop(engine);
                     let _ = td_app::install::change_drive_letter(
@@ -572,7 +639,7 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
                     return "Locked: drive letter change cancelled".into();
                 }
             }
-            engine.lock().unwrap().settings.drive_letter = outcome.letter;
+            lock_engine(engine.as_ref()).settings.drive_letter = outcome.letter;
             match outcome.warning {
                 Some(warning) => format!(
                     "Drive moved to {}:. Logo could not be updated: {warning}",
@@ -1082,7 +1149,7 @@ fn upload_and_commit(
     dir: &std::path::Path,
     upload: td_app::engine::PreparedUpload,
 ) -> bool {
-    let transport = engine.lock().unwrap().transport_handle();
+    let transport = lock_engine(engine.as_ref()).transport_handle();
     let result = {
         let mut transport = transport.lock().unwrap_or_else(|e| e.into_inner());
         transport.upload_part_file(
@@ -1092,7 +1159,7 @@ fn upload_and_commit(
             &upload.caption,
         )
     };
-    let mut engine = engine.lock().unwrap();
+    let mut engine = lock_engine(engine.as_ref());
     match engine.commit_upload(&upload, result, now_unix()) {
         Ok(more) => {
             let _ = engine.save_local_state(dir);
@@ -1152,6 +1219,38 @@ impl UploadWorkerGate {
     }
 }
 
+/// Upload ধাপে panic হলে worker thread মরে, কিন্তু gate
+/// running অবস্থায় আটকে থাকলে আর কখনো upload শুরু হতো
+/// না। Panic unwind এ guard gate ছেড়ে দেয় আর কারণটা
+/// last_error এ তোলে; স্বাভাবিক শেষে কিছু করে না, তাই
+/// flush wake হারানোর পথও খোলে না।
+struct UploadWorkerPanicGuard {
+    gate: Arc<UploadWorkerGate>,
+    engine: Arc<Mutex<AppEngine>>,
+}
+
+impl Drop for UploadWorkerPanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.gate.abort();
+            lock_engine(self.engine.as_ref()).last_error =
+                Some("upload মাঝপথে ভেঙেছে, আবার চেষ্টা করা হবে".into());
+        }
+    }
+}
+
+/// হাতে sync এর thread panic করলেও sync_running চিরদিন
+/// true আটকে থাকবে না, পরের Sync now আবার চলবে।
+struct SyncRunningPanicGuard(Arc<AtomicBool>);
+
+impl Drop for SyncRunningPanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Background channel sync ব্যর্থ হলে কারণটা last_error এ:
 /// চুপচাপ গিলে ফেললে revoke/block এর খবর পুরনো থেকে যেত
 /// আর user জানতই না sync হচ্ছে না। Prefix আলাদা, যাতে
@@ -1188,6 +1287,10 @@ fn spawn_upload_worker(
     let dir = dir.to_path_buf();
     let running = running.clone();
     std::thread::spawn(move || {
+        let _panic_guard = UploadWorkerPanicGuard {
+            gate: running.clone(),
+            engine: engine.clone(),
+        };
         // Worker শুরুর আগে অন্য device এর বদল আর auto sync folder
         // দেখে নেওয়া। Block/revoke হয়ে থাকলে sync lock করে দেবে।
         // Channel scan (network) engine lock ধরে নয়: scan
@@ -1196,7 +1299,7 @@ fn spawn_upload_worker(
         // যথেষ্ট নয়।
         let mut sync_ok = true;
         let scan = {
-            let mut engine = engine.lock().unwrap();
+            let mut engine = lock_engine(engine.as_ref());
             if engine.is_unlocked() && !engine.queue.metered_pause {
                 match engine.begin_channel_sync() {
                     Ok(scan) => Some(scan),
@@ -1213,7 +1316,7 @@ fn spawn_upload_worker(
         if let Some(scan) = scan {
             let scanned = scan.scan();
             let engine_arc = engine.clone();
-            let mut engine = engine.lock().unwrap();
+            let mut engine = lock_engine(engine.as_ref());
             match scanned {
                 Ok(messages) => match engine.finish_channel_sync(&scan, messages) {
                     Ok(_) => clear_channel_sync_error(&mut engine),
@@ -1232,7 +1335,7 @@ fn spawn_upload_worker(
                 // পড়ে থাকবে না।
                 drop(engine);
                 if let Some(message) = cleanup_failure(&dir, Ok(()), clear_plaintext(&dir)) {
-                    engine_arc.lock().unwrap().last_error = Some(message);
+                    lock_engine(engine_arc.as_ref()).last_error = Some(message);
                 }
                 running.abort();
                 return;
@@ -1243,7 +1346,7 @@ fn spawn_upload_worker(
                 // Hash/encrypt engine lock ছেড়ে, UI আটকাবে না।
                 let _ = AppEngine::auto_sync_once_shared(&engine_arc, now_unix());
             }
-            let _ = engine_arc.lock().unwrap().save_local_state(&dir);
+            let _ = lock_engine(engine_arc.as_ref()).save_local_state(&dir);
         }
         if !sync_ok {
             // Channel sync ব্যর্থ: অন্য device এর revoke/block
@@ -1254,7 +1357,7 @@ fn spawn_upload_worker(
             let engine2 = engine.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak2.upgrade() {
-                    if let Ok(engine) = engine2.try_lock() {
+                    if let Some(engine) = try_lock_engine(engine2.as_ref()) {
                         refresh(&window, &engine, "");
                     }
                 }
@@ -1269,7 +1372,7 @@ fn spawn_upload_worker(
             // কাজ তখন অপেক্ষা করবে।
             let more = {
                 let prepared = {
-                    let mut engine = engine.lock().unwrap();
+                    let mut engine = lock_engine(engine.as_ref());
                     // প্রতি ধাপে save নয় (L4): save এর
                     // fsync/hash engine lock ধরে UI আটকাত।
                     // Commit আর idle এ save হয়, মাঝের
@@ -1278,13 +1381,13 @@ fn spawn_upload_worker(
                 };
                 match prepared {
                     Some(QueueStep::Idle) => {
-                        let _ = engine.lock().unwrap().save_local_state(&dir);
+                        let _ = lock_engine(engine.as_ref()).save_local_state(&dir);
                         false
                     }
                     Some(QueueStep::Snapshot(prepared)) => {
                         // Snapshot post engine lock ছাড়া (L4)।
                         let result = prepared.execute();
-                        let mut engine = engine.lock().unwrap();
+                        let mut engine = lock_engine(engine.as_ref());
                         if let Err(e) = engine.commit_snapshot(&prepared, result, now_unix()) {
                             engine.last_error = Some(format!("snapshot ওঠেনি: {e}"));
                         }
@@ -1297,7 +1400,7 @@ fn spawn_upload_worker(
                     Some(QueueStep::CheckSpool(check)) => {
                         let verified = check.verify();
                         let step = {
-                            let mut engine = engine.lock().unwrap();
+                            let mut engine = lock_engine(engine.as_ref());
                             engine.finish_prepare(*check, verified, now_unix()).ok()
                         };
                         match step {
@@ -1316,7 +1419,7 @@ fn spawn_upload_worker(
             let engine2 = engine.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak2.upgrade() {
-                    if let Ok(engine) = engine2.try_lock() {
+                    if let Some(engine) = try_lock_engine(engine2.as_ref()) {
                         refresh(&window, &engine, "");
                     }
                 }
@@ -1353,9 +1456,10 @@ fn spawn_manual_sync(
     let worker_running = worker_running.clone();
     let sync_running = sync_running.clone();
     std::thread::spawn(move || {
+        let _panic_guard = SyncRunningPanicGuard(sync_running.clone());
         let status = {
             let scan = {
-                let engine = engine.lock().unwrap();
+                let engine = lock_engine(engine.as_ref());
                 engine.begin_channel_sync()
             };
             match scan {
@@ -1364,7 +1468,7 @@ fn spawn_manual_sync(
                     Err(e) => e.to_string(),
                     Ok(messages) => {
                         let engine_arc = engine.clone();
-                        let mut engine = engine.lock().unwrap();
+                        let mut engine = lock_engine(engine.as_ref());
                         match engine.finish_channel_sync(&scan, messages) {
                             Err(e) => {
                                 let _ = engine.save_local_state(&dir);
@@ -1377,7 +1481,7 @@ fn spawn_manual_sync(
                                 drop(engine);
                                 match AppEngine::auto_sync_once_shared(&engine_arc, now_unix()) {
                                     Ok(queued) => {
-                                        let mut engine = engine_arc.lock().unwrap();
+                                        let mut engine = lock_engine(engine_arc.as_ref());
                                         let _ = engine.save_local_state(&dir);
                                         // Partial auto-sync error সফল
                                         // বার্তার নিচে চাপা পড়বে না।
@@ -1395,7 +1499,8 @@ fn spawn_manual_sync(
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = engine_arc.lock().unwrap().save_local_state(&dir);
+                                        let _ =
+                                            lock_engine(engine_arc.as_ref()).save_local_state(&dir);
                                         e.to_string()
                                     }
                                 }
@@ -1406,12 +1511,12 @@ fn spawn_manual_sync(
             }
         };
         sync_running.store(false, Ordering::SeqCst);
-        if engine.lock().unwrap().is_unlocked() {
+        if lock_engine(engine.as_ref()).is_unlocked() {
             spawn_upload_worker(&engine, &dir, weak.clone(), &worker_running);
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
-                if let Ok(engine) = engine.try_lock() {
+                if let Some(engine) = try_lock_engine(engine.as_ref()) {
                     refresh(&window, &engine, &status);
                 }
             }
@@ -1469,6 +1574,30 @@ fn cleanup_failure(
     let message = format!("lock এর পর কিছু plaintext মোছা যায়নি: {}", errors.join("; "));
     td_app::diag::log_event(dir, now_unix(), "plaintext-cleanup-failed", &message);
     Some(message)
+}
+
+/// Lock/quit/logout এর আগে dirty staged সম্পাদনা
+/// upload queue তে তোলা, নইলে clear_staged সেগুলো
+/// ফেলে দিত। Engine unlocked থাকা অবস্থায় ডাকতে
+/// হবে, engine mutex ধরে নয় (flush নিজে engine lock
+/// নেয়)। ব্যর্থ হলে error ফেরে, caller lock/quit
+/// থামাবে: সম্পাদনা ফেলে lock করা নীরব data loss।
+fn flush_staged_before_lock(
+    dir: &std::path::Path,
+    mount_backend: &MountBackendShared,
+) -> std::result::Result<(), String> {
+    let result = mount_backend
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_dirty_staged();
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let message = format!("সম্পাদনা সংরক্ষণ করা যায়নি: {e}");
+            td_app::diag::log_event(dir, now_unix(), "staged-flush-failed", &message);
+            Err(message)
+        }
+    }
 }
 
 /// Recovery code download: লুকানো state folder এ নয়, user
@@ -1681,6 +1810,23 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             match profile {
                 Some(profile) => {
                     let state = profile.join(".telegram-drive");
+                    // App চলা অবস্থায় state মোছা নয়:
+                    // singleton lock ধরা থাকলে থামা।
+                    let _lock = if state.is_dir() {
+                        match td_app::singleton::acquire_instance_lock(&state) {
+                            Ok(Some(lock)) => Some(lock),
+                            Ok(None) => {
+                                eprintln!("Tele Stash চলছে, আগে বন্ধ করুন।");
+                                std::process::exit(1);
+                            }
+                            Err(e) => {
+                                eprintln!("Tele Stash instance lock নেওয়া যায়নি: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if let Err(e) = td_app::install::uninstall_delete_state(&state, cache_only) {
                         eprintln!("Tele Stash uninstall delete: {e}");
                         std::process::exit(1);
@@ -1699,6 +1845,22 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         eprintln!("Tele Stash state folder ব্যবহার করা যাচ্ছে না: {e}");
         std::process::exit(1);
     }
+    // একটাই instance: দ্বিতীয়টা একই state/queue/staging
+    // নিয়ে টানাটানি করত, আর তার startup sweep প্রথমটার
+    // staged সম্পাদনা মুছে দিত। Lock process শেষ হলেই
+    // OS ছেড়ে দেয়, guard টা main শেষ পর্যন্ত থাকে।
+    let _instance_lock = match td_app::singleton::acquire_instance_lock(&dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            td_app::diag::log_event(&dir, now_unix(), "second-instance", "already running");
+            eprintln!("Tele Stash ইতিমধ্যে চলছে।");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("Tele Stash instance lock নেওয়া যায়নি: {e}");
+            std::process::exit(1);
+        }
+    };
     td_app::diag::log_event(&dir, now_unix(), "app-start", env!("CARGO_PKG_VERSION"));
     // Logon এ Run entry দিয়ে উঠলে (--autostart) settings এ
     // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
@@ -1859,10 +2021,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let worker_running = Arc::new(UploadWorkerGate::new());
     let sync_running = Arc::new(AtomicBool::new(false));
     let window = MainWindow::new()?;
-    window.set_page(page_for_state(&engine.lock().unwrap().state).into());
-    refresh(&window, &engine.lock().unwrap(), &status);
+    window.set_page(page_for_state(&lock_engine(engine.as_ref()).state).into());
+    refresh(&window, &lock_engine(engine.as_ref()), &status);
     // অর্ধেক upload থাকলে unlock অবস্থায় নিজে থেকে আবার চলবে।
-    if engine.lock().unwrap().is_unlocked() {
+    if lock_engine(engine.as_ref()).is_unlocked() {
         spawn_upload_worker(&engine, &dir, window.as_weak(), &worker_running);
     }
     // Mount flush এ job queue তে গেলেই upload worker জাগবে,
@@ -1899,12 +2061,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 // হলেও UI আটকাবে না। জানা না গেলে আগের অবস্থা।
                 let metered = td_app::install::connection_is_metered();
                 let mut locked_now = false;
+                let mut timeout_due = false;
                 let mut queued = false;
                 let mut metered_msg: Option<&str> = None;
                 let mut sync_scan = None;
                 let mut sync_failed = false;
                 {
-                    let mut engine = engine.lock().unwrap();
+                    let mut engine = lock_engine(engine.as_ref());
                     if let Some(metered) = metered {
                         if metered != engine.queue.metered_pause {
                             engine.queue.metered_pause = metered;
@@ -1944,9 +2107,10 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                                     .max(engine.mount_activity_unix)
                                 >= (timeout as i64).saturating_mul(60)
                         {
-                            engine.lock();
-                            let _ = engine.save_local_state(&dir);
-                            locked_now = true;
+                            // আসল lock engine mutex ছেড়ে নিচে:
+                            // তার আগে staged সম্পাদনা queue তে
+                            // তুলতে হয়, flush নিজে lock নেয়।
+                            timeout_due = true;
                         } else if tick % 5 == 0 && !engine.queue.metered_pause {
                             // শুধু প্রস্তুতি lock এর ভিতরে, আসল
                             // channel scan (network) lock ছেড়ে
@@ -1962,10 +2126,26 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         }
                     }
                 }
+                if timeout_due {
+                    // Timeout lock নিরাপত্তার জন্য থামে না,
+                    // কিন্তু সম্পাদনা আগে queue তে ওঠে।
+                    // Flush ব্যর্থ হলে কারণ log/last_error এ
+                    // থাকে, নীরবে ফেলা নয়।
+                    let flush_error = flush_staged_before_lock(&dir, &mount_backend).err();
+                    let mut engine = lock_engine(engine.as_ref());
+                    if engine.is_unlocked() {
+                        engine.lock();
+                        if let Some(message) = flush_error {
+                            engine.last_error = Some(message);
+                        }
+                        let _ = engine.save_local_state(&dir);
+                        locked_now = true;
+                    }
+                }
                 if let Some(scan) = sync_scan {
                     let scanned = scan.scan();
                     let engine_arc = engine.clone();
-                    let mut engine = engine.lock().unwrap();
+                    let mut engine = lock_engine(engine.as_ref());
                     let was_unlocked = engine.is_unlocked();
                     let mut channel_sync_ok = true;
                     match scanned {
@@ -2002,7 +2182,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             .unwrap_or(false)
                             || queued;
                     }
-                    let mut engine = engine_arc.lock().unwrap();
+                    let mut engine = lock_engine(engine_arc.as_ref());
                     let _ = engine.save_local_state(&dir);
                     // Background auto-sync এর partial/hard error
                     // queue খালি থাকলেও UI তে উঠবে; শুধু
@@ -2017,7 +2197,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let engine2 = engine.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak2.upgrade() {
-                            if let Ok(engine) = engine2.try_lock() {
+                            if let Some(engine) = try_lock_engine(engine2.as_ref()) {
                                 refresh(&window, &engine, "");
                             }
                         }
@@ -2031,7 +2211,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_staged();
                     if let Some(message) = cleanup_failure(&dir, staged, clear_plaintext(&dir)) {
-                        engine.lock().unwrap().last_error = Some(message);
+                        lock_engine(engine.as_ref()).last_error = Some(message);
                     }
                     let weak2 = weak.clone();
                     let engine2 = engine.clone();
@@ -2042,7 +2222,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             // হবেই, নইলে stale unlocked UI থেকে যেত।
                             window.set_page("lock".into());
                             blank_sensitive(&window);
-                            if let Ok(engine) = engine2.try_lock() {
+                            if let Some(engine) = try_lock_engine(engine2.as_ref()) {
                                 refresh(&window, &engine, "");
                             }
                         }
@@ -2053,7 +2233,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let engine2 = engine.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak2.upgrade() {
-                            if let Ok(engine) = engine2.try_lock() {
+                            if let Some(engine) = try_lock_engine(engine2.as_ref()) {
                                 refresh(&window, &engine, msg);
                             }
                         }
@@ -2085,9 +2265,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // Download codes setup এর code ধাপে ছাড় পায়।
         if action_requires_unlock(action.as_str())
             || (action.as_str() == "download-codes"
-                && eng.lock().unwrap().state == SetupState::Locked)
+                && lock_engine(eng.as_ref()).state == SetupState::Locked)
         {
-            let engine = eng.lock().unwrap();
+            let engine = lock_engine(eng.as_ref());
             if !engine.is_unlocked()
                 && !(action.as_str() == "download-codes"
                     && engine.state == SetupState::ShowingRecoveryCodes)
@@ -2110,7 +2290,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 &mount_backend_action,
                 &folder_mount_action,
             );
-            let mut engine = eng.lock().unwrap();
+            let mut engine = lock_engine(eng.as_ref());
             let _ = engine.save_local_state(&dir2);
             refresh(&window, &engine, &status);
             return;
@@ -2119,7 +2299,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // নয় (apply_letter_change নিজে lock ছেড়ে করে)।
         if let Some(letter) = action.as_str().strip_prefix("drive-letter-") {
             let status = apply_letter_change(&eng, letter);
-            let mut engine = eng.lock().unwrap();
+            let mut engine = lock_engine(eng.as_ref());
             let _ = engine.save_local_state(&dir2);
             refresh(&window, &engine, &status);
             return;
@@ -2134,7 +2314,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 &worker,
                 &sync_running_action,
             );
-            let engine = eng.lock().unwrap();
+            let engine = lock_engine(eng.as_ref());
             refresh(
                 &window,
                 &engine,
@@ -2152,7 +2332,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // ফলাফল event loop এ ফিরে পর্দায় বসে।
         if matches!(action.as_str(), "health-check" | "refresh-admins") {
             if net_action_running.swap(true, Ordering::SeqCst) {
-                let engine = eng.lock().unwrap();
+                let engine = lock_engine(eng.as_ref());
                 refresh(&window, &engine, "আগের যাচাই এখনো চলছে");
                 return;
             }
@@ -2190,7 +2370,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     }
                 };
                 {
-                    let mut engine = eng2.lock().unwrap();
+                    let mut engine = lock_engine(eng2.as_ref());
                     let _ = engine.save_local_state(&dir3);
                 }
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2198,13 +2378,13 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         if let Some(text) = health_text {
                             window.set_health_text(text.into());
                         }
-                        if let Ok(engine) = eng2.try_lock() {
+                        if let Some(engine) = try_lock_engine(eng2.as_ref()) {
                             refresh(&window, &engine, &status);
                         }
                     }
                 });
             });
-            let engine = eng.lock().unwrap();
+            let engine = lock_engine(eng.as_ref());
             refresh(
                 &window,
                 &engine,
@@ -2216,7 +2396,17 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             );
             return;
         }
-        let mut engine = eng.lock().unwrap();
+        // Lock/logout এর আগে staged সম্পাদনা queue তে:
+        // engine mutex ধরার আগেই, flush নিজে lock নেয়।
+        // ব্যর্থ হলে lock/logout থামে, সম্পাদনা ফেলা নয়।
+        if matches!(action.as_str(), "lock" | "log-out" | "switch-account") {
+            if let Err(message) = flush_staged_before_lock(&dir2, &mount_backend_action) {
+                let engine = lock_engine(eng.as_ref());
+                refresh(&window, &engine, &message);
+                return;
+            }
+        }
+        let mut engine = lock_engine(eng.as_ref());
         let was_unlocked = engine.is_unlocked();
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
@@ -2464,7 +2654,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
-                let mut engine = eng.lock().unwrap();
+                let mut engine = lock_engine(eng.as_ref());
                 engine.last_error = Some(message);
                 refresh(&window, &engine, &status);
             }
@@ -2491,7 +2681,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // Settings submit unlock ছাড়া নয় (action gate এর
         // একই নিয়ম, submit পথেও)।
         if submit_requires_unlock(kind.as_str()) {
-            let engine = eng.lock().unwrap();
+            let engine = lock_engine(eng.as_ref());
             if !engine.is_unlocked() {
                 window.set_page(page_for_state(&engine.state).into());
                 refresh(&window, &engine, "");
@@ -2503,12 +2693,12 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         if kind.as_str() == "drive-letter" {
             let status = apply_letter_change(&eng, value.as_str());
             drop(value);
-            let mut engine = eng.lock().unwrap();
+            let mut engine = lock_engine(eng.as_ref());
             let _ = engine.save_local_state(&dir2);
             refresh(&window, &engine, &status);
             return;
         }
-        let mut engine = eng.lock().unwrap();
+        let mut engine = lock_engine(eng.as_ref());
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
             match kind.as_str() {
@@ -2659,9 +2849,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         tray.on_toggle_drive(move || {
             // Locked অবস্থায় tray দিয়ে drive চালু/বন্ধ নয়,
             // lock পাতা দেখানো হবে।
-            if !eng.lock().unwrap().is_unlocked() {
+            if !lock_engine(eng.as_ref()).is_unlocked() {
                 if let Some(window) = weak.upgrade() {
-                    let engine = eng.lock().unwrap();
+                    let engine = lock_engine(eng.as_ref());
                     window.set_page(page_for_state(&engine.state).into());
                     refresh(&window, &engine, "");
                     drop(engine);
@@ -2672,9 +2862,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             // Tray toggle ও আসল drive চালু/বন্ধ করে, শুধু
             // settings এর পতাকা নয়। Mount/unmount engine lock
             // ছাড়া, FUSE ডাকের deadlock এড়াতে।
-            let present = !eng.lock().unwrap().settings.drive_enabled;
+            let present = !lock_engine(eng.as_ref()).settings.drive_enabled;
             let status = apply_drive_present(&eng, present, &mount_backend, &folder_mount);
-            let mut engine = eng.lock().unwrap();
+            let mut engine = lock_engine(eng.as_ref());
             let _ = engine.save_local_state(&dir2);
             if let Some(window) = weak.upgrade() {
                 refresh(&window, &engine, &status);
@@ -2684,7 +2874,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     {
         let eng = engine.clone();
         tray.on_pause_uploads(move || {
-            eng.lock().unwrap().pause_queue();
+            lock_engine(eng.as_ref()).pause_queue();
         });
     }
     {
@@ -2694,7 +2884,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             if let Some(window) = weak.upgrade() {
                 // Locked অবস্থায় settings নয়, lock পাতা:
                 // tray দিয়ে lock bypass হবে না।
-                let engine = eng.lock().unwrap();
+                let engine = lock_engine(eng.as_ref());
                 window.set_page(tray_settings_page(&engine.state).into());
                 refresh(&window, &engine, "");
                 drop(engine);
@@ -2708,8 +2898,18 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         let mount_backend = mount_backend.clone();
         tray.on_lock_drive(move || {
+            // সম্পাদনা queue তে না উঠলে lock নয়।
+            if let Err(message) = flush_staged_before_lock(&dir2, &mount_backend) {
+                let mut engine = lock_engine(eng.as_ref());
+                engine.last_error = Some(message.clone());
+                if let Some(window) = weak.upgrade() {
+                    refresh(&window, &engine, &message);
+                    let _ = window.show();
+                }
+                return;
+            }
             {
-                let mut engine = eng.lock().unwrap();
+                let mut engine = lock_engine(eng.as_ref());
                 engine.lock();
                 let _ = engine.save_local_state(&dir2);
                 if let Some(window) = weak.upgrade() {
@@ -2723,7 +2923,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
-                let mut engine = eng.lock().unwrap();
+                let mut engine = lock_engine(eng.as_ref());
                 engine.last_error = Some(message);
                 if let Some(window) = weak.upgrade() {
                     window.set_page("lock".into());
@@ -2736,11 +2936,24 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     {
         let eng = engine.clone();
         let dir2 = dir.clone();
+        let weak = window.as_weak();
         let mount_backend = mount_backend.clone();
         #[cfg(unix)]
         let folder_mount = folder_mount.clone();
         tray.on_quit_app(move || {
-            let mut engine = eng.lock().unwrap();
+            // সম্পাদনা queue তে না উঠলে quit নয়, window
+            // দেখিয়ে কারণ জানানো হয়। Flush এর পরের
+            // save_local_state queue হিসাবও রাখে।
+            if let Err(message) = flush_staged_before_lock(&dir2, &mount_backend) {
+                let mut engine = lock_engine(eng.as_ref());
+                engine.last_error = Some(message.clone());
+                if let Some(window) = weak.upgrade() {
+                    refresh(&window, &engine, &message);
+                    let _ = window.show();
+                }
+                return;
+            }
+            let mut engine = lock_engine(eng.as_ref());
             if let Err(e) = engine.save_local_state(&dir2) {
                 td_app::diag::log_event(&dir2, now_unix(), "state-save-failed", &e.to_string());
             }
@@ -2825,9 +3038,10 @@ fn open_external(path: &PathBuf) -> bool {
 mod tests {
     use super::{
         action_requires_unlock, cleanup_failure, clear_channel_sync_error, clear_plaintext,
-        last_sync_text, merge_api_config, note_channel_sync_error, resolve_api_config,
-        save_recovery_codes_to, submit_requires_unlock, tray_settings_page, AppTransport,
-        ChannelTransport, Engine, SetupState, UploadWorkerGate,
+        last_sync_text, lock_recover, merge_api_config, note_channel_sync_error,
+        resolve_api_config, save_recovery_codes_to, submit_requires_unlock, tray_settings_page,
+        AppTransport, ChannelTransport, Engine, SetupState, SyncRunningPanicGuard,
+        UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
 
@@ -3016,27 +3230,79 @@ mod tests {
         let config = || Some("api_id=9\napi_hash=filehash\n".to_string());
         // Env hash খালি: config.txt পড়া হবেই, আগের bug এ
         // খালি string থাকলেই config পড়া হতো না।
-        let (id, hash) = resolve_api_config(Some("42".into()), Some(String::new()), config);
+        let (id, hash) =
+            resolve_api_config(Some("42".into()), Some(String::new()), (None, None), config);
         assert_eq!(id, Some(42));
         assert_eq!(hash.as_deref(), Some("filehash"));
         // Env hash শুধু whitespace, id ও whitespace ঘেরা।
-        let (id, hash) = resolve_api_config(Some(" 42 ".into()), Some("   ".into()), config);
+        let (id, hash) = resolve_api_config(
+            Some(" 42 ".into()),
+            Some("   ".into()),
+            (None, None),
+            config,
+        );
         assert_eq!(id, Some(42));
         assert_eq!(hash.as_deref(), Some("filehash"));
         // Env id ভুল/ঋণাত্মক: config থেকে id, env hash থাকে।
-        let (id, hash) =
-            resolve_api_config(Some("notanumber".into()), Some("envhash".into()), config);
+        let (id, hash) = resolve_api_config(
+            Some("notanumber".into()),
+            Some("envhash".into()),
+            (None, None),
+            config,
+        );
         assert_eq!(id, Some(9));
         assert_eq!(hash.as_deref(), Some("envhash"));
-        let (id, hash) = resolve_api_config(Some("-3".into()), Some(" envhash ".into()), config);
+        let (id, hash) = resolve_api_config(
+            Some("-3".into()),
+            Some(" envhash ".into()),
+            (None, None),
+            config,
+        );
         assert_eq!(id, Some(9));
         assert_eq!(hash.as_deref(), Some("envhash"));
         // দুটোই env এ ঠিক থাকলে config পড়া হয় না।
-        let (id, hash) = resolve_api_config(Some("42".into()), Some("envhash".into()), || {
-            panic!("config পড়ার কথা নয়")
-        });
+        let (id, hash) = resolve_api_config(
+            Some("42".into()),
+            Some("envhash".into()),
+            (None, None),
+            || panic!("config পড়ার কথা নয়"),
+        );
         assert_eq!(id, Some(42));
         assert_eq!(hash.as_deref(), Some("envhash"));
+    }
+
+    #[test]
+    fn built_in_api_identity_fills_gaps_but_runtime_wins() {
+        let built_in = (Some("123"), Some("builtinhash"));
+        // কিছুই নেই: release build এর পরিচয়ই login এর ভরসা।
+        let (id, hash) = resolve_api_config(None, None, built_in, || None);
+        assert_eq!(id, Some(123));
+        assert_eq!(hash.as_deref(), Some("builtinhash"));
+        // Runtime env থাকলে সেটাই জেতে, config ও built-in নয়।
+        let (id, hash) =
+            resolve_api_config(Some("42".into()), Some("envhash".into()), built_in, || {
+                panic!("config পড়ার কথা নয়")
+            });
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("envhash"));
+        // Config থাকলে built-in এর আগে config।
+        let (id, hash) = resolve_api_config(None, None, built_in, || {
+            Some("api_id=9\napi_hash=filehash\n".to_string())
+        });
+        assert_eq!(id, Some(9));
+        assert_eq!(hash.as_deref(), Some("filehash"));
+        // আংশিক runtime: ফাঁকটা built-in পূরণ করে।
+        let (id, hash) = resolve_api_config(Some("42".into()), None, built_in, || None);
+        assert_eq!(id, Some(42));
+        assert_eq!(hash.as_deref(), Some("builtinhash"));
+        // Secret ছাড়া build: খালি/ভুল built-in মানে পরিচয় নেই,
+        // ভুয়া মান দিয়ে login চেষ্টা হবে না।
+        let (id, hash) = resolve_api_config(None, None, (Some(""), Some("  ")), || None);
+        assert_eq!(id, None);
+        assert_eq!(hash, None);
+        let (id, hash) = resolve_api_config(None, None, (Some("notanumber"), None), || None);
+        assert_eq!(id, None);
+        assert_eq!(hash, None);
     }
 
     #[test]
@@ -3053,5 +3319,43 @@ mod tests {
         gate.abort();
         assert!(gate.try_start());
         assert!(!gate.finish());
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_instead_of_panicking() {
+        // GUI callback এর lock().unwrap() poison এ পুরো app
+        // ভাঙত। এখন guard ফেরে, poison মুছে যায়, পরের
+        // lock স্বাভাবিক।
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(vec![1]));
+        let poisoner = mutex.clone();
+        let joined = std::thread::spawn(move || {
+            let mut guard = poisoner.lock().unwrap();
+            guard.push(2);
+            panic!("মাঝপথে ভাঙা কাজ");
+        })
+        .join();
+        assert!(joined.is_err());
+        let (guard, poisoned) = lock_recover(&mutex);
+        assert!(poisoned);
+        assert_eq!(*guard, vec![1, 2]);
+        drop(guard);
+        let (guard, poisoned) = lock_recover(&mutex);
+        assert!(!poisoned);
+        assert_eq!(*guard, vec![1, 2]);
+    }
+
+    #[test]
+    fn sync_running_guard_releases_gate_on_panic() {
+        // Upload/sync ধাপে panic এর পর gate আটকে থাকলে
+        // পরের চেষ্টা আর কখনো শুরু হতো না।
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let in_thread = running.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = SyncRunningPanicGuard(in_thread);
+            panic!("sync ধাপে ভাঙন");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(!running.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

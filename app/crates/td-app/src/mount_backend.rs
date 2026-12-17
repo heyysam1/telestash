@@ -73,6 +73,20 @@ impl<T: ChannelTransport> Drop for FlushClaim<'_, T> {
     }
 }
 
+/// Lock/quit এর write gate। Flush শুরু হলে Closing:
+/// এরপর নতুন mount লেখা ReadOnly, নইলে flush শেষ আর
+/// engine lock এর মাঝের window তে ঢোকা write dirty
+/// হয়ে clear_staged এ মুছে যেত। Clear হলে
+/// ClosedLocked: পরের unlock এর পর প্রথম লেখায় আবার
+/// Open। Flush ব্যর্থ হলে Open ফিরে আসে, ব্যবহারকারী
+/// কাজ চালিয়ে আবার চেষ্টা করতে পারে।
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteGate {
+    Open,
+    Closing,
+    ClosedLocked,
+}
+
 type ChildCache = (
     (usize, usize, u64, u64),
     HashMap<(FolderId, String), Resolved>,
@@ -116,6 +130,12 @@ pub struct MountBackend<T: ChannelTransport> {
     /// যাতে upload worker তখনই ওঠে। না থাকলে job টা
     /// পরের মিনিটের tick পর্যন্ত বসে থাকত।
     on_flush_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    write_gate: Mutex<WriteGate>,
+    /// flush_dirty_staged একটার পর একটা: সমান্তরাল
+    /// দুই caller (timeout বনাম tray lock/quit) একসাথে
+    /// ঢুকলে একজনের ব্যর্থতা অন্যজনের সফল Closing
+    /// gate আবার খুলে দিতে পারত।
+    flush_dirty_serial: Mutex<()>,
 }
 
 /// Staged file এর আসল mtime (unix second), জানা না গেলে 0।
@@ -198,6 +218,8 @@ impl<T: ChannelTransport> MountBackend<T> {
             next_ino: AtomicU64::new(ROOT_INO + 1),
             child_cache: Mutex::new(None),
             on_flush_enqueued: None,
+            write_gate: Mutex::new(WriteGate::Open),
+            flush_dirty_serial: Mutex::new(()),
         }
     }
 
@@ -284,10 +306,99 @@ impl<T: ChannelTransport> MountBackend<T> {
         }
     }
 
-    /// সব staged plaintext ফেলে দেওয়া (lock/quit)। সম্পাদনা
-    /// queue তে না গিয়ে থাকলে সেটা হারাবে, কিন্তু lock এর
-    /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ।
+    /// Lock/quit এর আগে সব dirty staged সম্পাদনা upload
+    /// queue তে তোলা। Flush মানে content encrypt হয়ে
+    /// pending spool এ যায় আর queue হিসাব থাকে, তাই
+    /// এরপর clear_staged plaintext মুছলেও সম্পাদনা হারায়
+    /// না, পরের unlock/start এ upload এগোয়। Engine
+    /// unlocked থাকা অবস্থায়ই ডাকতে হবে। একটা ব্যর্থ
+    /// হলে বাকিগুলোও চেষ্টা হয়, প্রথম error ফেরে, ব্যর্থ
+    /// staged dirty ই থেকে যায় যাতে caller lock/quit
+    /// থামিয়ে ব্যবহারকারীকে জানাতে পারে, নীরবে ফেলা নয়।
+    /// Mount লেখার gate যাচাই। Closing এ ReadOnly,
+    /// ClosedLocked এ engine আবার unlocked হলে gate
+    /// খুলে লেখা চলবে।
+    fn ensure_write_open(&self) -> Result<(), VfsError> {
+        let mut gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        match *gate {
+            WriteGate::Open => Ok(()),
+            WriteGate::Closing => Err(VfsError::ReadOnly),
+            WriteGate::ClosedLocked => {
+                if Self::lock_engine(&self.engine).is_unlocked() {
+                    *gate = WriteGate::Open;
+                    Ok(())
+                } else {
+                    Err(VfsError::ReadOnly)
+                }
+            }
+        }
+    }
+
+    pub fn flush_dirty_staged(&self) -> std::io::Result<usize> {
+        let _serial = self
+            .flush_dirty_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // আগে gate বন্ধ: flush চলার সময় বা শেষ হওয়ার
+        // পর lock এর আগে নতুন write ঢুকে dirty হতে
+        // পারবে না।
+        *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::Closing;
+        if !Self::lock_engine(&self.engine).is_unlocked() {
+            // ইতিমধ্যে locked (remote revoke ইত্যাদি):
+            // flush অসম্ভব, DMK নেই। Quit/lock আটকে
+            // রাখা নয়, clear_staged ই পথ।
+            *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::ClosedLocked;
+            return Ok(0);
+        }
+        let keys: Vec<String> = self
+            .staged_lock()
+            .iter()
+            .filter(|(_, staged)| staged.dirty)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut flushed = 0usize;
+        let mut first_error: Option<std::io::Error> = None;
+        for key in keys {
+            // Key টাই staged_key রূপ, flush ওই key দিয়েই
+            // staged খোঁজে, আসল নামের case লাগে না।
+            match DriveBackend::flush(self, &key) {
+                Ok(()) => flushed += 1,
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::other(format!(
+                            "staged সম্পাদনা queue তে তোলা যায়নি ({key}): {e:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(e) => {
+                // Lock/quit থামবে, gate আবার খোলা যাতে
+                // ব্যবহারকারী ঠিক করে আবার চেষ্টা করতে
+                // পারে। মাঝে lock হয়ে গিয়ে থাকলে বন্ধই।
+                let reopened = if Self::lock_engine(&self.engine).is_unlocked() {
+                    WriteGate::Open
+                } else {
+                    WriteGate::ClosedLocked
+                };
+                *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = reopened;
+                Err(e)
+            }
+            // সফল হলে Closing ই থাকে: caller lock/quit
+            // শেষ করে clear_staged ডাকবে, তখন
+            // ClosedLocked হবে।
+            None => Ok(flushed),
+        }
+    }
+
+    /// সব staged plaintext ফেলে দেওয়া (lock/quit)। তার
+    /// আগে flush_dirty_staged ডাকা caller এর কাজ, নইলে
+    /// queue তে না যাওয়া সম্পাদনা হারাবে। তবু lock এর
+    /// পর plaintext disk এ পড়ে থাকা তার চেয়ে খারাপ বলে
+    /// এখানে মোছা থামে না।
     pub fn clear_staged(&mut self) -> std::io::Result<()> {
+        *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = WriteGate::ClosedLocked;
         // ব্যর্থতা ফেরত যায়: lock এর পর plaintext পড়ে
         // থাকলে caller user কে জানাবে, নীরব সফল নয়।
         // সবগুলো মোছার চেষ্টা হয়, প্রথম error টা থাকে।
@@ -745,6 +856,7 @@ impl<T: ChannelTransport> MountBackend<T> {
         constrained: bool,
     ) -> Result<u32, VfsError> {
         self.ensure_ready()?;
+        self.ensure_write_open()?;
         self.prune_queued();
         self.stage(path)?;
         // Guard ধরে লেখা: ensure_ready র পর lock হয়ে গেলে
@@ -1190,6 +1302,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.ensure_ready()?;
+        self.ensure_write_open()?;
         self.prune_queued();
         let (parent, name) = parent_and_name(path)?;
         validate_name(&name).map_err(|_| VfsError::InvalidName)?;
@@ -1254,6 +1367,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
         self.ensure_ready()?;
+        self.ensure_write_open()?;
         self.prune_queued();
         if components(path).is_empty() {
             return Err(VfsError::InvalidName);
@@ -1345,6 +1459,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
         self.ensure_ready()?;
+        self.ensure_write_open()?;
         self.prune_queued();
         let (to_parent, to_name) = parent_and_name(to)?;
         validate_name(&to_name).map_err(|_| VfsError::InvalidName)?;
@@ -1693,6 +1808,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
         self.ensure_ready()?;
+        self.ensure_write_open()?;
         self.prune_queued();
         self.stage(path)?;
         let _engine = Self::lock_ready_engine(&self.engine)?;
@@ -2853,6 +2969,46 @@ mod tests {
         assert_eq!(backend.state(), AppState::Locked);
         let resp = handle(&mut backend, &Request::Lookup { path: "/".into() });
         assert_eq!(resp, Response::Error(VfsError::ReadOnly));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_dirty_staged_survives_clear_staged() {
+        // Lock/quit পথ: dirty সম্পাদনা flush হয়ে queue
+        // তে উঠবে, তারপর clear_staged plaintext মুছলেও
+        // upload queue থেকে file ফিরবে। আগে flush ছাড়া
+        // clear মানেই সম্পাদনা হারানো ছিল।
+        let dir = std::env::temp_dir().join(format!("td-mount-flush-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let mut backend = MountBackend::new(engine.clone(), dir.join("staging"));
+        backend.create("/edit.txt", false).unwrap();
+        backend.write("/edit.txt", 0, b"unsaved edit").unwrap();
+        // Handle বন্ধের flush হয়নি, সরাসরি lock/quit পথ।
+        assert_eq!(backend.flush_dirty_staged().unwrap(), 1);
+        // Flush আর lock এর মাঝে নতুন write ঢুকবে না।
+        assert!(backend.write("/edit.txt", 0, b"late").is_err());
+        backend.clear_staged().unwrap();
+        // Staged plaintext গেছে, কিন্তু queue তে কাজ আছে।
+        assert!(engine.lock().unwrap().queue.has_unfinished_work());
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert_eq!(backend.read("/edit.txt", 0, 100).unwrap(), b"unsaved edit");
+        // Unlock অবস্থায় gate আবার খোলে, লেখা চলে।
+        backend.write("/edit.txt", 0, b"second edit!").unwrap();
+        // Locked অবস্থায় flush চেষ্টা আটকায় না, quit পথ
+        // এগোতে পারে।
+        engine.lock().unwrap().lock();
+        assert_eq!(backend.flush_dirty_staged().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

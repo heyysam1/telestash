@@ -9,7 +9,8 @@
 //! উপরের স্তরের কাজ, adapter শুধু encrypted bytes ওঠানামা করে।
 //! আসল filename বা path এখানে আসে না, document এর নাম opaque।
 //!
-//! api_id/api_hash code এ বসানো নেই, config থেকে আসে। Public
+//! api_id/api_hash এই adapter এর বাইরে থেকে আসে: release
+//! build এ compile-time secret, নয়তো runtime config। Public
 //! repository তে কোনো আসল credential যাবে না। Session file
 //! SqliteSession এ থাকে; Windows এ app পরিষ্কারভাবে বন্ধ হলে
 //! session.sqlite (+WAL) DPAPI দিয়ে মোড়ানো থাকে, খোলার সময়

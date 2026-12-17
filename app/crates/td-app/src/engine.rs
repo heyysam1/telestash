@@ -31,7 +31,7 @@ use td_core::index::{
     make_snapshot_with_checkpoint, names_collide, open_journal_batch, parse_caption, read_snapshot,
     rebuild_from_captions, seal_journal_batch, validate_name, DeviceId, DriveId, DriveIndex,
     FileEntry, FileId, FolderEntry, FolderId, JournalEnvelope, JournalRecord, PartCaption,
-    ScannedCaption, Snapshot, MAX_SNAPSHOT_SCAN_BYTES, ROOT_FOLDER_ID,
+    ScannedCaption, Snapshot, MAX_SNAPSHOT_SCAN_BYTES, MAX_SNAPSHOT_VERSION, ROOT_FOLDER_ID,
 };
 use td_core::parts::{split_and_encrypt_streaming, PartMeta, PartSinkEvent, DEFAULT_PART_SIZE};
 use td_core::queue::UploadQueue;
@@ -6864,6 +6864,32 @@ impl<T: ChannelTransport> Engine<T> {
             valid_snapshots.iter().map(|(_, snap)| snap).collect();
         let snapshot = choose_latest_valid_snapshot_from_refs(&valid_snapshot_refs).cloned();
         let snapshot_present = snapshot.is_some();
+        // Downgrade সুরক্ষা: channel এ এই build এর চেয়ে
+        // নতুন format এর snapshot থাকলে সেটা নতুন app
+        // এর লেখা। ওটা পড়তে না পেরে পুরনো অবস্থা থেকে
+        // লিখলে নতুন device/version হিসাব নষ্ট হতো, আর
+        // journal prune হয়ে থাকলে হিসাব ফিরতও না। তাই
+        // বাছাই করা snapshot এর চেয়ে নতুন sequence এর
+        // অচেনা-format snapshot থাকলে লেখা/অনুমতি বন্ধ,
+        // update চাওয়া হয়। Header peek যাচাই করা নয়,
+        // ভুয়া snapshot এ লেখা বন্ধ হওয়া fail-closed
+        // দিকেই ভুল।
+        let chosen_sequence = snapshot
+            .as_ref()
+            .map(|snap| snap.meta.sequence)
+            .unwrap_or(0)
+            .max(self.known_snapshot_sequence);
+        let newer_format_snapshot = snapshot_messages.iter().any(|m| {
+            m.document.as_deref().is_some_and(|blob| {
+                td_core::index::snapshot_header_peek(blob).is_some_and(
+                    |(version, peek_drive_id, sequence)| {
+                        version > MAX_SNAPSHOT_VERSION
+                            && drive_id.is_some_and(|id| id == peek_drive_id)
+                            && sequence > chosen_sequence
+                    },
+                )
+            })
+        });
         let snapshot_message_id = snapshot.as_ref().and_then(|snap| {
             valid_snapshots
                 .iter()
@@ -6975,7 +7001,14 @@ impl<T: ChannelTransport> Engine<T> {
             || snapshot_descriptor_stale
             || snapshot_rollback
             || snapshot_truncated_unknown
+            || newer_format_snapshot
             || self.known_head_unreadable;
+        if newer_format_snapshot {
+            warnings.push(
+                "এই drive নতুন app version দিয়ে ব্যবহার হয়েছে, পুরনো version দিয়ে লেখা বন্ধ রাখা হয়েছে। App update করুন।"
+                    .into(),
+            );
+        }
         if snapshot_descriptor_stale {
             warnings.push(
                 "snapshot পুরনো vault descriptor এর সময়ের, device সীমা যাচাই না হওয়া পর্যন্ত লেখা বন্ধ রাখা হয়েছে".into(),
@@ -6995,6 +7028,7 @@ impl<T: ChannelTransport> Engine<T> {
             || snapshot_descriptor_stale
             || snapshot_rollback
             || snapshot_truncated_unknown
+            || newer_format_snapshot
             || self.known_head_unreadable
             || backdated_journals > 0;
         let seed = snapshot.as_ref().and_then(|snap| {
@@ -7027,8 +7061,9 @@ impl<T: ChannelTransport> Engine<T> {
             || backdated_journals > 0
             || snapshot_rollback
             || snapshot_truncated_unknown
+            || newer_format_snapshot
             || self.known_head_unreadable;
-        if backdated_journals > 0 {
+        if backdated_journals > 0 || newer_format_snapshot {
             self.index_incomplete = true;
         }
         if checkpoint_undecodable {
@@ -7245,7 +7280,13 @@ impl<T: ChannelTransport> Engine<T> {
                         || missing_journals > 0
                         || (!self.repair_attempted && (journal_gap || scan_truncated)))
             } else {
-                journal_gap
+                // Valid snapshot না থাকলেও repair_blocked
+                // (নতুন format, rollback, নষ্ট checkpoint)
+                // থাকলে repair নয়: নইলে downgrade করা
+                // build journal gap repair দিয়ে নতুন
+                // হিসাবের ওপর snapshot বসিয়ে দিত।
+                !repair_blocked
+                    && journal_gap
                     && missing_blocking_snapshots == 0
                     && missing_journals == 0
                     && corrupted_journals == 0
@@ -14133,6 +14174,90 @@ mod tests {
         assert!(!engine.restrictions_unknown);
         assert!(!engine.index_incomplete);
         assert_eq!(engine.download_file(file_id, 203).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn newer_snapshot_format_blocks_writes_until_update() {
+        // Downgrade: channel এ নতুন format এর snapshot
+        // থাকলে পুরনো build ওটা এড়িয়ে পুরনো অবস্থা
+        // থেকে লিখবে না, লেখা/অনুমতি বন্ধ করে update
+        // চাইবে।
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        let descriptor = engine.descriptor.clone().unwrap();
+        let dmk = engine.dmk.clone().unwrap();
+        let (_meta, mut blob) = make_snapshot_with_checkpoint(
+            &engine.index,
+            descriptor.drive_id,
+            &dmk,
+            engine.snapshot_sequence + 1,
+            engine.snapshot_hash,
+            200,
+            &descriptor.encode(),
+            b"checkpoint",
+        )
+        .unwrap();
+        // Version byte (magic এর পর) নতুন format এর করে
+        // trailer hash মিলিয়ে দেওয়া: header peek এটাই
+        // দেখবে, আসল নতুন build এর snapshot ও এমনই
+        // দেখাত এই build এর চোখে।
+        blob[8] = MAX_SNAPSHOT_VERSION + 1;
+        let body_len = blob.len() - 32;
+        let hash = *blake3::hash(&blob[..body_len]).as_bytes();
+        blob[body_len..].copy_from_slice(&hash);
+        engine
+            .transport()
+            .post_record(channel_id, "snapshot", &blob)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.restrictions_unknown);
+        assert!(engine.index_incomplete);
+        assert!(engine.create_folder(ROOT_FOLDER_ID, "Nope", 201).is_err());
+        assert!(engine
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("update")));
+
+        // Valid snapshot একটাও না থাকলে আর journal gap
+        // থাকলেও repair দিয়ে bypass নয়। সরাসরি load
+        // পথে শুধু নতুন-format snapshot আর gap সহ
+        // journal দেওয়া হয়।
+        let gap_env = JournalEnvelope {
+            sequence: 99,
+            device_id: engine.device_id,
+            timestamp_unix: 202,
+            lamport: 99,
+            record: JournalRecord::FolderCreated {
+                entry: FolderEntry {
+                    id: [42; 16],
+                    parent: Some(ROOT_FOLDER_ID),
+                    name: "Gap".into(),
+                    revision: 1,
+                    trashed: false,
+                    trashed_unix: None,
+                },
+            },
+        };
+        let journal_blob = seal_journal_batch(&dmk, &descriptor.drive_id, &[gap_env]).unwrap();
+        engine
+            .load_index_from_messages(vec![
+                ScannedMessage {
+                    message_id: 900,
+                    date_unix: 202,
+                    caption: format!("{RECORD_CAPTION_PREFIX}snapshot"),
+                    document: Some(blob),
+                },
+                ScannedMessage {
+                    message_id: 901,
+                    date_unix: 202,
+                    caption: format!("{RECORD_CAPTION_PREFIX}journal"),
+                    document: Some(journal_blob),
+                },
+            ])
+            .unwrap();
+        assert!(engine.index_incomplete);
+        assert!(!engine.journal_gap_pending());
+        assert!(engine.accept_journal_gap_and_repair(203).is_err());
     }
 
     #[test]
