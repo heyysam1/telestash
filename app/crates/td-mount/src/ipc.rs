@@ -75,7 +75,8 @@ pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
 // v2: Write request এ constrained (paging) flag।
 // v3: Node এ modified_unix। পুরনো service/app জুটি
 // handshake এই আটকাবে, ভুল বোঝাবুঝি নয়।
-pub const PROTOCOL_VERSION: u16 = 3;
+// v4: Write request এ append flag (atomic append)।
+pub const PROTOCOL_VERSION: u16 = 4;
 /// এক frame এর সর্বোচ্চ মাপ। Read/write টুকরো এর চেয়ে ছোট রাখতে
 /// হবে, বড় file অনেক ডাকে আসবে।
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -112,6 +113,11 @@ pub enum Request {
         /// WinFsp constrained (paging) write: EOF এর বাইরে
         /// file বাড়ানো যাবে না, বাড়তি অংশ কেটে যাবে।
         constrained: bool,
+        /// Append write: offset উপেক্ষা করে backend নিজের
+        /// lock এর ভিতরে তখনকার EOF ধরে লেখে। Service আগে
+        /// lookup করে offset বসালে দুটো সমান্তরাল append
+        /// একই offset এ লিখে একে অন্যকে মুছে দিত।
+        append: bool,
     },
     Create {
         path: String,
@@ -259,11 +265,13 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
             offset,
             data,
             constrained,
+            append,
         } => {
             out.push(5);
             put_str(&mut out, path);
             out.extend_from_slice(&offset.to_le_bytes());
             out.push(*constrained as u8);
+            out.push(*append as u8);
             put_bytes(&mut out, data);
         }
         Request::Create { path, directory } => {
@@ -313,6 +321,7 @@ pub fn decode_request(payload: &[u8]) -> io::Result<Request> {
             path: r.string()?,
             offset: r.u64()?,
             constrained: r.bool()?,
+            append: r.bool()?,
             data: r.bytes()?,
         },
         6 => Request::Create {
@@ -501,13 +510,24 @@ pub trait DriveBackend {
         }
         self.write(path, offset, &data[..len])
     }
+    /// Append write: EOF ধরে লেখা একই ধাপে। Default এ
+    /// lookup+write (একক backend এ ঠিক, সমান্তরাল লেখক
+    /// থাকলে নয়); আসল backend (MountBackend/IPC) নিজের
+    /// lock এর ভিতরে তখনকার মাপ ধরে লেখে।
+    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        let size = self.lookup(path)?.size;
+        self.write(path, size, data)
+    }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError>;
     fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError>;
     fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError>;
     /// লেখা শেষের সংকেত। Default এ কিছু নয়, আসল backend
-    /// এখানে upload queue তে দেবে।
-    fn flush(&mut self, _path: &str) -> Result<(), VfsError> {
+    /// এখানে upload queue তে দেবে। &self: বড় file এর
+    /// hash/encrypt চলার সময় shared lock এ থাকলে
+    /// lookup/readdir/read আটকায় না; একই path এর
+    /// সমান্তরাল flush backend নিজে সারি দেয়।
+    fn flush(&self, _path: &str) -> Result<(), VfsError> {
         Ok(())
     }
     /// App unlock করা আছে কিনা। Folder mount (Mac/Linux) lock
@@ -548,6 +568,11 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .write_constrained(path, offset, data)
     }
+    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_append(path, data)
+    }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -568,7 +593,7 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .truncate(path, size)
     }
-    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+    fn flush(&self, path: &str) -> Result<(), VfsError> {
         self.lock().unwrap_or_else(|e| e.into_inner()).flush(path)
     }
     fn state(&self) -> AppState {
@@ -607,6 +632,11 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::RwLock<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .write_constrained(path, offset, data)
     }
+    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::write(self)
+            .unwrap_or_else(|e| e.into_inner())
+            .write_append(path, data)
+    }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         std::sync::RwLock::write(self)
             .unwrap_or_else(|e| e.into_inner())
@@ -627,8 +657,11 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::RwLock<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .truncate(path, size)
     }
-    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
-        std::sync::RwLock::write(self)
+    fn flush(&self, path: &str) -> Result<(), VfsError> {
+        // Shared lock: hash/encrypt চললেও পড়া এগোয়।
+        // লেখা exclusive lock এর জন্য অপেক্ষা করবে,
+        // staged file মাঝপথে বদলাবে না।
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .flush(path)
     }
@@ -766,6 +799,7 @@ impl<T: Read + Write> IpcClient<T> {
         offset: u64,
         data: &[u8],
         constrained: bool,
+        append: bool,
     ) -> Result<u32, VfsError> {
         // বড় লেখা frame মাপে টুকরো করে, এক ডাকে পুরোটা
         // নয়। Stream lock পুরো লেখা জুড়ে: একই connection
@@ -781,6 +815,7 @@ impl<T: Read + Write> IpcClient<T> {
                     offset: chunk_offset,
                     data: chunk.to_vec(),
                     constrained,
+                    append,
                 },
             )? {
                 // পাঠানোর বেশি লিখেছে বললে সেটা ভুয়া উত্তর,
@@ -880,10 +915,13 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
         }
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        self.write_inner(path, offset, data, false)
+        self.write_inner(path, offset, data, false, false)
     }
     fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        self.write_inner(path, offset, data, true)
+        self.write_inner(path, offset, data, true, false)
+    }
+    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, 0, data, false, true)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.create_inner(path, directory)
@@ -897,7 +935,7 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
         self.truncate_inner(path, size)
     }
-    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+    fn flush(&self, path: &str) -> Result<(), VfsError> {
         self.flush_inner(path)
     }
     fn state(&self) -> AppState {
@@ -921,10 +959,13 @@ impl<T: Read + Write> DriveBackend for std::sync::Arc<IpcClient<T>> {
         (**self).read(path, offset, size)
     }
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        self.write_inner(path, offset, data, false)
+        self.write_inner(path, offset, data, false, false)
     }
     fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        self.write_inner(path, offset, data, true)
+        self.write_inner(path, offset, data, true, false)
+    }
+    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        self.write_inner(path, 0, data, false, true)
     }
     fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.create_inner(path, directory)
@@ -938,7 +979,7 @@ impl<T: Read + Write> DriveBackend for std::sync::Arc<IpcClient<T>> {
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
         self.truncate_inner(path, size)
     }
-    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+    fn flush(&self, path: &str) -> Result<(), VfsError> {
         self.flush_inner(path)
     }
     fn state(&self) -> AppState {
@@ -1037,7 +1078,7 @@ impl DriveBackend for AppOffBackend {
     fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn flush(&mut self, path: &str) -> Result<(), VfsError> {
+    fn flush(&self, path: &str) -> Result<(), VfsError> {
         // Notice file/root বন্ধ করা সফল, আসল file এর flush
         // ব্যর্থই হবে: সফল বললে handle বন্ধের pending-flush
         // জমত না, app ফিরলেও সম্পাদনা queue তে যেত না।
@@ -1094,6 +1135,7 @@ mod tests {
                 offset: 0,
                 data: vec![1, 2, 3],
                 constrained: true,
+                append: true,
             },
             Request::Create {
                 path: "/D".into(),
@@ -1192,7 +1234,7 @@ mod tests {
         // notice file বন্ধ করা ঠিক আছে।
         assert_eq!(off.flush("/note.txt"), Err(VfsError::ReadOnly));
         assert_eq!(off.flush(&format!("/{}", entries[0].name)), Ok(()));
-        let mut locked = AppOffBackend { locked: true };
+        let locked = AppOffBackend { locked: true };
         assert_eq!(locked.flush("/note.txt"), Err(VfsError::ReadOnly));
     }
 
@@ -1368,8 +1410,11 @@ mod tests {
                         offset,
                         data,
                         constrained,
+                        append,
                     } => {
-                        match if *constrained {
+                        match if *append {
+                            backend.write_append(path, data)
+                        } else if *constrained {
                             backend.write_constrained(path, *offset, data)
                         } else {
                             backend.write(path, *offset, data)

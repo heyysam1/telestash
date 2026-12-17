@@ -32,7 +32,9 @@ use crate::ipc::{
     normalize_path, owner_pipe_candidates, pipe_sid_from_name, AppOffBackend, AppState,
     DriveBackend, IpcClient, PIPE_NAME_PREFIX,
 };
-use crate::{wildcard_match, CallerCache, CallerGate, Node, NodeKind, PendingCleanup, VfsError};
+use crate::{
+    wildcard_match, CallerCache, CallerGate, Node, NodeKind, OpenPaths, PendingCleanup, VfsError,
+};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -400,6 +402,9 @@ pub struct WinFs {
     /// Caller যাচাইয়ের হিসাব (F03): প্রতি chunk এ token/SID
     /// যাচাই নয়, (pid, তৈরির সময়) ধরে সিদ্ধান্ত মনে থাকে।
     caller_cache: Mutex<CallerCache>,
+    /// সব খোলা handle এর বর্তমান path: rename এ সবাই
+    /// সরে, replace/মোছায় গন্তব্যের handle detached হয়।
+    open_paths: Mutex<OpenPaths>,
 }
 
 /// Drive এর security descriptor: SYSTEM full, app owner
@@ -473,6 +478,7 @@ impl WinFs {
             owner_persist,
             sd_cache: Mutex::new(None),
             caller_cache: Mutex::new(CallerCache::new()),
+            open_paths: Mutex::new(OpenPaths::new()),
         }
     }
 
@@ -751,8 +757,22 @@ impl WinFs {
             return;
         }
         let mut backend = client.clone();
-        pending.retry_deletes(|path, directory| backend.remove(path, directory).is_ok());
+        let mut removed = Vec::new();
+        pending.retry_deletes(|path, directory| {
+            let ok = backend.remove(path, directory).is_ok();
+            if ok {
+                removed.push(path.to_string());
+            }
+            ok
+        });
         pending.retry_flushes(|path| backend.flush(path).is_ok());
+        drop(pending);
+        if !removed.is_empty() {
+            let mut open = self.open_paths.lock().unwrap_or_else(|e| e.into_inner());
+            for path in &removed {
+                open.detach(path);
+            }
+        }
     }
 
     fn security_descriptor(&self) -> Vec<u8> {
@@ -908,17 +928,23 @@ impl WinFs {
 }
 
 pub struct WinFileContext {
-    /// Rename হলে বদলে যায়, তাই Mutex এ। নইলে একই handle এ
-    /// পরের write পুরনো path এ যেত।
-    path: Mutex<String>,
+    /// WinFs এর OpenPaths registry তে নথিভুক্ত path ধারক:
+    /// rename এ সব খোলা handle একসাথে সরে, replace বা
+    /// মোছায় এই handle detached (None) হয়, তখন কোনো
+    /// ডাকই একই path এর নতুন file এ যাবে না।
+    path: Arc<Mutex<Option<String>>>,
     directory: bool,
     dir_buffer: DirBuffer,
     delete_pending: Mutex<bool>,
 }
 
 impl WinFileContext {
-    fn path(&self) -> String {
-        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    fn path(&self) -> Result<String> {
+        self.path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| fsp_error(VfsError::NotFound))
     }
 }
 
@@ -1031,7 +1057,11 @@ impl FileSystemContext for WinFs {
         fill_info(file_info.as_mut(), &node, false);
         Ok(WinFileContext {
             directory: node.kind == NodeKind::Directory,
-            path: Mutex::new(path),
+            path: self
+                .open_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register(path),
             dir_buffer: DirBuffer::new(),
             delete_pending: Mutex::new(false),
         })
@@ -1059,7 +1089,11 @@ impl FileSystemContext for WinFs {
         fill_info(file_info.as_mut(), &node, false);
         Ok(WinFileContext {
             directory,
-            path: Mutex::new(path),
+            path: self
+                .open_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register(path),
             dir_buffer: DirBuffer::new(),
             delete_pending: Mutex::new(false),
         })
@@ -1082,7 +1116,11 @@ impl FileSystemContext for WinFs {
             // ব্যর্থ হলে পরের ডাকে আবার চেষ্টার জন্য জমা থাকে,
             // cleanup error ফেরত দেওয়ার পথ নেই বলে চুপচাপ
             // হারানো নয়।
-            let path = context.path();
+            // Detached handle (replace/মোছা হয়ে গেছে):
+            // একই path এর নতুন file মোছা নয়।
+            let Ok(path) = context.path() else {
+                return;
+            };
             if self
                 .write_op(|backend| backend.remove(&path, context.directory))
                 .is_err()
@@ -1091,6 +1129,11 @@ impl FileSystemContext for WinFs {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .enqueue_delete(path, context.directory);
+            } else {
+                self.open_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .detach(&path);
             }
         } else if !context.directory {
             // Handle বন্ধ: লেখা শেষ। FlushFileBuffers ডাকা
@@ -1098,7 +1141,9 @@ impl FileSystemContext for WinFs {
             // নইলে copy শেষ দেখালেও file কখনো উঠত না।
             // Dirty না হলে flush no-op। ব্যর্থ হলে পরের
             // ডাকে আবার চেষ্টার জন্য জমা থাকে।
-            let path = context.path();
+            let Ok(path) = context.path() else {
+                return;
+            };
             if self.write_op(|backend| backend.flush(&path)).is_err() {
                 self.pending_cleanup
                     .lock()
@@ -1110,14 +1155,15 @@ impl FileSystemContext for WinFs {
 
     fn flush(&self, context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> Result<()> {
         if let Some(context) = context {
+            let path = context.path()?;
             // লেখা শেষের সংকেত মূল app কে, upload queue তে
             // যাওয়ার এটাই মুহূর্ত।
             if !context.directory {
-                self.write_op(|backend| backend.flush(&context.path()))
+                self.write_op(|backend| backend.flush(&path))
                     .map_err(fsp_error)?;
             }
             let node = self
-                .read_op(|backend| backend.lookup(&context.path()))
+                .read_op(|backend| backend.lookup(&path))
                 .map_err(fsp_error)?;
             fill_info(file_info, &node, false);
         }
@@ -1125,8 +1171,9 @@ impl FileSystemContext for WinFs {
     }
 
     fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> Result<()> {
+        let path = context.path()?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path()))
+            .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -1145,10 +1192,11 @@ impl FileSystemContext for WinFs {
         // allocation_size শুধু জায়গার ইঙ্গিত, ওই মাপে
         // truncate করলে শূন্য byte ভরা file দাঁড়াত (M7)।
         let _ = allocation_size;
-        self.write_op(|backend| backend.truncate(&context.path(), 0))
+        let path = context.path()?;
+        self.write_op(|backend| backend.truncate(&path, 0))
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path()))
+            .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -1169,12 +1217,13 @@ impl FileSystemContext for WinFs {
                 None => true,
                 Some(pattern) => wildcard_match(pattern, name),
             };
+            let path = context.path()?;
             let entries = self
-                .read_op(|backend| backend.readdir(&context.path()))
+                .read_op(|backend| backend.readdir(&path))
                 .map_err(fsp_error)?;
             let lock = context.dir_buffer.acquire(true, None)?;
             // "." আর ".." Explorer আশা করে, root ছাড়া।
-            if context.path() != "/" {
+            if path != "/" {
                 for name in [".", ".."].into_iter().filter(|name| matches(name)) {
                     let mut info = DirInfo::<255>::new();
                     info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -1197,7 +1246,7 @@ impl FileSystemContext for WinFs {
 
     fn rename(
         &self,
-        context: &Self::FileContext,
+        _context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
@@ -1206,7 +1255,13 @@ impl FileSystemContext for WinFs {
         let to = to_path(new_file_name);
         self.write_op(|backend| backend.rename(&from, &to, replace_if_exists))
             .map_err(fsp_error)?;
-        *context.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
+        // শুধু এই handle নয়, একই file/folder এর সব খোলা
+        // handle নতুন path এ; replace এ গন্তব্যের খোলা
+        // handle detached।
+        self.open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rename(&from, &to, replace_if_exists);
         Ok(())
     }
 
@@ -1222,8 +1277,9 @@ impl FileSystemContext for WinFs {
     ) -> Result<()> {
         // Attribute/সময় বদল এখন রাখা হয় না, Explorer এর ডাক
         // ফিরিয়ে না দিয়ে বর্তমান তথ্য জানিয়ে দেওয়া হয়।
+        let path = context.path()?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path()))
+            .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -1235,7 +1291,8 @@ impl FileSystemContext for WinFs {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> Result<()> {
-        if delete_file && context.path() == "/" {
+        let path = context.path()?;
+        if delete_file && path == "/" {
             return Err(fsp_error(VfsError::InvalidName));
         }
         // File হোক folder হোক, delete বসানো বা তোলা দুটোই
@@ -1252,7 +1309,7 @@ impl FileSystemContext for WinFs {
             // জানাতে হবে, cleanup এ চুপচাপ ব্যর্থ নয়।
             if context.directory {
                 let entries = self
-                    .read_op(|backend| backend.readdir(&context.path()))
+                    .read_op(|backend| backend.readdir(&path))
                     .map_err(fsp_error)?;
                 if !entries.is_empty() {
                     return Err(fsp_error(VfsError::DirectoryNotEmpty));
@@ -1279,18 +1336,19 @@ impl FileSystemContext for WinFs {
         // Allocation size বসানো EOF বদলানো নয়: allocation
         // বর্তমান মাপের বেশি হলে file শূন্য দিয়ে বড় হয়ে যাবে
         // না, কম হলেই EOF ওই মাপে নামবে।
+        let path = context.path()?;
         let target = if set_allocation_size {
             let node = self
-                .read_op(|backend| backend.lookup(&context.path()))
+                .read_op(|backend| backend.lookup(&path))
                 .map_err(fsp_error)?;
             new_size.min(node.size)
         } else {
             new_size
         };
-        self.write_op(|backend| backend.truncate(&context.path(), target))
+        self.write_op(|backend| backend.truncate(&path, target))
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path()))
+            .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(())
@@ -1298,8 +1356,9 @@ impl FileSystemContext for WinFs {
 
     fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<u32> {
         let size = buffer.len().min(u32::MAX as usize) as u32;
+        let path = context.path()?;
         let data = self
-            .read_op(|backend| backend.read(&context.path(), offset, size))
+            .read_op(|backend| backend.read(&path, offset, size))
             .map_err(fsp_error)?;
         let n = data.len().min(buffer.len());
         buffer[..n].copy_from_slice(&data[..n]);
@@ -1315,28 +1374,31 @@ impl FileSystemContext for WinFs {
         constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> Result<u32> {
-        let offset = if write_to_eof {
-            let node = self
-                .read_op(|backend| backend.lookup(&context.path()))
-                .map_err(fsp_error)?;
-            node.size
-        } else {
-            offset
-        };
-        // Constrained (paging) write EOF পেরিয়ে file
-        // বাড়াবে না: backend নিজের lock এ তখনকার মাপ ধরে
-        // কেটে লেখে, বাড়তি অংশের জন্য ছোট written ফেরে।
+        let path = context.path()?;
+        // Append (write_to_eof): offset এখানে lookup করে
+        // বসানো নয়, backend নিজের lock এ তখনকার EOF ধরে
+        // লেখে। নইলে দুটো সমান্তরাল append একই offset
+        // পেয়ে একে অন্যকে মুছে দিত। Constrained paging
+        // write এ append নয়: EOF পেরিয়ে বাড়ানো যাবে না,
+        // তখনকার মাপে কাটা backend এরই কাজ।
         let written = self
             .write_op(|backend| {
-                if constrained_io {
-                    backend.write_constrained(&context.path(), offset, buffer)
+                if write_to_eof && !constrained_io {
+                    backend.write_append(&path, buffer)
+                } else if constrained_io {
+                    let offset = if write_to_eof {
+                        backend.lookup(&path)?.size
+                    } else {
+                        offset
+                    };
+                    backend.write_constrained(&path, offset, buffer)
                 } else {
-                    backend.write(&context.path(), offset, buffer)
+                    backend.write(&path, offset, buffer)
                 }
             })
             .map_err(fsp_error)?;
         let node = self
-            .read_op(|backend| backend.lookup(&context.path()))
+            .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
         fill_info(file_info, &node, false);
         Ok(written)

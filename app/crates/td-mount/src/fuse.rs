@@ -369,7 +369,10 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 entry.detached_name.is_some() && entry.opens == 0 && entry.lookups == 0
             });
             if done {
-                paths.remove(&ino).map(|entry| entry.path)
+                // Entry এখনই সরানো নয়: remove ব্যর্থ হলে
+                // (lock/restriction/network) retry এর হিসাব
+                // হারিয়ে detached file orphan হয়ে থাকত।
+                paths.get(&ino).map(|entry| entry.path.clone())
             } else {
                 // সাধারণ entry: দুটোই শূন্য হলে map থেকে সরবে।
                 if paths
@@ -382,7 +385,25 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             }
         };
         if let Some(path) = path {
-            let _ = self.with(|b| b.remove(&path, false));
+            match self.with(|b| b.remove(&path, false)) {
+                // আগেই গেছে মানেও কাজ শেষ।
+                Ok(()) | Err(VfsError::NotFound) => {
+                    let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+                    // মাঝে আবার খোলা হয়ে থাকলে (একই ino
+                    // নতুন lookup) entry সরানো নয়।
+                    if paths.get(&ino).is_some_and(|entry| {
+                        entry.detached_name.is_some()
+                            && entry.opens == 0
+                            && entry.lookups == 0
+                            && entry.path == path
+                    }) {
+                        paths.remove(&ino);
+                    }
+                }
+                // ব্যর্থ: entry থাকে, পরের sweep/release/
+                // forget এ আবার চেষ্টা হবে।
+                Err(_) => {}
+            }
         }
     }
 
@@ -713,7 +734,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             return Ok(());
         }
         let path = self.path_of(ino)?;
-        self.with(|b| b.flush(&path))
+        self.with_read(|b| b.flush(&path))
     }
 }
 
@@ -1092,7 +1113,8 @@ mod backend_tests {
         files: HashMap<String, Vec<u8>>,
         dirs: Vec<String>,
         locked: bool,
-        flushed: Vec<String>,
+        fail_remove: bool,
+        flushed: Mutex<Vec<String>>,
         inos: Mutex<HashMap<String, u64>>,
         next_ino: AtomicU64,
     }
@@ -1170,6 +1192,9 @@ mod backend_tests {
             self.node(path)
         }
         fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+            if self.fail_remove {
+                return Err(VfsError::Io);
+            }
             if directory {
                 self.dirs.retain(|d| d != path);
                 Ok(())
@@ -1197,8 +1222,8 @@ mod backend_tests {
             buf.resize(size as usize, 0);
             Ok(())
         }
-        fn flush(&mut self, path: &str) -> Result<(), VfsError> {
-            self.flushed.push(path.to_string());
+        fn flush(&self, path: &str) -> Result<(), VfsError> {
+            self.flushed.lock().unwrap().push(path.to_string());
             Ok(())
         }
         fn state(&self) -> AppState {
@@ -1219,7 +1244,7 @@ mod backend_tests {
         assert_eq!(fs.read_ino(file.ino, 6, 3).unwrap(), b"mac");
         fs.flush_ino(file.ino).unwrap();
         assert_eq!(
-            backend.lock().unwrap().flushed,
+            *backend.lock().unwrap().flushed.lock().unwrap(),
             vec!["/note.txt".to_string()]
         );
         fs.rename_ino(ROOT_INO, "note.txt", ROOT_INO, "renamed.txt", true)
@@ -1273,7 +1298,7 @@ mod backend_tests {
         assert_eq!(fs.read_ino(file.ino, 0, 5).unwrap(), b"HELLO");
         // Detached flush upload করে না।
         fs.flush_ino(file.ino).unwrap();
-        assert!(backend.lock().unwrap().flushed.is_empty());
+        assert!(backend.lock().unwrap().flushed.lock().unwrap().is_empty());
         // একই নামে নতুন file বানানো যাবে।
         let again = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
         fs.write_ino(again.ino, 0, b"new").unwrap();
@@ -1284,6 +1309,31 @@ mod backend_tests {
         fs.forget_ino(file.ino, 1);
         assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
         assert_eq!(fs.read_ino(again.ino, 0, 3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn detached_cleanup_failure_keeps_retry_record() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend.clone());
+        let file = fs.create_ino(ROOT_INO, "note.txt", false).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
+        // শেষ handle বন্ধের সময় remove ব্যর্থ: backing ও
+        // retry হিসাব দুটোই থাকে, orphan হয় না।
+        backend.lock().unwrap().fail_remove = true;
+        fs.release_ino(file.ino);
+        fs.forget_ino(file.ino, 1);
+        assert!(backend
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .any(|path| path.contains(DETACHED_PREFIX)));
+        // পরের sweep এ আবার চেষ্টা হয়ে backing মুছে যায়।
+        backend.lock().unwrap().fail_remove = false;
+        assert_eq!(fs.lookup_ino(ROOT_INO, "note.txt"), Err(VfsError::NotFound));
+        assert!(backend.lock().unwrap().files.is_empty());
+        assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
     }
 
     #[test]

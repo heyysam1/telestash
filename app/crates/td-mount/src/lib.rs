@@ -247,6 +247,132 @@ impl PendingCleanup {
     }
 }
 
+/// খোলা handle গুলোর বর্তমান path এর হিসাব (Windows):
+/// প্রতিটা handle নিজের path ধরে রাখলে rename শুধু ডাক
+/// দেওয়া handle এরটাই বদলাত, একই file এর অন্য খোলা
+/// handle পুরনো path এ পড়া/লেখা চালিয়ে যেত (সেখানে
+/// নতুন file বসলে সেটাই নষ্ট হতো)। Registry সব খোলা
+/// handle কে একসাথে সরায়; replace এ গন্তব্যের খোলা
+/// handle detached হয় (None), নতুন file এ কাজ করবে না।
+/// Path তুলনা case-insensitive (Windows নিয়ম), folder
+/// rename এ ভিতরের খোলা handle ও prefix ধরে সরে।
+#[derive(Default)]
+pub struct OpenPaths {
+    entries: Vec<std::sync::Weak<std::sync::Mutex<Option<String>>>>,
+}
+
+/// নামের একটা অংশের folding, backend এর name_key
+/// (td-core index.rs) এর হুবহু একই নিয়ম: NFC, ß/ẞ থেকে
+/// ss, uppercase হয়ে lowercase, আবার NFC। আলাদা নিয়ম
+/// হলে backend যেই নামদুটোকে একই ধরে (K/K, ß/SS,
+/// NFC/NFD), registry সেগুলোকে আলাদা ভেবে handle সরাত
+/// না, পুরনো path এ আটকে থাকত।
+fn fold_component(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let folded: String = name
+        .nfc()
+        .collect::<String>()
+        .chars()
+        .flat_map(|c| match c {
+            '\u{fb00}'..='\u{fb06}' => vec![c],
+            'ß' | 'ẞ' => vec!['s', 's'],
+            _ => c.to_uppercase().collect(),
+        })
+        .collect::<String>()
+        .to_lowercase();
+    folded.nfc().collect()
+}
+
+fn path_components(path: &str) -> Vec<&str> {
+    path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+/// Path টা root এর সমান বা তার ভিতরে কিনা, অংশ ধরে
+/// folding মিলিয়ে। Byte prefix দিয়ে নয়: folding এ
+/// byte দৈর্ঘ্য বদলায় (K তিন byte, k এক byte), মূল
+/// path ওই দৈর্ঘ্যে কাটলে char boundary ভেঙে panic হতো।
+fn path_at_or_under(path: &str, root: &str) -> bool {
+    let path = path_components(path);
+    let root = path_components(root);
+    path.len() >= root.len()
+        && path
+            .iter()
+            .zip(root.iter())
+            .all(|(a, b)| fold_component(a) == fold_component(b))
+}
+
+impl OpenPaths {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// নতুন খোলা handle নথিভুক্ত করা। ফেরত Arc টাই
+    /// handle এর path ধারক; handle বন্ধ হলে Weak মরে
+    /// যায়, পরের rename এ হিসাব থেকে সরে।
+    pub fn register(&mut self, path: String) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+        self.entries.retain(|entry| entry.strong_count() > 0);
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(path)));
+        self.entries.push(std::sync::Arc::downgrade(&shared));
+        shared
+    }
+
+    /// Rename সফল হওয়ার পর সব খোলা handle হালনাগাদ:
+    /// উৎসের (ও folder হলে ভিতরের) handle নতুন path এ,
+    /// replace হলে গন্তব্যের পুরনো handle detached।
+    pub fn rename(&mut self, from: &str, to: &str, replace: bool) {
+        // শুধু রূপ বদল (case/folding একই): handle এর path
+        // ইতিমধ্যেই একই file কে নির্দেশ করে, সরানোর নেই।
+        if path_at_or_under(from, to) && path_at_or_under(to, from) {
+            return;
+        }
+        let from_depth = path_components(from).len();
+        if from_depth == 0 {
+            return;
+        }
+        self.entries.retain(|entry| entry.strong_count() > 0);
+        for entry in &self.entries {
+            let Some(shared) = entry.upgrade() else {
+                continue;
+            };
+            let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(path) = slot.clone() else {
+                continue;
+            };
+            if replace && path_at_or_under(&path, to) {
+                *slot = None;
+            } else if path_at_or_under(&path, from) {
+                // অংশ গুনে suffix: মূল path byte দৈর্ঘ্যে
+                // কাটা নয় (folding এ দৈর্ঘ্য বদলায়)।
+                let suffix = path_components(&path)[from_depth..].join("/");
+                *slot = Some(if suffix.is_empty() {
+                    to.to_string()
+                } else {
+                    format!("{to}/{suffix}")
+                });
+            }
+        }
+    }
+
+    /// File/folder মুছে গেলে তার খোলা handle detached:
+    /// একই path এ নতুন file বসলে পুরনো handle সেটায়
+    /// পড়া/লেখা করবে না।
+    pub fn detach(&mut self, path: &str) {
+        self.entries.retain(|entry| entry.strong_count() > 0);
+        for entry in &self.entries {
+            let Some(shared) = entry.upgrade() else {
+                continue;
+            };
+            let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_deref()
+                .is_some_and(|current| path_at_or_under(current, path))
+            {
+                *slot = None;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +458,47 @@ mod tests {
         // রাখা যায় যাতে সম্পাদনা না হারায়।
         assert!(!CallerGate::UnknownPid.may_act());
         assert!(CallerGate::UnknownPid.may_enqueue_cleanup());
+    }
+
+    #[test]
+    fn open_paths_rename_moves_all_handles_and_detaches_replaced() {
+        let mut open = OpenPaths::new();
+        let a = open.register("/Docs/a.txt".into());
+        let b = open.register("/docs/A.TXT".into());
+        let dest = open.register("/Docs/b.txt".into());
+        let child = open.register("/Docs/sub/c.txt".into());
+        let other = open.register("/Elsewhere/a.txt".into());
+        // Replace rename: উৎসের দুটো handle ই সরে, গন্তব্যের
+        // খোলা handle detached, অন্য folder এরটা অক্ষত।
+        open.rename("/Docs/a.txt", "/Docs/b.txt", true);
+        assert_eq!(a.lock().unwrap().as_deref(), Some("/Docs/b.txt"));
+        assert_eq!(b.lock().unwrap().as_deref(), Some("/Docs/b.txt"));
+        assert_eq!(dest.lock().unwrap().as_deref(), None);
+        assert_eq!(other.lock().unwrap().as_deref(), Some("/Elsewhere/a.txt"));
+        // Folder rename: ভিতরের খোলা handle prefix ধরে সরে।
+        open.rename("/Docs", "/Papers", false);
+        assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
+        assert_eq!(a.lock().unwrap().as_deref(), Some("/Papers/b.txt"));
+        // মোছা হলে খোলা handle detached।
+        open.detach("/Papers/b.txt");
+        assert_eq!(a.lock().unwrap().as_deref(), None);
+        assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
+        // Folding এ byte দৈর্ঘ্য বদলানো নাম: K (Kelvin,
+        // ৩ byte) folder K নামে rename হলে ভিতরের handle
+        // panic ছাড়াই সরে, ß/SS রূপেও একই।
+        let kelvin = open.register("/\u{212a}/a.txt".to_string());
+        open.rename("/K", "/Moved", false);
+        assert_eq!(kelvin.lock().unwrap().as_deref(), Some("/Moved/a.txt"));
+        let sharp = open.register("/SS/b.txt".to_string());
+        open.rename("/ß", "/Sharp", false);
+        assert_eq!(sharp.lock().unwrap().as_deref(), Some("/Sharp/b.txt"));
+        // NFD রূপে খোলা handle NFC rename এও সরে।
+        let nfd = open.register("/cafe\u{301}/c.txt".to_string());
+        open.rename("/caf\u{e9}", "/Cafe", false);
+        assert_eq!(nfd.lock().unwrap().as_deref(), Some("/Cafe/c.txt"));
+        // বন্ধ handle হিসাব থেকে সরে, rename এ ভাঙে না।
+        drop(other);
+        open.rename("/Papers", "/Docs", false);
+        assert_eq!(child.lock().unwrap().as_deref(), Some("/Docs/sub/c.txt"));
     }
 }
