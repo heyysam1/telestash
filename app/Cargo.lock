@@ -5520,6 +5520,7 @@ version = "0.1.0"
 dependencies = [
  "fuser",
  "libc",
+ "unicode-normalization",
  "windows-sys 0.59.0",
  "winfsp",
  "winfsp-sys",
@@ -5529,7 +5530,6 @@ dependencies = [
 name = "td-service"
 version = "0.1.0"
 dependencies = [
- "td-core",
  "td-mount",
  "windows-sys 0.59.0",
  "winfsp",
