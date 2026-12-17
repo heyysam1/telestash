@@ -1,27 +1,8 @@
-//! Activity হিসাব, log entry, storage হিসাব।
-//!
-//! নিয়মগুলো এখানে code আকারে:
-//! - প্রতিটা কাজের রেকর্ডে থাকবে কী হয়েছে, কখন, কোন device থেকে,
-//!   কত বড়। Log app এর ভিতরের page নয়, বাইরের app এ খুলবে বলে
-//!   প্রতিটা entry এক লাইনের JSON হিসেবেও লেখা যায়।
-//! - Heatmap: দিন/মাস ধরে upload আর download, রঙের গাঢ়ত্ব ধাপে
-//!   ধাপে, সবচেয়ে ব্যস্ত দিন, device অনুযায়ী ভাগ।
-//! - Storage: মোট কত, এই মাসে কত উঠল/নামল, folder/file সংখ্যা,
-//!   trash এ কত, শেষ sync কখন। Telegram এ সীমা নেই বলে কোনো
-//!   শতাংশ বা ভুয়া সীমা এখানে নেই, শুধু আসল সংখ্যা।
-//!
-//! দিনের সীমানা ব্যবহারকারীর timezone অনুযায়ী, তাই সব হিসাবে
-//! timestamp অনুযায়ী offset দেওয়ার closure লাগে: DST বদল বা
-//! ভ্রমণে একটাই স্থির offset ধরলে পুরনো entry ভুল দিনে পড়ত।
-//! তারিখ বের করা নিজের হিসাবেই, বাইরের date library নয়, যাতে
-//! core হালকা থাকে; আসল local offset app বসিয়ে দেয়।
-
 use std::collections::BTreeMap;
 
 use crate::index::{DeviceId, DriveIndex, FileId};
 
 // ---------------------------------------------------------------------
-// তারিখের হিসাব (unix second থেকে বছর-মাস-দিন)
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,8 +14,6 @@ pub struct Date {
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// Days-from-civil এর উল্টো হিসাব (Howard Hinnant এর algorithm)।
-/// 1970-01-01 থেকে দিন সংখ্যা দিলে তারিখ ফেরে, ঋণাত্মক হলেও।
 fn civil_from_days(days: i64) -> Date {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -49,7 +28,6 @@ fn civil_from_days(days: i64) -> Date {
     Date { year, month, day }
 }
 
-/// Civil-from-days: তারিখ থেকে 1970-01-01 এর দিন সংখ্যা।
 fn days_from_civil(date: Date) -> i64 {
     let y = if date.month <= 2 {
         date.year as i64 - 1
@@ -68,11 +46,8 @@ fn days_from_civil(date: Date) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// কোনো unix timestamp এ স্থানীয় timezone এর UTC থেকে সরে
-/// থাকা সেকেন্ডে। Timestamp অনুযায়ী, স্থির সংখ্যা নয়।
 pub type TzOffset<'a> = &'a dyn Fn(i64) -> i64;
 
-/// Unix second কে স্থানীয় তারিখে ভাঙা।
 pub fn date_of(unix: i64, tz_offset_secs: i64) -> Date {
     civil_from_days(unix.saturating_add(tz_offset_secs).div_euclid(SECS_PER_DAY))
 }
@@ -118,8 +93,6 @@ pub enum LogKind {
     TrashEmpty,
     Conflict,
     DeviceEvent,
-    /// Channel sync সফলভাবে শেষ হওয়ার চিহ্ন। File activity
-    /// নয়; Last sync indicator শুধু এটাই দেখবে।
     Sync,
 }
 
@@ -174,8 +147,6 @@ impl LogKind {
     }
 }
 
-/// একটা কাজের রেকর্ড। নাম থাকলে সেটা শুধু স্থানীয় log এই থাকে,
-/// channel এ নাম কখনো plaintext যায় না।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
     pub at_unix: i64,
@@ -183,8 +154,6 @@ pub struct LogEntry {
     pub kind: LogKind,
     pub file_id: Option<FileId>,
     pub name: Option<String>,
-    /// Upload/download এ কত byte গেছে, অন্য কাজে file এর আকার
-    /// বা 0।
     pub bytes: u64,
     pub success: bool,
 }
@@ -202,9 +171,6 @@ fn json_escape(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // U+2028/U+2029 JSON এ বৈধ হলেও অনেক parser/
-            // viewer এ line break ধরা হয়, এক লাইনের log
-            // ভেঙে যেত। Escape করলে সব জায়গায় নিরাপদ।
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
@@ -215,8 +181,6 @@ fn json_escape(text: &str) -> String {
 }
 
 impl LogEntry {
-    /// বাইরের log file এর জন্য এক লাইনের JSON। Notepad বা JSON
-    /// দেখার app এ খুললেই পড়া যাবে।
     pub fn to_json_line(&self) -> String {
         let file = match &self.file_id {
             Some(id) => format!("\"{}\"", hex(id)),
@@ -239,18 +203,10 @@ impl LogEntry {
     }
 }
 
-/// Log এর পুরো তালিকা byte আকারে রাখা আর ফেরানো, যাতে app বন্ধ
-/// হলেও heatmap এর হিসাব থেকে যায়। Format নিজের, version সহ,
-/// নষ্ট data তে panic নয়, None ফেরে।
-/// Log entry র সর্বোচ্চ সংখ্যা: heatmap/মাসের হিসাবের জন্য
-/// যথেষ্ট, অথচ log.bin সীমাহীন বাড়ে না। প্রতিটা entry
-/// সর্বোচ্চ 52 byte, তাই file এর cap ও এখান থেকে।
 pub const MAX_LOG_ENTRIES: usize = 50_000;
 pub const MAX_LOG_FILE_BYTES: u64 = 5 + MAX_LOG_ENTRIES as u64 * 52;
 
 pub fn encode_log(entries: &[LogEntry]) -> Vec<u8> {
-    // শেষ রক্ষা: caller prune ভুললেও file cap ছাড়াবে না,
-    // নতুন entry গুলোই থাকবে।
     let entries = if entries.len() > MAX_LOG_ENTRIES {
         &entries[entries.len() - MAX_LOG_ENTRIES..]
     } else {
@@ -270,10 +226,6 @@ pub fn encode_log(entries: &[LogEntry]) -> Vec<u8> {
             }
             None => out.push(0),
         }
-        // নাম disk এ plaintext নয় (log.bin lock অবস্থাতেও
-        // থাকে)। file_id থাকে, নাম দরকার হলে index থেকে।
-        // পুরনো format এর নাম decode এ পড়া হয়, পরের save
-        // এই মুছে যায়।
         out.push(0);
         out.extend_from_slice(&e.bytes.to_be_bytes());
         out.push(e.success as u8);
@@ -293,8 +245,6 @@ pub fn decode_log(bytes: &[u8]) -> Option<Vec<LogEntry>> {
         return None;
     }
     let count = u32::from_be_bytes(take(bytes, &mut pos, 4)?.try_into().ok()?) as usize;
-    // প্রতিটা entry অন্তত 36 byte: count দাবি দিয়েই বিশাল
-    // Vec reserve করা যাবে না, আসল byte থাকতে হবে।
     if count > MAX_LOG_ENTRIES || count > bytes.len().saturating_sub(pos) / 36 {
         return None;
     }
@@ -348,7 +298,6 @@ pub fn decode_log(bytes: &[u8]) -> Option<Vec<LogEntry>> {
 }
 
 // ---------------------------------------------------------------------
-// Heatmap আর মাসের হিসাব
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,16 +328,12 @@ impl DayTotal {
 pub struct MonthActivity {
     pub year: i32,
     pub month: u32,
-    /// মাসের প্রতিটা দিন, 1 থেকে শেষ দিন পর্যন্ত, খালি দিনও আছে।
     pub days: Vec<DayTotal>,
     pub uploaded: u64,
     pub downloaded: u64,
-    /// সবচেয়ে ব্যস্ত দিন (filter অনুযায়ী), কিছুই না থাকলে None।
     pub busiest_day: Option<DayTotal>,
 }
 
-/// এক মাসের হিসাব। `device` দিলে শুধু ওই device এর কাজ গুনবে।
-/// শুধু সফল upload/download গোনা হয়, fail হওয়া চেষ্টা নয়।
 pub fn month_activity(
     entries: &[LogEntry],
     year: i32,
@@ -447,18 +392,14 @@ pub fn month_activity(
     }
 }
 
-/// Heatmap এর রঙের ধাপ: 0 মানে কিছু নেই, 1 হালকা, 4 সবচেয়ে গাঢ়।
-/// মাসের সবচেয়ে ব্যস্ত দিনের তুলনায় ধাপ, GitHub এর map এর মতো।
 pub fn heat_level(day_bytes: u64, month_max_bytes: u64) -> u8 {
     if day_bytes == 0 || month_max_bytes == 0 {
         return 0;
     }
-    // চার ভাগে ভাগ: উপরের সীমা ধরেই ধাপ, ব্যস্ততম দিন সবসময় 4।
     let ratio_x4 = (day_bytes as u128 * 4).div_ceil(month_max_bytes as u128);
     ratio_x4.clamp(1, 4) as u8
 }
 
-/// একটা নির্দিষ্ট দিনের হিসাব, heatmap এ দিন বেছে নিলে দেখানোর জন্য।
 pub fn day_activity(
     entries: &[LogEntry],
     date: Date,
@@ -491,7 +432,6 @@ pub fn day_activity(
     total
 }
 
-/// Device অনুযায়ী মোট upload/download, device page এর জন্য।
 pub fn totals_by_device(entries: &[LogEntry]) -> BTreeMap<DeviceId, (u64, u64)> {
     let mut totals: BTreeMap<DeviceId, (u64, u64)> = BTreeMap::new();
     for entry in entries {
@@ -508,7 +448,6 @@ pub fn totals_by_device(entries: &[LogEntry]) -> BTreeMap<DeviceId, (u64, u64)> 
     totals
 }
 
-/// এক device এর এই মাসের ওঠানামা, মাসের সীমা যাচাইয়ে লাগে।
 pub fn device_month_bytes(
     entries: &[LogEntry],
     device: &DeviceId,
@@ -528,24 +467,18 @@ pub fn device_month_bytes(
 }
 
 // ---------------------------------------------------------------------
-// Storage হিসাব
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageStats {
-    /// Channel এ মোট কত byte আছে (ciphertext, trash সহ), মূল
-    /// window র বড় সংখ্যাটা এটাই।
     pub total_stored_bytes: u64,
-    /// আসল file গুলোর মোট আকার (plaintext, trash বাদে)।
     pub total_file_bytes: u64,
     pub file_count: usize,
-    /// Root বাদে, trash বাদে।
     pub folder_count: usize,
     pub trash_bytes: u64,
     pub trash_count: usize,
     pub uploaded_this_month: u64,
     pub downloaded_this_month: u64,
-    /// শেষ সফল কাজের সময়, কিছু না থাকলে None।
     pub last_sync_unix: Option<i64>,
 }
 
@@ -592,8 +525,6 @@ pub fn storage_stats(
     );
     stats.uploaded_this_month = month.uploaded;
     stats.downloaded_this_month = month.downloaded;
-    // Upload/download হলেই channel sync হয়েছে বলা যাবে না:
-    // শেষ সফল channel sync এর আলাদা Sync entry ই প্রমাণ।
     stats.last_sync_unix = entries
         .iter()
         .filter(|e| e.success && e.kind == LogKind::Sync)
@@ -636,7 +567,6 @@ mod tests {
                 day: 1
             }
         );
-        // Dhaka তে সন্ধ্যা 7টা UTC মানেই পরের দিন রাত 1টা।
         assert_eq!(
             date_of(ts(2026, 12, 14, 19), DHAKA),
             Date {
@@ -660,9 +590,6 @@ mod tests {
 
     #[test]
     fn month_activity_uses_offset_at_each_timestamp() {
-        // DST শেষ: 2026-11-01 06:00 UTC থেকে offset -4h বদলে
-        // -5h। তার আগের 04:30 UTC স্থানীয় 00:30, অর্থাৎ
-        // নভেম্বরেই; স্থির -5h ধরলে অক্টোবরে পড়ে যেত।
         let transition = ts(2026, 11, 1, 6);
         let offset = move |at: i64| {
             if at < transition {
@@ -686,7 +613,7 @@ mod tests {
             entry(ts(2026, 12, 9, 7), 1, LogKind::Download, 40),
             entry(ts(2026, 12, 14, 6), 1, LogKind::Upload, 100),
             entry(ts(2026, 12, 14, 6), 2, LogKind::Upload, 50),
-            entry(ts(2026, 11, 30, 6), 1, LogKind::Upload, 999), // আগের মাস
+            entry(ts(2026, 11, 30, 6), 1, LogKind::Upload, 999),
             LogEntry {
                 success: false,
                 ..entry(ts(2026, 12, 9, 8), 1, LogKind::Upload, 5000)
@@ -766,7 +693,6 @@ mod tests {
         let line = e.to_json_line();
         assert!(line.contains("\"kind\":\"upload\""));
         assert!(line.contains("\\\"quoted\\\""));
-        // U+2028/U+2029 raw থাকবে না, escape হয়ে এক লাইন থাকবে।
         assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}'));
         assert!(line.contains("\\u2028") && line.contains("\\u2029"));
         assert!(line.contains("\"bytes\":1234"));
@@ -781,7 +707,6 @@ mod tests {
             },
         ];
         let encoded = encode_log(&entries);
-        // নাম disk এ যায় না, বাকি সব ফেরে।
         let mut expected = entries.clone();
         for e in &mut expected {
             e.name = None;
@@ -791,7 +716,6 @@ mod tests {
         assert_eq!(decode_log(&encoded[..encoded.len() - 1]), None);
         assert_eq!(decode_log(&[]), None);
         assert_eq!(decode_log(&[9, 0, 0, 0, 0]), None);
-        // Count দাবি অনুযায়ী আগাম বিশাল allocation নয়।
         assert_eq!(decode_log(&[1, 0xff, 0xff, 0xff, 0xff]), None);
     }
 

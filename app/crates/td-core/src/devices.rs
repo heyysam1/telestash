@@ -1,16 +1,3 @@
-//! Device নিয়ন্ত্রণের নিয়ম।
-//!
-//! একই drive একাধিক device থেকে চলবে। Revoke অবশ্যই
-//! থাকবে, তার সাথে block, সাময়িক pause, শুধু পড়ার mode, device
-//! অনুযায়ী গতি আর মাসের সীমা, নতুন device এলে খবর, অনেকদিন না
-//! চললে session নিজে থেকে বাতিল, নাম বদলানো, কোন folder দেখতে
-//! পারবে তা বেঁধে দেওয়া। Recovery Codes folder default এ কোনো
-//! device এই দেখা যাবে না, আলাদা অনুমতি দিলে তবেই।
-//!
-//! এখানে শুধু সিদ্ধান্ত: কোন device কী করতে পারবে, পারবে না কেন।
-//! Session বাতিল করা, notification পাঠানো এসব td-app করবে এই
-//! সিদ্ধান্ত দেখে।
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::activity::{date_of, device_month_bytes, LogEntry, TzOffset};
@@ -19,12 +6,8 @@ use crate::index::{DeviceId, FolderId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceState {
     Active,
-    /// Session বাতিল, আবার ঢুকতে passphrase লাগবে।
     Revoked,
-    /// স্থায়ী আটক, passphrase দিলেও ঢুকতে পারবে না যতক্ষণ
-    /// block না তোলা হয়।
     Blocked,
-    /// সাময়িক থামানো, access আছে কিন্তু এখন কাজ নয়।
     Paused,
 }
 
@@ -35,16 +18,11 @@ pub struct DeviceRecord {
     pub first_seen_unix: i64,
     pub last_active_unix: i64,
     pub state: DeviceState,
-    /// শুধু পড়া যাবে: দেখা আর নামানো, upload/delete/বদল নয়।
     pub read_only: bool,
     pub upload_limit_bytes_per_sec: Option<u64>,
     pub download_limit_bytes_per_sec: Option<u64>,
-    /// মাসে সর্বোচ্চ কত byte ওঠাতে+নামাতে পারবে।
     pub monthly_limit_bytes: Option<u64>,
-    /// None মানে সব folder (Recovery Codes বাদে, ওটা আলাদা
-    /// অনুমতি)। Some হলে শুধু ওই folder গুলো।
     pub allowed_folders: Option<BTreeSet<FolderId>>,
-    /// Recovery Codes folder দেখার আলাদা অনুমতি, default বন্ধ।
     pub recovery_codes_allowed: bool,
 }
 
@@ -68,11 +46,9 @@ impl DeviceRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceAction {
-    /// File/folder দেখা।
     View,
     Download,
     Upload,
-    /// Delete, rename, move, বদলানো।
     Modify,
 }
 
@@ -85,8 +61,6 @@ pub enum DenyReason {
     ReadOnly,
     FolderNotAllowed,
     RecoveryCodesHidden,
-    /// মালিকের কাজ (recovery code, passphrase) সীমাবদ্ধ
-    /// device করতে পারবে না।
     OwnerOnly,
     MonthlyLimitReached,
 }
@@ -106,11 +80,7 @@ impl Decision {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceRegistry {
     pub devices: BTreeMap<DeviceId, DeviceRecord>,
-    /// Recovery Codes folder এর পরিচয়, চেনা থাকলে।
     pub recovery_folder_id: Option<FolderId>,
-    /// সরিয়ে দেওয়া device এর চিহ্ন। এটা না থাকলে সরানো device
-    /// আবার এলে নতুন device বলে ঢুকে যেত। Passphrase দিয়ে
-    /// আবার যোগ দিলে চিহ্ন সরে।
     pub removed: BTreeSet<DeviceId>,
 }
 
@@ -139,13 +109,6 @@ impl DeviceRegistry {
         Self::default()
     }
 
-    /// Device যুক্ত হওয়া। নতুন হলে true ফেরে, তখন অন্য device
-    /// গুলোতে খবর পাঠাতে হবে। আগে থেকে থাকলে শেষ সক্রিয় সময়
-    /// হালনাগাদ হয়। Blocked device আবার এলে state বদলায় না।
-    /// সরানো device এর চিহ্ন তোলা, শুধু passphrase দিয়ে আবার
-    /// যোগ দেওয়ার প্রমাণ থাকলেই caller ডাকবে। সাধারণ
-    /// register চিহ্ন মোছে না, নইলে সরানো device নিজে এলেই
-    /// নতুন বলে ঢুকে যেত।
     pub fn allow_rejoin(&mut self, id: &DeviceId) {
         self.removed.remove(id);
     }
@@ -167,7 +130,6 @@ impl DeviceRegistry {
         }
     }
 
-    /// Device সরিয়ে দেওয়া, চিহ্ন সহ।
     pub fn remove(&mut self, id: &DeviceId) -> bool {
         self.removed.insert(*id);
         self.devices.remove(id).is_some()
@@ -189,9 +151,6 @@ impl DeviceRegistry {
         }
     }
 
-    /// Revoke: session বাতিল। আবার ঢুকতে passphrase লাগবে, তখন
-    /// `reactivate` দিয়ে Active হবে। Blocked device revoke করা
-    /// যাবে না, ওটা আরও কড়া অবস্থা।
     pub fn revoke(&mut self, id: &DeviceId) -> bool {
         match self.devices.get_mut(id) {
             Some(device) if device.state != DeviceState::Blocked => {
@@ -215,8 +174,6 @@ impl DeviceRegistry {
     pub fn unblock(&mut self, id: &DeviceId) -> bool {
         match self.devices.get_mut(id) {
             Some(device) if device.state == DeviceState::Blocked => {
-                // Block তোলার পরও সরাসরি ঢোকা নয়, passphrase দিয়ে
-                // আবার সক্রিয় হতে হবে।
                 device.state = DeviceState::Revoked;
                 true
             }
@@ -244,8 +201,6 @@ impl DeviceRegistry {
         }
     }
 
-    /// Passphrase দিয়ে আবার ঢোকার পর সক্রিয় করা। Blocked হলে
-    /// হবে না, আগে block তুলতে হবে।
     pub fn reactivate(&mut self, id: &DeviceId, now_unix: i64) -> bool {
         match self.devices.get_mut(id) {
             Some(device) if device.state == DeviceState::Revoked => {
@@ -257,8 +212,6 @@ impl DeviceRegistry {
         }
     }
 
-    /// অনেকদিন সক্রিয় না থাকা device এর session নিজে থেকে বাতিল।
-    /// যাদের বাতিল হলো তাদের তালিকা ফেরে, খবর দেওয়ার জন্য।
     pub fn expire_idle(&mut self, now_unix: i64, max_idle_secs: i64) -> Vec<DeviceId> {
         let mut expired = Vec::new();
         for device in self.devices.values_mut() {
@@ -273,14 +226,10 @@ impl DeviceRegistry {
         expired
     }
 
-    /// Folder টা এই device দেখতে পারবে কিনা। Recovery Codes
-    /// folder আলাদা অনুমতি ছাড়া কেউই দেখবে না, allowed তালিকায়
-    /// থাকলেও নয়।
     pub fn can_see_folder(&self, id: &DeviceId, folder: &FolderId) -> Decision {
         let Some(device) = self.devices.get(id) else {
             return Decision::Deny(DenyReason::UnknownDevice);
         };
-        // Revoked/blocked/paused device folder এর নামও দেখবে না।
         match device.state {
             DeviceState::Revoked => return Decision::Deny(DenyReason::Revoked),
             DeviceState::Blocked => return Decision::Deny(DenyReason::Blocked),
@@ -298,9 +247,6 @@ impl DeviceRegistry {
         Decision::Allow
     }
 
-    /// মূল সিদ্ধান্ত: এই device এই কাজটা এখন করতে পারবে কিনা।
-    /// `folder` থাকলে folder এর অনুমতিও যাচাই হয়। মাসের সীমা
-    /// upload/download এর ক্ষেত্রে log থেকে হিসাব করে দেখা হয়।
     pub fn authorize(
         &self,
         id: &DeviceId,
@@ -313,10 +259,6 @@ impl DeviceRegistry {
         self.authorize_transfer(id, action, folder, entries, now_unix, tz_offset, 0)
     }
 
-    /// Transfer এর মাপসহ সিদ্ধান্ত: মাসের সীমা শুধু আগের
-    /// হিসাব নয়, এই transfer যোগ করলেই সীমা পেরোলে বাতিল।
-    /// নইলে সীমার ঠিক নিচে থেকে একটা বিশাল file পুরোটা
-    /// উঠে/নেমে সীমা অর্থহীন হয়ে যেত।
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_transfer(
         &self,
@@ -361,12 +303,6 @@ impl DeviceRegistry {
         Decision::Allow
     }
 
-    /// মালিকের কাজের অনুমতি: recovery code যোগ, passphrase
-    /// বদল/reset। Folder সীমাবদ্ধ বা read-only device এগুলো
-    /// করতে পারবে না, নইলে সীমাবদ্ধ device নিজের recovery
-    /// code বানিয়ে পুরো drive এর মালিক হয়ে যেত, বা
-    /// passphrase বদলে মালিককেই lock করে দিত। শুধু
-    /// অনিয়ন্ত্রিত (সব folder, read-only নয়) সক্রিয় device।
     pub fn authorize_owner(&self, id: &DeviceId) -> Decision {
         let Some(device) = self.devices.get(id) else {
             return Decision::Deny(DenyReason::UnknownDevice);
@@ -383,7 +319,6 @@ impl DeviceRegistry {
         Decision::Allow
     }
 
-    /// গতির সীমা (byte/second), না থাকলে None মানে সীমা নেই।
     pub fn speed_limit(&self, id: &DeviceId, upload: bool) -> Option<u64> {
         self.devices.get(id).and_then(|device| {
             if upload {
@@ -400,7 +335,7 @@ mod tests {
     use super::*;
     use crate::activity::LogKind;
 
-    const NOW: i64 = 1_800_000_000; // 2027-01-15 এর কাছাকাছি
+    const NOW: i64 = 1_800_000_000;
     const DHAKA: i64 = 6 * 3600;
 
     fn registry() -> DeviceRegistry {
@@ -443,7 +378,6 @@ mod tests {
             allow(&registry, 1, DeviceAction::View),
             Decision::Deny(DenyReason::Blocked)
         );
-        // Blocked অবস্থায় passphrase দিয়েও ঢোকা নয়।
         assert!(!registry.reactivate(&[1; 16], NOW));
         assert!(registry.unblock(&[1; 16]));
         assert_eq!(
@@ -487,7 +421,6 @@ mod tests {
             Decision::Deny(DenyReason::RecoveryCodesHidden)
         );
         assert!(registry.can_see_folder(&[1; 16], &normal).is_allowed());
-        // Allowed তালিকায় রাখলেও আলাদা অনুমতি ছাড়া নয়।
         registry.devices.get_mut(&[1; 16]).unwrap().allowed_folders =
             Some([recovery, normal].into_iter().collect());
         assert_eq!(
@@ -500,7 +433,6 @@ mod tests {
             .unwrap()
             .recovery_codes_allowed = true;
         assert!(registry.can_see_folder(&[1; 16], &recovery).is_allowed());
-        // তালিকার বাইরের folder নয়।
         assert_eq!(
             registry.can_see_folder(&[1; 16], &[9; 16]),
             Decision::Deny(DenyReason::FolderNotAllowed)
@@ -511,8 +443,6 @@ mod tests {
     fn owner_actions_need_unrestricted_device() {
         let mut registry = registry();
         assert!(registry.authorize_owner(&[1; 16]).is_allowed());
-        // Folder সীমাবদ্ধ device মালিকের কাজ পারবে না, যদিও
-        // সাধারণ Modify (folder ছাড়া) পেরিয়ে যেত।
         registry.devices.get_mut(&[1; 16]).unwrap().allowed_folders =
             Some([[8; 16]].into_iter().collect());
         assert!(allow(&registry, 1, DeviceAction::Modify).is_allowed());
@@ -520,7 +450,6 @@ mod tests {
             registry.authorize_owner(&[1; 16]),
             Decision::Deny(DenyReason::OwnerOnly)
         );
-        // Read-only ও নয়।
         registry.devices.get_mut(&[2; 16]).unwrap().read_only = true;
         assert_eq!(
             registry.authorize_owner(&[2; 16]),
@@ -556,8 +485,6 @@ mod tests {
             }),
             Decision::Deny(DenyReason::MonthlyLimitReached)
         );
-        // আসন্ন transfer এর মাপও হিসাব: 1000 সীমায় 1001
-        // byte এর একটা transfer আগের হিসাব শূন্য হলেও নয়।
         assert_eq!(
             registry.authorize_transfer(
                 &[2; 16],
@@ -581,7 +508,6 @@ mod tests {
                 1000
             )
             .is_allowed());
-        // দেখা তখনো যাবে, সীমা শুধু ওঠানামায়।
         assert!(registry
             .authorize(&[2; 16], DeviceAction::View, None, &entries, NOW, &|_| {
                 DHAKA
@@ -593,14 +519,12 @@ mod tests {
     fn removed_device_does_not_resurrect_on_register() {
         let mut registry = registry();
         assert!(registry.remove(&[2; 16]));
-        // নিজে থেকে এলে নতুন device বলে ঢুকবে না।
         assert!(!registry.register([2; 16], "Phone".into(), NOW + 10));
         assert!(!registry.devices.contains_key(&[2; 16]));
         assert_eq!(
             allow(&registry, 2, DeviceAction::View),
             Decision::Deny(DenyReason::UnknownDevice)
         );
-        // Passphrase দিয়ে ফেরার অনুমতি পেলে তবেই।
         registry.allow_rejoin(&[2; 16]);
         assert!(registry.register([2; 16], "Phone".into(), NOW + 20));
     }

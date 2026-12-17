@@ -1,42 +1,18 @@
-//! বড় file টুকরো করা, checksum যাচাই, জোড়া লাগানো।
-//!
-//! নিয়ম:
-//! - Part এর আকার default 512MiB plaintext, Telegram এর 2GB সীমার
-//!   অনেক নিচে, যাতে একটা part fail করলে কম আবার নামাতে হয় আর
-//!   resume ভালো হয়।
-//! - প্রতিটা part এর BLAKE3 checksum manifest এ থাকে, পুরো file এর
-//!   plaintext BLAKE3 ও থাকে। যাচাই না মিললে file সম্পূর্ণ বলে
-//!   দেখানো হবে না।
-//! - Part এর ভিতরে 1MiB chunk ধরে encryption, তাই মাঝখান থেকে
-//!   range read সম্ভব আর RAM এ পুরো file ওঠে না।
-//!
-//! Part এর byte গঠন: পরপর chunk record, প্রতিটা
-//! `[ciphertext দৈর্ঘ্য u32 big-endian][ciphertext]`।
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use crate::crypto::{ChunkCipher, FileKey, TAG_LEN};
 use crate::error::{Error, Result};
 
-/// Default part আকার: 512MiB plaintext।
 pub const DEFAULT_PART_SIZE: u64 = 512 * 1024 * 1024;
 
-/// একটা file এ সর্বোচ্চ part সংখ্যা। Default part আকারে এটা
-/// 128TiB file, আসল ব্যবহারের অনেক ওপরে। সীমা ছাড়া ভুয়া
-/// manifest/caption part_count দশ লাখ বসিয়ে missing তালিকা
-/// আর manifest হিসাবেই memory ভরতে পারত, অথচ ওই file এর
-/// কোনো part channel এ থাকতেই হতো না।
 pub const MAX_MANIFEST_PARTS: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartMeta {
     pub index: u32,
-    /// Part এর ciphertext byte সংখ্যা (channel এ যা উঠবে)।
     pub ciphertext_len: u64,
-    /// Ciphertext এর BLAKE3 hash, কাঁচা 32 byte।
     pub blake3: [u8; 32],
-    /// এই part এ প্রথম chunk এর নম্বর।
     pub first_chunk: u32,
     pub chunk_count: u32,
 }
@@ -47,16 +23,12 @@ pub struct Manifest {
     pub total_plaintext_len: u64,
     pub part_size: u64,
     pub chunk_size: u32,
-    /// Chunk nonce এর random prefix, decrypt এ লাগে।
     pub nonce_prefix: [u8; 16],
-    /// পুরো plaintext এর BLAKE3।
     pub plaintext_blake3: [u8; 32],
     pub parts: Vec<PartMeta>,
 }
 
 impl Manifest {
-    /// সব part এর hash পরপর মিলিয়ে একটা root hash। শুধু part
-    /// hash গুলোই এতে বাঁধা, manifest এর বাকি field নয়।
     pub fn merkle_root(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         for part in &self.parts {
@@ -65,12 +37,6 @@ impl Manifest {
         *hasher.finalize().as_bytes()
     }
 
-    /// সম্পূর্ণ manifest এর গঠন যাচাই: `split_and_encrypt` যা
-    /// বানাতে পারে শুধু তাই বৈধ। Snapshot/journal/caption থেকে
-    /// পড়া manifest এটা পেরোলেই ব্যবহার হবে, নইলে নষ্ট বা ভুয়া
-    /// হিসাব (chunk_size 0, ফাঁকা part তালিকা, এলোমেলো নম্বর,
-    /// মাপে না মেলা ciphertext_len) পরে গিয়ে panic বা ভুল
-    /// download ঘটাতে পারত।
     pub fn validate(&self) -> Result<()> {
         let bad = |msg: &'static str| Err(Error::Malformed(msg));
         if self.chunk_size == 0 || self.chunk_size > 64 * 1024 * 1024 {
@@ -86,7 +52,6 @@ impl Manifest {
             return bad("manifest has too many parts");
         }
         let chunk = self.chunk_size as u64;
-        // খালি file এও একটা খালি শেষ chunk থাকে।
         let total_chunks: u64 = if self.total_plaintext_len == 0 {
             1
         } else {
@@ -115,10 +80,6 @@ impl Manifest {
             if part_end_chunk > total_chunks {
                 return bad("part chunks exceed file size");
             }
-            // এই part এর plaintext: সব chunk পূর্ণ মাপের, শুধু
-            // file এর একদম শেষ chunk টা ছোট হতে পারে। Chunk ধরে
-            // loop নয়: ভুয়া manifest এ chunk_count বিশাল বসালে
-            // validate নিজেই আটকে যেত (DoS), হিসাবটা অঙ্কেই হয়।
             let full_chunks = if part_end_chunk == total_chunks {
                 part.chunk_count as u64 - 1
             } else {
@@ -140,12 +101,6 @@ impl Manifest {
             if part.ciphertext_len != expected_len {
                 return bad("part ciphertext length does not match manifest");
             }
-            // শেষ part ছাড়া প্রতিটা part part_size পেরিয়েই থামে,
-            // আর এক chunk এর বেশি পেরোতে পারে না।
-            // শেষ part ও part_size + এক chunk এর বেশি নয়:
-            // writer part_size পেরোলেই part বন্ধ করে, তাই
-            // বড় final part মানে ভুয়া geometry, download এ
-            // এক part এই অস্বাভাবিক বড় document নামত।
             if part_plain >= self.part_size.saturating_add(chunk)
                 || (position + 1 < self.parts.len() && part_plain < self.part_size)
             {
@@ -161,8 +116,6 @@ impl Manifest {
 }
 
 fn read_up_to<R: Read>(reader: &mut R, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    // শুরু থেকেই Zeroizing: read error এ আংশিক plaintext
-    // zeroize ছাড়া drop হবে না।
     let mut buf = zeroize::Zeroizing::new(vec![0u8; max]);
     let mut filled = 0;
     while filled < max {
@@ -176,18 +129,11 @@ fn read_up_to<R: Read>(reader: &mut R, max: usize) -> Result<zeroize::Zeroizing<
     Ok(buf)
 }
 
-/// Streaming sink এর ঘটনা: chunk record আসে একটা করে, part
-/// শেষ হলে তার হিসাব। Part পুরোটা RAM এ জমে না।
 pub enum PartSinkEvent<'a> {
     Record { part_index: u32, bytes: &'a [u8] },
     Finished(&'a PartMeta),
 }
 
-/// File পড়ে encrypt করে chunk record ধরে sink এ দেওয়া।
-/// RAM এ একবারে দুইটা chunk (বর্তমান আর পরেরটা, শেষ কিনা
-/// জানতে) থাকে, part যত বড়ই হোক। আসল upload এই পথেই
-/// spool file এ লেখে: আগের পথে 512MiB part পুরোটা RAM এ
-/// উঠত, বড় file মানেই অর্ধ GB RAM।
 pub fn split_and_encrypt_streaming<R: Read>(
     mut reader: R,
     file_id: [u8; 16],
@@ -211,9 +157,6 @@ pub fn split_and_encrypt_streaming<R: Read>(
     let mut part_first_chunk: u32 = 0;
     let mut part_chunks: u32 = 0;
 
-    // এক chunk আগাম পড়ে রাখা, যাতে শেষ chunk কোনটা তা জানা যায়।
-    // খালি file হলেও একটা খালি শেষ chunk থাকবে, যাতে কেটে ফেলা
-    // আর খালি file আলাদা করা যায়।
     let mut current = read_up_to(&mut reader, chunk_size)?;
     loop {
         let next = if current.is_empty() {
@@ -281,8 +224,6 @@ pub fn split_and_encrypt_streaming<R: Read>(
     })
 }
 
-/// Part ধরে sink এ দেওয়া রূপ, ছোট file আর test এর জন্য।
-/// Part পুরোটা RAM এ জমে, আসল upload streaming পথ নেবে।
 pub fn split_and_encrypt<R: Read>(
     reader: R,
     file_id: [u8; 16],
@@ -307,8 +248,6 @@ pub fn split_and_encrypt<R: Read>(
     })
 }
 
-/// একটা part এর checksum আর দৈর্ঘ্য manifest এর সাথে মেলানো।
-/// Download এর পর decrypt শুরুর আগেই এটা চালাতে হবে।
 pub fn verify_part(meta: &PartMeta, data: &[u8]) -> Result<()> {
     if data.len() as u64 != meta.ciphertext_len {
         return Err(Error::PartLength {
@@ -323,12 +262,6 @@ pub fn verify_part(meta: &PartMeta, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Part ধরে ধরে decrypt করা, পুরো file RAM এ না তুলে। Download
-/// এর আসল পথ এটা: একটা part নামাও, যাচাই করে লেখো, পরেরটা।
-/// Part ক্রম অনুযায়ী দিতে হবে (0, 1, 2, ...), শেষে `finish`
-/// পুরো file এর hash মেলায়। Error হলে writer এ আংশিক data
-/// থাকতে পারে, তাই আসল কাজে writer হবে অস্থায়ী file, সফল
-/// হলেই atomic rename করে আসল জায়গায় বসবে।
 pub struct PartDecryptor<'a> {
     manifest: &'a Manifest,
     cipher: ChunkCipher,
@@ -356,7 +289,6 @@ impl<'a> PartDecryptor<'a> {
         })
     }
 
-    /// পরের part টা যাচাই করে decrypt করে writer এ লেখা।
     pub fn decrypt_part<W: Write>(&mut self, data: &[u8], writer: &mut W) -> Result<()> {
         let meta = self
             .manifest
@@ -396,11 +328,6 @@ impl<'a> PartDecryptor<'a> {
         Ok(())
     }
 
-    /// Part reader থেকে টুকরো ধরে decrypt, পুরো part RAM এ
-    /// নয়। Chunk এর AEAD tag প্রতিটা টুকরো যাচাই করে, part
-    /// এর hash আর মাপ শেষে মেলানো হয়, পুরো file এর hash
-    /// finish এ। মাঝপথে ভুল হলে writer এ আধা লেখা থাকতে
-    /// পারে, caller অস্থায়ী file এ লিখে সফল হলেই rename করবে।
     pub fn decrypt_part_reader<R: Read, W: Write>(
         &mut self,
         reader: &mut R,
@@ -438,7 +365,6 @@ impl<'a> PartDecryptor<'a> {
             writer.write_all(&plain)?;
             self.written += plain.len() as u64;
         }
-        // বাড়তি byte থাকলে সেটা এই part এর নয়।
         let mut extra = [0u8; 1];
         if reader.read(&mut extra)? != 0 {
             return Err(Error::Malformed("trailing bytes in part"));
@@ -450,7 +376,6 @@ impl<'a> PartDecryptor<'a> {
         Ok(())
     }
 
-    /// সব part এসেছে কিনা আর পুরো file এর hash মিলল কিনা।
     pub fn finish<W: Write>(self, writer: &mut W) -> Result<u64> {
         if self.next_part != self.manifest.parts.len() {
             return Err(Error::MissingPart {
@@ -467,11 +392,6 @@ impl<'a> PartDecryptor<'a> {
     }
 }
 
-/// Part গুলো জোড়া লাগিয়ে decrypt করে writer এ লেখা।
-///
-/// Part যেকোনো ক্রমে আসতে পারে, index দিয়ে সাজানো হয়। কোনো part
-/// missing, বাড়তি part, checksum ভুল বা শেষে পুরো file এর hash
-/// না মিললে error ফিরবে।
 pub fn reassemble_and_decrypt<W: Write>(
     manifest: &Manifest,
     file_key: &FileKey,
@@ -493,10 +413,6 @@ pub fn reassemble_and_decrypt<W: Write>(
     }
     decryptor.finish(&mut writer)
 }
-
-// Default মাপে split এর আলাদা মুখ রাখা হয়নি: sink এ পুরো
-// 512MiB part &[u8] হিসেবে দিলে সেটা RAM এ উঠত। আসল upload
-// split_and_encrypt_streaming দিয়েই spool file এ লেখে।
 
 #[cfg(test)]
 mod tests {
@@ -528,8 +444,6 @@ mod tests {
 
     #[test]
     fn streaming_records_reassemble_to_same_parts() {
-        // Streaming পথে record একটা করে আসে, জোড়া দিলে
-        // part এর byte আর hash manifest এর সাথে মিলবে।
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
         let fk = FileKey::generate();
         let mut parts: HashMap<u32, Vec<u8>> = HashMap::new();
@@ -588,7 +502,6 @@ mod tests {
 
     #[test]
     fn large_file_many_parts_out_of_order() {
-        // 3 MiB এর বেশি data, ছোট part/chunk দিয়ে বহু part বানানো।
         let data: Vec<u8> = (0..3_500_000u32).map(|i| (i % 251) as u8).collect();
         let (manifest, parts, fk) = roundtrip(&data, 512 * 1024, 64 * 1024);
         assert!(manifest.parts.len() >= 6, "parts: {}", manifest.parts.len());
@@ -651,7 +564,6 @@ mod tests {
         assert_eq!(decryptor.finish(&mut out).unwrap(), 5000);
         assert_eq!(out, data);
 
-        // নষ্ট manifest গঠন আগেই বাতিল, panic নয়।
         let mut bad = manifest.clone();
         bad.chunk_size = 0;
         assert!(bad.validate().is_err());
@@ -664,12 +576,10 @@ mod tests {
         let mut bad = manifest.clone();
         bad.parts[1].first_chunk += 1;
         assert!(bad.validate().is_err());
-        // বাড়তি part মেনে নেওয়া হবে না।
         let mut extra = parts.clone();
         extra.insert(99, vec![1, 2, 3]);
         let mut out = Vec::new();
         assert!(reassemble_and_decrypt(&manifest, &fk, &extra, &mut out).is_err());
-        // ভুল মাপে split panic নয়, error।
         assert!(
             split_and_encrypt(Cursor::new(vec![1u8; 10]), [1; 16], &fk, 0, 256, |_, _| Ok(
                 ()
@@ -680,8 +590,6 @@ mod tests {
 
     #[test]
     fn validate_rejects_huge_chunk_count_without_looping() {
-        // ভুয়া manifest: chunk_count u32 এর শেষে। আগে validate
-        // chunk ধরে loop করে আটকে যেত, এখন অঙ্কেই বাতিল।
         let manifest = Manifest {
             file_id: [1; 16],
             total_plaintext_len: u32::MAX as u64,
@@ -702,8 +610,6 @@ mod tests {
 
     #[test]
     fn validate_rejects_oversized_final_part() {
-        // একটাই part, অথচ part_size এর চেয়ে অনেক বড়:
-        // writer এমন manifest বানায় না।
         let (mut manifest, _parts, _fk) = roundtrip(&vec![7u8; 5000], 8192, 256);
         assert_eq!(manifest.parts.len(), 1);
         manifest.validate().unwrap();
@@ -713,8 +619,6 @@ mod tests {
 
     #[test]
     fn validate_rejects_too_many_parts() {
-        // Part সংখ্যার সীমা: এর বাইরের manifest গঠন যাচাইয়েই
-        // বাতিল, হিসাবের loop এ ঢোকার আগেই।
         let part = PartMeta {
             index: 0,
             ciphertext_len: 20,
