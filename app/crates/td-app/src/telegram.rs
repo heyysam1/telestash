@@ -1,32 +1,3 @@
-//! Telegram adapter, grammers 0.12 দিয়ে।
-//!
-//! দায়িত্ব: login ধাপ (phone, code, 2FA), private channel বানানো
-//! বা বেছে নেওয়া, admin তালিকা আর অধিকার, encrypted part document
-//! হিসেবে caption সহ তোলা, part নামানো, channel history scan,
-//! FLOOD_WAIT পুরো মেনে অপেক্ষা, আর নিজের বসানো গতি সীমা।
-//!
-//! যা এখানে নেই: encryption, index, queue। ওগুলো td-core আর
-//! উপরের স্তরের কাজ, adapter শুধু encrypted bytes ওঠানামা করে।
-//! আসল filename বা path এখানে আসে না, document এর নাম opaque।
-//!
-//! api_id/api_hash এই adapter এর বাইরে থেকে আসে: release
-//! build এ compile-time secret, নয়তো runtime config। Public
-//! repository তে কোনো আসল credential যাবে না। Session file
-//! SqliteSession এ থাকে; Windows এ app পরিষ্কারভাবে বন্ধ হলে
-//! session.sqlite (+WAL) DPAPI দিয়ে মোড়ানো থাকে, খোলার সময়
-//! আবার খোলে। চলমান অবস্থায় আর crash এর পর plaintext file
-//! থাকে; তখন state folder আর session file গুলোতে protected
-//! DACL (শুধু SYSTEM আর owner) বসানো থাকে, যাতে অন্য local
-//! user পড়তে না পারে। একই user এর process তবু পারবে, DPAPI
-//! current-user scope ও সেটাই; সেটা সীমা।
-//!
-//! অনিশ্চিত, আসল account দিয়ে ছোট পরীক্ষা ছাড়া বলা যাবে না:
-//! channel বানানো raw TL function দিয়ে করা হয়েছে, grammers এর
-//! সহজ function এ channel বানানো নেই। Admin অধিকার বসানোর
-//! builder আছে, কিন্তু post-only admin সত্যিই delete আটকায় কিনা
-//! আর flood আচরণ কেমন, তা আসল account এর পরীক্ষায়
-//! দেখতে হবে।
-
 use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
@@ -48,44 +19,46 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-/// Caption এর সীমা free account এ 1024 character, নকশা এটা ধরেই।
 pub const MAX_CAPTION_CHARS: usize = 1024;
-/// এক part এর সর্বোচ্চ আকার, free account এর 2GB সীমার নিচে।
 pub const MAX_PART_BYTES: u64 = 2 * 1024 * 1024 * 1024 - 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TelegramError {
-    #[error("config ঠিক নেই: {0}")]
+    #[error("Invalid config: {0}")]
     Config(String),
     #[error("Telegram error: {0}")]
     Invocation(#[from] InvocationError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("login হয়নি: {0}")]
+    #[error("Login failed: {0}")]
     SignIn(String),
-    #[error("আগে login করতে হবে")]
+    /// The account's 2FA state no longer matches the password
+    /// step (for example the password was turned off or changed
+    /// on another device mid-login), so there is no usable
+    /// password token to retry with. Distinct from a transient
+    /// failure: retrying the password step cannot fix it, the
+    /// login has to restart from the phone number.
+    #[error(
+        "Your two-step verification settings changed while signing in; \
+         start sign-in again with your phone number"
+    )]
+    PasswordStateChanged,
+    #[error("Log in first")]
     NotAuthorized,
-    #[error("channel পাওয়া যায়নি")]
+    #[error("Channel not found")]
     ChannelNotFound,
-    #[error("caption {0} character, সীমা {MAX_CAPTION_CHARS}")]
+    #[error("caption is {0} characters, limit {MAX_CAPTION_CHARS}")]
     CaptionTooLong(usize),
-    #[error("part {0} byte, সীমা {MAX_PART_BYTES} byte, আগে টুকরো করতে হবে")]
+    #[error("part is {0} bytes, limit {MAX_PART_BYTES} bytes; split it first")]
     PartTooLarge(u64),
-    #[error("message পাওয়া যায়নি, মুছে গেছে হতে পারে")]
+    #[error("Message not found; it may have been deleted")]
     MessageNotFound,
-    #[error("message এ document নেই")]
+    #[error("The message has no document")]
     NoDocument,
-    #[error("download আটকে গেছে, {0} second ধরে কোনো সাড়া নেই, আবার চেষ্টা করুন")]
+    #[error("The download stalled; no response for {0} seconds. Please try again")]
     DownloadTimeout(u64),
 }
 
-/// Part download এ একটা chunk এর জন্য সর্বোচ্চ অপেক্ষা।
-/// Connection ঝুলে গেলে worker চিরদিন আটকে থাকত, error ও
-/// আসত না। Chunk সাধারণত 512KiB, 180 second মানে গতি
-/// প্রায় 3KiB/s এর নিচে, সেটা মৃত connection ধরেই error
-/// ফেরত, উপরের স্তর আবার চেষ্টা করবে। Flood wait এর লম্বা
-/// ঘুমও এতে কাটতে পারে, তখনও error দেখিয়ে পরে retry ই
-/// ভালো, ঘণ্টার পর ঘণ্টা নীরব ঝুলে থাকার চেয়ে।
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 async fn with_download_timeout<T>(
@@ -100,23 +73,16 @@ async fn with_download_timeout<T>(
 
 pub type Result<T> = std::result::Result<T, TelegramError>;
 
-/// গতি সীমা। PLAN অনুযায়ী upload মানুষের ব্যবহারের মতো ধীরে
-/// ছড়িয়ে দেওয়া হবে, যন্ত্রের মতো ঝাঁক বেঁধে নয়।
 #[derive(Clone, Debug)]
 pub struct RateLimits {
-    /// Upload এর সর্বোচ্চ গতি byte/second, None মানে সীমা নেই।
     pub upload_bytes_per_sec: Option<u64>,
-    /// Download এর সর্বোচ্চ গতি byte/second, None মানে সীমা নেই।
     pub download_bytes_per_sec: Option<u64>,
-    /// দুটো message পাঠানোর মধ্যে ন্যূনতম ফাঁক।
     pub min_message_interval: Duration,
 }
 
 impl Default for RateLimits {
     fn default() -> Self {
         Self {
-            // দিনে প্রায় 100MB ব্যবহারে এই গতি যথেষ্ট, flood এর
-            // ধারেকাছেও যাওয়া হবে না।
             upload_bytes_per_sec: Some(2 * 1024 * 1024),
             download_bytes_per_sec: Some(8 * 1024 * 1024),
             min_message_interval: Duration::from_millis(500),
@@ -130,16 +96,10 @@ pub struct TelegramConfig {
     pub api_hash: String,
     pub session_path: PathBuf,
     pub limits: RateLimits,
-    /// Proxy URL, None মানে সরাসরি connection (সাধারণ user এর
-    /// ক্ষেত্রে এটাই)। socks5:// সরাসরি grammers এ যায়,
-    /// http:// হলে ভিতরে ছোট SOCKS5-to-CONNECT tunnel বসে,
-    /// কারণ grammers শুধু SOCKS5 বোঝে। Credential থাকতে
-    /// পারে, তাই এটা কখনো print বা log হবে না।
     pub proxy_url: Option<String>,
 }
 
 impl std::fmt::Debug for TelegramConfig {
-    /// api_hash আর proxy credential কখনো Debug এ যাবে না।
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TelegramConfig")
             .field("api_id", &self.api_id)
@@ -152,55 +112,44 @@ impl std::fmt::Debug for TelegramConfig {
 }
 
 impl TelegramConfig {
-    /// Config যাচাই। api_id/api_hash বাইরে থেকে আসবে, হয় ব্যবহারকারীর
-    /// ব্যক্তিগত build এর config, নয়তো ব্যবহারকারীর দেওয়া।
     pub fn validate(&self) -> Result<()> {
         if self.api_id <= 0 {
-            return Err(TelegramError::Config("api_id নেই".into()));
+            return Err(TelegramError::Config("api_id is missing".into()));
         }
         if self.api_hash.trim().is_empty() {
-            return Err(TelegramError::Config("api_hash নেই".into()));
+            return Err(TelegramError::Config("api_hash is missing".into()));
         }
         if self.session_path.as_os_str().is_empty() {
-            return Err(TelegramError::Config("session path নেই".into()));
+            return Err(TelegramError::Config("session path is missing".into()));
         }
         if let Some(proxy) = &self.proxy_url {
-            // Credential error message এ যাবে না, শুধু scheme।
             let scheme = proxy.split("://").next().unwrap_or("");
             if !matches!(scheme, "socks5" | "http") {
-                // https proxy তে TLS ছাড়া CONNECT পাঠালে credential
-                // আর গন্তব্য খোলা যেত, তাই সেটা নেওয়া হয় না।
                 return Err(TelegramError::Config(format!(
-                    "proxy scheme চলবে না: {scheme} (socks5 বা http লাগবে)"
+                    "Unsupported proxy scheme: {scheme} (socks5 or http is required)"
                 )));
             }
             let parts = parse_proxy_url(proxy)?;
-            // Authenticated HTTP proxy তে Basic credential
-            // plaintext এ যায়: loopback ছাড়া নেওয়া হবে না,
-            // TLS proxy (https) এখনো সমর্থিত নয়। Dev VM এর
-            // মতো বিশ্বস্ত network এ সচেতন opt-in লাগবে।
             if matches!(scheme, "http" | "socks5")
                 && parts.username.is_some()
                 && !is_loopback_host(&parts.host)
                 && std::env::var("TD_ALLOW_INSECURE_PROXY_AUTH").as_deref() != Ok("1")
             {
                 return Err(TelegramError::Config(
-                    "credential সহ proxy loopback ছাড়া চলবে না (plaintext এ credential যেত); বিশ্বস্ত network হলে TD_ALLOW_INSECURE_PROXY_AUTH=1 দিন".into(),
+                    "A proxy with credentials is only allowed on loopback (credentials would go in plaintext); set TD_ALLOW_INSECURE_PROXY_AUTH=1 if the network is trusted".into(),
                 ));
             }
         }
         Ok(())
     }
 
-    /// পরীক্ষার জন্য environment থেকে, TD_API_ID আর TD_API_HASH।
-    /// আসল app এ config file থেকে আসবে।
     pub fn from_env(session_path: PathBuf) -> Result<Self> {
         let api_id = std::env::var("TD_API_ID")
             .ok()
             .and_then(|v| v.parse().ok())
-            .ok_or_else(|| TelegramError::Config("TD_API_ID নেই".into()))?;
+            .ok_or_else(|| TelegramError::Config("TD_API_ID is missing".into()))?;
         let api_hash = std::env::var("TD_API_HASH")
-            .map_err(|_| TelegramError::Config("TD_API_HASH নেই".into()))?;
+            .map_err(|_| TelegramError::Config("TD_API_HASH is missing".into()))?;
         let config = Self {
             api_id,
             api_hash,
@@ -211,10 +160,6 @@ impl TelegramConfig {
         config.validate()?;
         Ok(config)
     }
-    /// Environment থেকে proxy: TD_PROXY_URL আগে, তারপর
-    /// ALL_PROXY/all_proxy, শেষে HTTPS_PROXY/https_proxy।
-    /// কিছু না থাকলে None, মানে সরাসরি connection, সাধারণ
-    /// user এর PC তে যেমন হয়।
     pub fn proxy_from_env() -> Option<String> {
         for key in [
             "TD_PROXY_URL",
@@ -234,11 +179,6 @@ impl TelegramConfig {
     }
 }
 
-/// FLOOD_WAIT এলে পুরো সময় অপেক্ষা, কম নয়। grammers এর default
-/// AutoSleep শুধু 60 second পর্যন্ত ঘুমায়, তার বেশি হলে error
-/// ফেরত দেয়। PLAN এর নিয়ম পুরো সময় মানা, তাই নিজের policy:
-/// code 420 হলে যত second বলা হয়েছে ততটাই অপেক্ষা করে আবার
-/// চেষ্টা, সর্বোচ্চ কয়েকবার। IO error এ ছোট অপেক্ষা।
 pub struct FloodWaitPolicy {
     pub max_tries: NonZeroU32,
 }
@@ -262,27 +202,18 @@ impl RetryPolicy for FloodWaitPolicy {
                 value: Some(seconds),
                 ..
             }) => {
-                // ঋণাত্মক বা absurd মান u64 এ ঘুরে অনন্ত ঘুম
-                // হয়ে যেত। 6 ঘণ্টার বেশি হলে error ফেরত, queue
-                // পরে আবার চেষ্টা করবে।
                 let seconds = *seconds;
                 if !(1..=6 * 3600).contains(&seconds) {
                     return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(Duration::from_secs(seconds as u64))
             }
-            // IO error এ request server এ পৌঁছেছে কিনা জানা
-            // যায় না: send আবার চালালে duplicate message/journal
-            // হতো। উপরের queue স্তর retry করবে, সেখানে
-            // duplicate caption/journal dedupe হয়।
             InvocationError::Io(_) => ControlFlow::Break(()),
             _ => ControlFlow::Break(()),
         }
     }
 }
 
-/// সহজ গতি সীমা: পরের কাজ কখন শুরু হতে পারবে তার হিসাব।
-/// Bytes এর জন্য সময় = bytes / গতি, message এর জন্য ন্যূনতম ফাঁক।
 struct RateLimiter {
     next_download: tokio::time::Instant,
     next_message: tokio::time::Instant,
@@ -298,7 +229,6 @@ impl RateLimiter {
     }
 }
 
-/// Bytes পাঠাতে কত সময় লাগা উচিত গতি সীমা অনুযায়ী।
 fn transfer_duration(bytes: u64, bytes_per_sec: Option<u64>) -> Duration {
     match bytes_per_sec {
         Some(rate) if rate > 0 => Duration::from_secs_f64(bytes as f64 / rate as f64),
@@ -306,30 +236,51 @@ fn transfer_duration(bytes: u64, bytes_per_sec: Option<u64>) -> Duration {
     }
 }
 
-/// Login এর অবস্থা, UI এই ধাপ ধরে এগোবে।
+/// Wrap a freshly fetched `account.getPassword` result as a
+/// retry token, but only if it still describes a usable 2FA
+/// password. grammers' `check_password` unwraps `current_algo`,
+/// `srp_b` and `srp_id` and panics on an unknown KDF, so a
+/// result fetched after the password was turned off or changed
+/// elsewhere (has_password false, the optional fields absent)
+/// must never reach it. That state is not transient: the login
+/// has to restart, which the caller signals from
+/// `PasswordStateChanged`.
+fn validate_password_token(password: tl::types::account::Password) -> Result<PasswordToken> {
+    let algo_usable = matches!(
+        &password.current_algo,
+        Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+            algo
+        )) if !algo.salt1.is_empty() && !algo.salt2.is_empty() && !algo.p.is_empty()
+    );
+    let usable = password.has_password
+        && algo_usable
+        && password.srp_b.as_deref().is_some_and(|b| !b.is_empty())
+        && password.srp_id.is_some();
+    if usable {
+        Ok(PasswordToken::new(password))
+    } else {
+        Err(TelegramError::PasswordStateChanged)
+    }
+}
+
 pub enum LoginState {
     Authorized {
         user_id: i64,
         name: String,
     },
-    /// Phone এ code গেছে, code টা চাইতে হবে।
     NeedsCode {
         token: LoginToken,
     },
-    /// 2FA password লাগবে, hint থাকলে দেখানো যাবে।
     NeedsPassword {
         token: PasswordToken,
         hint: Option<String>,
     },
 }
 
-/// Channel এর পরিচয়। bare_id config এ রাখা যাবে, PeerRef session
-/// এর সাথে বাঁধা, নতুন login এ dialog থেকে আবার মেলাতে হবে।
 #[derive(Clone, Debug)]
 pub struct ChannelInfo {
     pub bare_id: i64,
     pub title: String,
-    /// Public username থাকলে channel টা private নয়।
     pub username: Option<String>,
     pub peer: PeerRef,
 }
@@ -351,23 +302,15 @@ pub struct AdminInfo {
     pub can_add_admins: bool,
 }
 
-/// Admin অধিকারের ছাঁচ, PLAN এর account সাজানো অনুযায়ী।
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminPreset {
-    /// Uploader: শুধু post, delete নয়, admin যোগ নয়।
     PostOnly,
-    /// Recovery admin: প্রায় সব অধিকার আগেই দিয়ে রাখা।
     Full,
 }
 
 pub struct TelegramAdapter {
-    /// Shutdown এ wrap এর আগে ফেলা হয়: Client session এর
-    /// Arc ধরে রাখে, sqlite handle খোলা থাকলে Windows এ
-    /// plaintext session/WAL মোছা sharing violation এ
-    /// ব্যর্থ হতো, DPAPI মোড়ানো থাকলেও plaintext থেকে যেত।
     client: Option<Client>,
     pool_task: JoinHandle<()>,
-    /// HTTP proxy র জন্য বসানো স্থানীয় tunnel, থাকলে।
     proxy_task: Option<JoinHandle<()>>,
     config: TelegramConfig,
     limiter: Mutex<RateLimiter>,
@@ -380,9 +323,6 @@ fn valid_message_id(id: i64) -> Result<i32> {
         .ok_or(TelegramError::MessageNotFound)
 }
 
-/// Upload গতি সীমা আসলেই মানা reader: byte পড়ার হিসাব ধরে
-/// পরের টুকরোর আগে অপেক্ষা। শুধু part শুরুর আগে ঘুমালে
-/// 512MiB part পুরো গতিতে উঠে যেত।
 struct ThrottledReader<R> {
     inner: R,
     bytes_per_sec: Option<u64>,
@@ -410,9 +350,6 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ThrottledReader<R
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::future::Future;
-        // Metered হয়ে গেলে চলমান upload ও থামবে, শুধু পরের
-        // part নয়। Error পেলে queue retry তে যাবে, metered
-        // কাটলে আবার উঠবে।
         if crate::install::metered_now() {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -446,8 +383,6 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ThrottledReader<R
     }
 }
 
-/// Session bundle: main sqlite + WAL একসাথে মোড়ানোর গঠন।
-/// WAL বাদ গেলে শেষ transaction হারাত।
 #[cfg(any(windows, test))]
 fn encode_session_bundle(main: &[u8], wal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + main.len() + wal.len());
@@ -474,10 +409,6 @@ fn decode_session_bundle(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((main.to_vec(), wal.to_vec()))
 }
 
-/// WAL পড়া: file না থাকলে খালি, কিন্তু অন্য error (permission,
-/// sharing violation) খালি ধরা নয়। খালি ধরলে wrap এর পর
-/// আসল WAL মুছে যেত আর শেষ transaction চুপচাপ হারাত;
-/// error ফিরলে wrap হয় না, plaintext যেমন আছে থাকে।
 #[cfg(any(windows, test))]
 fn read_session_wal(wal_path: &std::path::Path) -> Result<Vec<u8>> {
     match std::fs::read(wal_path) {
@@ -500,9 +431,6 @@ fn session_sidecar_path(session_path: &std::path::Path, suffix: &str) -> PathBuf
     PathBuf::from(path)
 }
 
-/// Windows DPAPI (CryptProtectData, current user)। নতুন
-/// dependency নয়, crypt32 সরাসরি, td-service এর advapi32
-/// ধাঁচেই।
 #[cfg(windows)]
 mod dpapi {
     use std::ffi::c_void;
@@ -595,17 +523,10 @@ mod dpapi {
     }
 }
 
-/// মোড়ানো session থাকলে খুলে plaintext বসানো (Windows)।
-/// Plaintext ও থাকলে সেটাই জীবন্ত (crash এর পরের অবস্থা),
-/// মোড়ানোটা পুরনো বলে ফেলা হয়।
 #[cfg(windows)]
 fn write_session_part(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = session_sidecar_path(path, ".tmp");
-    // Plaintext session: অনুমানযোগ্য tmp নামে আগে থেকে বসানো
-    // file/symlink বা উত্তরাধিকার পাওয়া ACL বিশ্বাস নয়।
-    // পুরনো tmp মুছে protected DACL সহ CREATE_NEW, rename
-    // এর পর আসল file ও ওই ACL ই পায়।
     let _ = std::fs::remove_file(&tmp);
     let written = (|| -> Result<()> {
         let mut f = crate::engine::create_private_file_windows(&tmp)?;
@@ -630,16 +551,11 @@ fn unwrap_session_file(session_path: &std::path::Path) -> Result<()> {
     if !wrapped.exists() {
         return Ok(());
     }
-    // মোড়ানো copy থাকলে সেটাই authoritative: plaintext ও
-    // থাকলে সেটা wrap/unwrap এর মাঝপথে crash এর অর্ধেক
-    // জোড়া হতে পারে (main নতুন, WAL পুরনো)। মোড়ানো
-    // জোড়াটা আবার পুরো বসিয়ে তবেই wrapped মোছা হয়,
-    // crash হলে পরের বার আবার একই কাজ হবে।
     let protected = std::fs::read(&wrapped)?;
     let bundle = dpapi::unprotect(&protected)
-        .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে খোলা যায়নি".into()))?;
+        .ok_or_else(|| TelegramError::Config("Could not open the session with DPAPI".into()))?;
     let (main, wal) = decode_session_bundle(&bundle)
-        .ok_or_else(|| TelegramError::Config("মোড়ানো session নষ্ট".into()))?;
+        .ok_or_else(|| TelegramError::Config("The wrapped session is corrupt".into()))?;
     write_session_part(session_path, &main)?;
     let wal_path = session_sidecar_path(session_path, "-wal");
     if wal.is_empty() {
@@ -652,19 +568,11 @@ fn unwrap_session_file(session_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Session file DPAPI দিয়ে মুড়ে plaintext মোছা (Windows)।
-/// ব্যর্থ হলে plaintext যেমন আছে থাকে, error ফেরে।
 #[cfg(windows)]
 fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     if !session_path.exists() {
         return Ok(());
     }
-    // Main+WAL একই মুহূর্তের জোড়া হতে হবে। Main পড়ার
-    // মাঝে checkpoint হলে WAL ছোট/মোছা হয়ে যেত, পুরনো
-    // main এর সাথে খালি WAL বাঁধলে checkpoint হওয়া
-    // transaction হারাত। WAL আগে-পরে একই থাকলেই জোড়া
-    // স্থির; বদলালে আবার পড়া, বারবার বদলালে wrap নয়
-    // (plaintext যেমন আছে থাকবে, error ফেরে)।
     let wal_path = session_sidecar_path(session_path, "-wal");
     let mut pair = None;
     for _ in 0..8 {
@@ -676,11 +584,12 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
             break;
         }
     }
-    let (main, wal) =
-        pair.ok_or_else(|| TelegramError::Config("session এখনো লেখা হচ্ছে, মোড়ানো যায়নি".into()))?;
+    let (main, wal) = pair.ok_or_else(|| {
+        TelegramError::Config("The session is still being written and could not be wrapped".into())
+    })?;
     let bundle = encode_session_bundle(&main, &wal);
     let protected = dpapi::protect(&bundle)
-        .ok_or_else(|| TelegramError::Config("session DPAPI দিয়ে মোড়ানো যায়নি".into()))?;
+        .ok_or_else(|| TelegramError::Config("Could not wrap the session with DPAPI".into()))?;
     let wrapped = session_wrapped_path(session_path);
     let tmp = session_sidecar_path(session_path, ".dpapi.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -696,17 +605,10 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
         return Err(e);
     }
     std::fs::rename(&tmp, &wrapped)?;
-    // Rename এর পর wrapped file আবার sync, তারপরই plaintext
-    // মোছা: crash এ মোড়ানো copy নষ্ট/অর্ধেক থাকলে session
-    // হারাত।
     if let Ok(f) = std::fs::File::open(&wrapped) {
         let _ = f.sync_all();
     }
     std::fs::remove_file(session_path)?;
-    // WAL এও auth key থাকতে পারে: মোছা ব্যর্থ হলে চুপচাপ
-    // সফল বলা নয়, error ফেরে যাতে caller জানে plaintext
-    // রয়ে গেছে। Wrapped copy authoritative, পরের connect
-    // এ unwrap আবার বসিয়ে দেবে।
     for suffix in ["-wal", "-shm"] {
         let sidecar = session_sidecar_path(session_path, suffix);
         if sidecar.exists() {
@@ -716,9 +618,6 @@ fn wrap_session_file(session_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// একটা file/folder এ protected DACL: শুধু SYSTEM আর চলমান user,
-/// উত্তরাধিকার বন্ধ। Folder হলে ACE উত্তরাধিকারযোগ্য, যাতে
-/// পরে তৈরি WAL/SHM ও একই আটকানো ACL পায়।
 #[cfg(windows)]
 fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -730,8 +629,9 @@ fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()>
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     };
-    let sid = crate::engine::current_user_sid_string()
-        .ok_or_else(|| TelegramError::Config("session folder এর অধিকার আটকানো যায়নি".into()))?;
+    let sid = crate::engine::current_user_sid_string().ok_or_else(|| {
+        TelegramError::Config("Could not restrict permissions on the session folder".into())
+    })?;
     let sddl_text = if inheritable {
         format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid})\0")
     } else {
@@ -753,7 +653,7 @@ fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()>
         ) == 0
         {
             return Err(TelegramError::Config(
-                "session folder এর অধিকার আটকানো যায়নি".into(),
+                "Could not restrict permissions on the session folder".into(),
             ));
         }
         let mut present: i32 = 0;
@@ -776,17 +676,13 @@ fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()>
         LocalFree(descriptor as _);
         if status != 0 {
             return Err(TelegramError::Config(format!(
-                "session folder এর অধিকার আটকানো যায়নি (error {status})"
+                "Could not restrict permissions on the session folder (error {status})"
             )));
         }
     }
     Ok(())
 }
 
-/// Session এর parent আমাদের নিজের state folder কিনা।
-/// ব্যবহারকারীর বেছে দেওয়া অন্য folder (home, Documents,
-/// shared জায়গা) এর অধিকার বদলানো নয়: Windows ACL আর
-/// Unix 0700 দুটোই শুধু নিজের folder এই বসবে।
 fn is_own_state_folder(parent: &std::path::Path) -> bool {
     if let Ok(home) = std::env::var("TD_HOME") {
         let home = std::path::PathBuf::from(home.trim());
@@ -804,10 +700,6 @@ fn is_own_state_folder(parent: &std::path::Path) -> bool {
 }
 
 fn is_own_state_folder_in(parent: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
-    // শুধু নাম মিললেই নয়: অন্য জায়গার একই নামের folder
-    // (যেমন /tmp/TeleStash) আমাদের নয়, তার অধিকার বদলানো
-    // যাবে না। আসল state থাকে home/profile/local-app-data
-    // এর ঠিক নিচে, অথবা TD_HOME দিয়ে স্পষ্ট বেছে দেওয়া।
     matches!(
         parent.file_name().and_then(|n| n.to_str()),
         Some(".telegram-drive") | Some("TeleStash")
@@ -816,23 +708,16 @@ fn is_own_state_folder_in(parent: &std::path::Path, roots: &[std::path::PathBuf]
         .is_some_and(|grandparent| roots.iter().any(|root| root == grandparent))
 }
 
-/// Unix এ session plaintext এর অধিকার: নিজের state folder
-/// 0700, session/WAL/SHM 0600। ব্যর্থ হলে error ফেরে,
-/// চুপচাপ এগোনো নয়: Windows পথের মতোই fail-closed,
-/// নইলে auth key অন্য local user এর পড়ার মতো থেকে যেত
-/// আর কেউ জানতও না। Session file না থাকলে 0600 তে
-/// আগেই বানানো হয়, যাতে sqlite default অধিকারে বানিয়ে
-/// পরে আটকানোর মাঝের ফাঁকটা না থাকে; WAL sqlite মূল
-/// file এর অধিকার ধরেই বানায়।
 #[cfg(unix)]
 fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let fail =
-        |e: std::io::Error| TelegramError::Config(format!("session এর অধিকার আটকানো যায়নি: {e}"));
+    let fail = |e: std::io::Error| {
+        TelegramError::Config(format!(
+            "Could not restrict permissions on the session: {e}"
+        ))
+    };
     if let Some(parent) = session_path.parent() {
         if is_own_state_folder(parent) {
-            // Path ধরে chmod নয়: symlink বসানো থাকলে লক্ষ্যের
-            // অধিকার বদলে যেত। Nofollow handle এই অধিকার।
             let dir = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -859,10 +744,6 @@ fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
         } else {
             session_sidecar_path(session_path, suffix)
         };
-        // Exists দেখে path ধরে chmod নয়: মাঝে symlink বসালে
-        // লক্ষ্য বদলে যেত। Nofollow handle খুলে তাতেই 0600;
-        // symlink হলে ELOOP, fail-closed। নেই এমন sidecar
-        // শুধু বাদ।
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -879,11 +760,6 @@ fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Session plaintext থাকা অবস্থায় (চলমান/crash) অন্য local
-/// user যেন পড়তে না পারে: state folder এ inheritable
-/// protected DACL, session/WAL/SHM file এও সরাসরি। Folder
-/// টা আমাদের state folder হলেই আটকানো হয়, ব্যবহারকারীর
-/// বেছে দেওয়া অন্য folder এর ACL বদলানো নয়।
 #[cfg(windows)]
 fn restrict_session_acl(session_path: &std::path::Path) -> Result<()> {
     if let Some(parent) = session_path.parent() {
@@ -905,28 +781,17 @@ fn restrict_session_acl(session_path: &std::path::Path) -> Result<()> {
 }
 
 impl TelegramAdapter {
-    /// Session খুলে Telegram এর সাথে যোগাযোগের গঠন তৈরি।
-    /// এটা login নয়, শুধু connection এর প্রস্তুতি, আসল request
-    /// গেলেই network এ যাবে।
     pub async fn connect(config: TelegramConfig) -> Result<Self> {
         config.validate()?;
         if let Some(parent) = config.session_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| TelegramError::Config(format!("session folder বানানো যায়নি: {e}")))?;
-                // অধিকার আটকানো নিচে restrict_session_
-                // permissions এ, error সহ: 0700 শুধু নিজের
-                // state folder এ, ব্যবহারকারীর বেছে দেওয়া
-                // অন্য folder (home/Documents/shared) এর
-                // অধিকার বদলে অন্যদের বের করে দেওয়া নয়।
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    TelegramError::Config(format!("Could not create the session folder: {e}"))
+                })?;
             }
         }
         #[cfg(windows)]
         unwrap_session_file(&config.session_path)?;
-        // Plaintext session অন্য local user এর নাগালের বাইরে
-        // রাখা, খোলার আগেই (crash এর পর পড়ে থাকা file সহ)
-        // আর খোলার পরেও (নতুন তৈরি file/WAL সহ)। আটকাতে
-        // না পারলে session খোলা নয়, fail-closed।
         #[cfg(windows)]
         restrict_session_acl(&config.session_path)?;
         #[cfg(unix)]
@@ -934,16 +799,12 @@ impl TelegramAdapter {
         let session = Arc::new(
             SqliteSession::open(&config.session_path)
                 .await
-                .map_err(|e| TelegramError::Config(format!("session খোলা যায়নি: {e}")))?,
+                .map_err(|e| TelegramError::Config(format!("Could not open the session: {e}")))?,
         );
         #[cfg(windows)]
         restrict_session_acl(&config.session_path)?;
-        // খোলার পর নতুন তৈরি WAL/SHM সহ আবার আটকানো।
         #[cfg(unix)]
         restrict_session_permissions(&config.session_path)?;
-        // Proxy: socks5 হলে grammers সরাসরি নেয়। http হলে
-        // grammers বোঝে না, তাই স্থানীয় SOCKS5 tunnel বসিয়ে
-        // সেটা HTTP CONNECT দিয়ে upstream proxy তে পাঠায়।
         let (proxy_url, proxy_task) = match &config.proxy_url {
             None => (None, None),
             Some(url) if url.starts_with("socks5://") => (Some(url.clone()), None),
@@ -963,8 +824,6 @@ impl TelegramAdapter {
         let pool = SenderPool::with_configuration(session, config.api_id, params);
         let client = Client::new(pool.handle);
         let pool_task = tokio::spawn(pool.runner.run());
-        // Updates এখন ব্যবহার হচ্ছে না, receiver ফেলে দিলে
-        // update গুলো জমবে না।
         drop(pool.updates);
         Ok(Self {
             client: Some(client),
@@ -978,11 +837,9 @@ impl TelegramAdapter {
     fn client(&self) -> &Client {
         self.client
             .as_ref()
-            .expect("shutdown এর পর adapter আবার ব্যবহার নয়")
+            .expect("The adapter must not be reused after shutdown")
     }
 
-    /// Connection বন্ধ করা। Session file থেকে যায়, পরেরবার
-    /// login ছাড়াই ঢোকা যাবে যদি session বৈধ থাকে।
     pub async fn disconnect(mut self) {
         self.client().disconnect();
         drop(self.client.take());
@@ -992,14 +849,9 @@ impl TelegramAdapter {
         }
     }
 
-    /// App বন্ধের পথ: connection বন্ধ, pool task শেষ হওয়ার
-    /// অপেক্ষা (sqlite handle ছাড়বে), তারপর Windows এ
-    /// session file DPAPI মোড়ানো (H5)।
     pub async fn shutdown(&mut self) -> Result<()> {
         self.client().disconnect();
         self.pool_task.abort();
-        // Task আটকে থাকলে shutdown অনির্দিষ্টকাল ঝুলবে না:
-        // 10 second পর ছেড়ে দেওয়া, process এমনিতেই বন্ধ হচ্ছে।
         let pool_stopped =
             tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.pool_task)
                 .await
@@ -1009,37 +861,20 @@ impl TelegramAdapter {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
         }
         if !pool_stopped {
-            // Pool task এখনো জীবন্ত মানে sqlite handle খোলা,
-            // session এ লেখা চলতে পারে। এই অবস্থায় wrap
-            // করলে অর্ধেক/বদলাতে থাকা জোড়া মোড়ানো হতো আর
-            // plaintext মুছে গেলে session ই হারাত। Wrap/delete
-            // নয়: plaintext যেমন আছে থাকে (ACL আটকানো),
-            // পরের connect এ আবার খুলবে, error ফেরে যাতে
-            // caller জানে মোড়ানো হয়নি।
             return Err(TelegramError::Config(
-                "session এখনো বন্ধ হয়নি, মোড়ানো ছাড়াই রাখা হলো".into(),
+                "The session has not closed yet; it was left unwrapped".into(),
             ));
         }
-        // Wrap এর আগে Client ফেলা: ওটা session এর Arc ধরে
-        // রাখে, sqlite handle খোলা থাকলে Windows এ
-        // plaintext session/WAL delete sharing violation এ
-        // ব্যর্থ হয় (FILE_SHARE_DELETE নেই), .dpapi তৈরি
-        // হলেও plaintext auth key disk এ থেকে যেত। Pool
-        // task ওপরে await করে শেষ, তার session clone ও
-        // ছাড়া পেয়েছে।
         drop(self.client.take());
         #[cfg(windows)]
         wrap_session_file(&self.config.session_path)?;
         Ok(())
     }
 
-    // ---- Login ধাপ ----
-
     pub async fn is_authorized(&self) -> Result<bool> {
         Ok(self.client().is_authorized().await?)
     }
 
-    /// ধাপ 1: phone নম্বরে code পাঠানো।
     pub async fn request_code(&self, phone: &str) -> Result<LoginState> {
         let token = self
             .client()
@@ -1048,7 +883,6 @@ impl TelegramAdapter {
         Ok(LoginState::NeedsCode { token })
     }
 
-    /// ধাপ 2: code বসানো। 2FA থাকলে NeedsPassword ফিরবে।
     pub async fn submit_code(&self, token: &LoginToken, code: &str) -> Result<LoginState> {
         match self.client().sign_in(token, code).await {
             Ok(user) => Ok(Self::authorized(user)),
@@ -1056,18 +890,30 @@ impl TelegramAdapter {
                 let hint = token.hint().map(str::to_string);
                 Ok(LoginState::NeedsPassword { token, hint })
             }
-            Err(SignInError::InvalidCode) => Err(TelegramError::SignIn("code ভুল".into())),
+            Err(SignInError::InvalidCode) => Err(TelegramError::SignIn("Wrong code".into())),
             Err(SignInError::SignUpRequired) => Err(TelegramError::SignIn(
-                "এই নম্বরে Telegram account নেই, আগে account বানাতে হবে".into(),
+                "There is no Telegram account for this number; create an account first".into(),
             )),
             Err(e) => Err(TelegramError::SignIn(e.to_string())),
         }
     }
 
-    /// ধাপ 3: 2FA password। ধার করা &str, আলাদা Vec copy
-    /// নয়: plain Vec drop এ password memory তে থেকে যেত।
-    /// Caller এর Zeroizing copy ই একমাত্র আমাদের copy,
-    /// drop এই মুছে যায়।
+    /// Fresh 2FA parameters for a retry. `PasswordToken` is not
+    /// `Clone` and `check_password` consumes it, so a transient
+    /// failure (anything other than a wrong password, which
+    /// returns a fresh token) drops the only token. This is the
+    /// same `account.getPassword` call grammers itself makes to
+    /// build a token after `SESSION_PASSWORD_NEEDED`, so it also
+    /// works while the session is still at the password step.
+    pub async fn fetch_password_token(&self) -> Result<PasswordToken> {
+        let password: tl::types::account::Password = self
+            .client()
+            .invoke(&tl::functions::account::GetPassword {})
+            .await?
+            .into();
+        validate_password_token(password)
+    }
+
     pub async fn submit_password(
         &self,
         token: PasswordToken,
@@ -1101,15 +947,11 @@ impl TelegramAdapter {
 
     // ---- Channel ----
 
-    /// নতুন private broadcast channel বানানো। Username বসানো
-    /// হয় না, তাই channel private থাকে। grammers এর সহজ
-    /// function এ channel বানানো নেই, raw TL function ব্যবহার
-    /// হয়েছে, আসল account এ পরীক্ষা বাকি।
     pub async fn create_private_channel(&self, title: &str) -> Result<ChannelInfo> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 128 {
             return Err(TelegramError::Config(
-                "channel এর নাম 1 থেকে 128 অক্ষরের মধ্যে হতে হবে".into(),
+                "The channel name must be between 1 and 128 characters".into(),
             ));
         }
         let updates = self
@@ -1131,8 +973,6 @@ impl TelegramAdapter {
             tl::enums::Updates::Combined(u) => u.chats,
             _ => Vec::new(),
         };
-        // Updates এ অন্য channel ও থাকতে পারে, নাম মেলা broadcast
-        // টাই নতুন। নাম না মিললে প্রথম broadcast নয়, error।
         for chat in chats {
             if let tl::enums::Chat::Channel(_) = &chat {
                 let channel = Channel::from_raw(self.client(), chat);
@@ -1140,7 +980,7 @@ impl TelegramAdapter {
                     let info = self.channel_info(channel).await?;
                     if info.username.is_some() {
                         return Err(TelegramError::Config(
-                            "channel public হয়ে গেছে, private থাকার কথা ছিল".into(),
+                            "The channel became public; it was supposed to stay private".into(),
                         ));
                     }
                     return Ok(info);
@@ -1150,8 +990,6 @@ impl TelegramAdapter {
         Err(TelegramError::ChannelNotFound)
     }
 
-    /// Channel এর ছবি বসানো, logo PNG upload করে raw TL
-    /// channels.editPhoto দিয়ে। Change-info অধিকার লাগে।
     pub async fn set_channel_photo(&self, channel: &ChannelInfo, photo_png: &[u8]) -> Result<()> {
         let mut stream = Cursor::new(photo_png);
         let uploaded = self
@@ -1173,8 +1011,6 @@ impl TelegramAdapter {
         Ok(())
     }
 
-    /// Channel পুরোপুরি মোছা, raw TL channels.deleteChannel
-    /// দিয়ে। শুধু cleanup এ, owner অধিকার লাগে।
     pub async fn delete_channel(&self, channel: &ChannelInfo) -> Result<()> {
         self.client()
             .invoke(&tl::functions::channels::DeleteChannel {
@@ -1184,9 +1020,6 @@ impl TelegramAdapter {
         Ok(())
     }
 
-    /// Account এর broadcast channel গুলোর তালিকা, বেছে নেওয়ার
-    /// জন্য। Private কিনা username না থাকা দিয়ে বোঝা যায়,
-    /// তবে সেটা নিশ্চিত প্রমাণ নয়, UI তে সেভাবেই দেখাতে হবে।
     pub async fn list_channels(&self) -> Result<Vec<ChannelInfo>> {
         let mut dialogs = self.client().iter_dialogs();
         let mut out = Vec::new();
@@ -1205,8 +1038,6 @@ impl TelegramAdapter {
         Ok(out)
     }
 
-    /// Config এ রাখা bare_id দিয়ে channel আবার খুঁজে বের করা,
-    /// নতুন PC বা নতুন login এর পর।
     pub async fn find_channel(&self, bare_id: i64) -> Result<ChannelInfo> {
         self.list_channels()
             .await?
@@ -1231,7 +1062,6 @@ impl TelegramAdapter {
 
     // ---- Admin ----
 
-    /// Channel এর admin তালিকা, creator সহ।
     pub async fn list_admins(&self, channel: &ChannelInfo) -> Result<Vec<AdminInfo>> {
         let mut iter = self
             .client()
@@ -1257,10 +1087,6 @@ impl TelegramAdapter {
         Ok(out)
     }
 
-    /// Username দিয়ে একজনকে admin করা ছাঁচ অনুযায়ী। User কে
-    /// আগে channel এ থাকতে হবে বা invite গ্রহণ করতে হবে,
-    /// Telegram এর নিয়ম অনুযায়ী অধিকার বসালেই সদস্য হয় না
-    /// সব ক্ষেত্রে, এটা পরীক্ষায় যাচাই করতে হবে।
     pub async fn set_admin_by_username(
         &self,
         channel: &ChannelInfo,
@@ -1271,14 +1097,12 @@ impl TelegramAdapter {
             .client()
             .resolve_username(username)
             .await?
-            // Username error এ নয়: error diag log/report এ যায়,
-            // sanitizer খালি username ঢাকে না।
-            .ok_or_else(|| TelegramError::Config("ওই username পাওয়া যায়নি".into()))?;
+            .ok_or_else(|| TelegramError::Config("That username was not found".into()))?;
         let user_ref = peer
             .to_ref()
             .await
             .map_err(|e| TelegramError::Config(e.to_string()))?
-            .ok_or_else(|| TelegramError::Config("ওই username এর reference নেই".into()))?;
+            .ok_or_else(|| TelegramError::Config("No reference for that username".into()))?;
         self.set_admin(channel, user_ref, preset).await
     }
 
@@ -1291,8 +1115,6 @@ impl TelegramAdapter {
         let builder = self.client().set_admin_rights(channel.peer, user);
         match preset {
             AdminPreset::PostOnly => {
-                // শুধু post। Edit থাকলে caption এর recovery
-                // record বদলে দেওয়া যেত, pin ও দরকার নেই।
                 builder
                     .post_messages(true)
                     .edit_messages(false)
@@ -1320,10 +1142,6 @@ impl TelegramAdapter {
         Ok(())
     }
 
-    // ---- Part ওঠানামা ----
-
-    /// Encrypted part document হিসেবে তোলা, caption এ encrypted
-    /// recovery record। নাম opaque, আসল নাম কখনো নয়।
     pub async fn upload_part(
         &self,
         channel: &ChannelInfo,
@@ -1339,8 +1157,6 @@ impl TelegramAdapter {
         if part_bytes.len() as u64 > MAX_PART_BYTES {
             return Err(TelegramError::PartTooLarge(part_bytes.len() as u64));
         }
-        // শুরুর আগে ঘুম নয়, reader এই গতি মানবে: নইলে প্রথম
-        // বড় part পুরো গতিতে উঠে যেত।
         let mut stream = ThrottledReader::new(
             Cursor::new(part_bytes),
             self.config.limits.upload_bytes_per_sec,
@@ -1367,8 +1183,6 @@ impl TelegramAdapter {
         })
     }
 
-    /// Disk এর part file stream করে তোলা, RAM এ পুরোটা নয়,
-    /// গতি সীমা reader এই মানা হয়।
     pub async fn upload_part_file(
         &self,
         channel: &ChannelInfo,
@@ -1409,8 +1223,6 @@ impl TelegramAdapter {
         })
     }
 
-    /// ছোট encrypted record পাঠানো, journal বা snapshot এর
-    /// descriptor এর জন্য। Document নয়, সাধারণ message।
     pub async fn send_record(&self, channel: &ChannelInfo, record: &str) -> Result<MessageRef> {
         if record.chars().count() > 4096 {
             return Err(TelegramError::CaptionTooLong(record.chars().count()));
@@ -1427,8 +1239,6 @@ impl TelegramAdapter {
         })
     }
 
-    /// Part নামিয়ে writer এ লেখা, টুকরো ধরে, পুরোটা RAM এ নয়।
-    /// ফেরত দেয় মোট byte। Checksum যাচাই উপরের স্তরের কাজ।
     pub async fn download_part<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         channel: &ChannelInfo,
@@ -1466,20 +1276,11 @@ impl TelegramAdapter {
         Ok(total)
     }
 
-    /// Channel history scan, পুরনো থেকে নতুন, caption সহ সব
-    /// message এর ঠিকানা আর লেখা। Index rebuild এর ভিত্তি।
-    /// File download হয় না, শুধু message পড়া হয়।
     pub async fn scan_captions(
         &self,
         channel: &ChannelInfo,
         limit: Option<usize>,
     ) -> Result<(Vec<(MessageRef, String)>, bool)> {
-        // Bound: channel বন্যা (লক্ষ লক্ষ ভুয়া TD1./TDREC1:
-        // message) scan কে RAM/সময়ে অনির্দিষ্ট করতে পারবে না।
-        // নতুন থেকে পড়া হয় যাতে cap এ কাটলেও সবচেয়ে নতুন
-        // descriptor/snapshot আগে আসে; শেষে পুরনো থেকে নতুন
-        // ক্রমে ফেরত। কাটা পড়লে truncated=true, engine
-        // index_incomplete ধরে লেখা বন্ধ রাখবে।
         const MAX_EXAMINED: usize = 250_000;
         const MAX_CAPTIONS: usize = 100_000;
         const MAX_CAPTION_BYTES: usize = 64 * 1024 * 1024;
@@ -1516,8 +1317,6 @@ impl TelegramAdapter {
         Ok((out, truncated))
     }
 
-    /// আসল part message মোছা। Delete মানে প্রথমে tombstone,
-    /// এটা শুধু grace period শেষে owner এর হাতে চলবে।
     pub async fn delete_messages(
         &self,
         channel: &ChannelInfo,
@@ -1527,16 +1326,12 @@ impl TelegramAdapter {
             .iter()
             .map(|id| valid_message_id(*id))
             .collect::<Result<Vec<_>>>()?;
-        // Telegram এক ডাকে সীমিত message মোছে, বড় purge
-        // টুকরো করে পাঠাতে হয়, নইলে পুরোটাই ব্যর্থ হতো।
         let mut deleted = 0usize;
         for chunk in ids.chunks(100) {
             deleted += self.client().delete_messages(channel.peer, chunk).await?;
         }
         Ok(deleted)
     }
-
-    // ---- গতি সীমা ----
 
     async fn wait_download(&self, bytes: u64) {
         let wait = {
@@ -1568,10 +1363,6 @@ impl TelegramAdapter {
 
 // ---- Engine transport wrapper ----
 //
-// Engine sync trait ধরে চলে, adapter async। এই wrapper tokio
-// runtime এ block_on করে দুটো জোড়া দেয়। UI thread আটকে থাকতে
-// পারে লম্বা upload এ; আসল app এ upload worker thread
-// দিয়েই চলে।
 
 use std::collections::HashMap;
 
@@ -1580,18 +1371,76 @@ use crate::engine::{
     LoginStep, ScannedMessage, RECORD_CAPTION_PREFIX,
 };
 
+/// Which token a 2FA attempt should use.
+enum PasswordAttempt<T> {
+    Token(T),
+    /// The previous token was consumed by a failed attempt;
+    /// fetch fresh parameters before trying again.
+    Refetch,
+}
+
+/// 2FA step state. A wrong password returns a fresh token and
+/// success clears the state, but a transient error consumes
+/// the token without returning one; `refetch` keeps the user
+/// at the password step so the next attempt first fetches
+/// fresh parameters instead of failing with "Not at the 2FA
+/// step" and forcing a whole new login. Generic over the
+/// token so the transitions are unit-testable without a
+/// network or a real `PasswordToken`.
+struct PasswordTokenState<T> {
+    token: Option<T>,
+    refetch: bool,
+}
+
+impl<T> Default for PasswordTokenState<T> {
+    fn default() -> Self {
+        Self {
+            token: None,
+            refetch: false,
+        }
+    }
+}
+
+impl<T> PasswordTokenState<T> {
+    fn set(&mut self, token: T) {
+        self.token = Some(token);
+        self.refetch = false;
+    }
+
+    fn take_for_attempt(&mut self) -> Option<PasswordAttempt<T>> {
+        if let Some(token) = self.token.take() {
+            Some(PasswordAttempt::Token(token))
+        } else if self.refetch {
+            // Stays set until a fresh token is stored or the
+            // step is cleared, so a failed refetch also leaves
+            // the user able to retry.
+            Some(PasswordAttempt::Refetch)
+        } else {
+            None
+        }
+    }
+
+    fn note_transient_error(&mut self) {
+        self.token = None;
+        self.refetch = true;
+    }
+
+    fn clear(&mut self) {
+        self.token = None;
+        self.refetch = false;
+    }
+}
+
 pub struct GrammersTransport {
     runtime: tokio::runtime::Runtime,
     adapter: TelegramAdapter,
     channels: HashMap<i64, ChannelInfo>,
     login_token: Option<LoginToken>,
-    password_token: Option<PasswordToken>,
+    password: PasswordTokenState<PasswordToken>,
 }
 
 impl GrammersTransport {
     pub fn connect(config: TelegramConfig) -> std::result::Result<Self, EngineError> {
-        // এক thread ই যথেষ্ট, কাজগুলো একে একে block_on হয়।
-        // Idle RAM আর CPU দুটোই কম থাকে।
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1604,7 +1453,7 @@ impl GrammersTransport {
             adapter,
             channels: HashMap::new(),
             login_token: None,
-            password_token: None,
+            password: PasswordTokenState::default(),
         })
     }
 
@@ -1612,7 +1461,7 @@ impl GrammersTransport {
         self.channels
             .get(&channel_id)
             .cloned()
-            .ok_or_else(|| EngineError::Transport("channel আগে বাছতে হবে".into()))
+            .ok_or_else(|| EngineError::Transport("Select a channel first".into()))
     }
 
     fn remember(&mut self, info: ChannelInfo) -> ChannelRef {
@@ -1624,7 +1473,6 @@ impl GrammersTransport {
         reference
     }
 
-    /// গতি সীমা byte/second এ। None বা 0 মানে সীমা নেই।
     pub fn set_rate_limits(
         &mut self,
         upload_bytes_per_sec: Option<u64>,
@@ -1635,7 +1483,6 @@ impl GrammersTransport {
             download_bytes_per_sec.filter(|v| *v > 0);
     }
 
-    /// সীমা ছাড়ালে None, পুরো scan ব্যর্থ নয়।
     fn download_capped(&mut self, channel_id: i64, message_id: i64, cap: u64) -> Option<Vec<u8>> {
         struct Capped {
             buf: Vec<u8>,
@@ -1668,13 +1515,20 @@ impl GrammersTransport {
 
     fn apply_state(&mut self, state: LoginState) -> LoginStep {
         match state {
-            LoginState::Authorized { name, .. } => LoginStep::Authorized { name },
+            LoginState::Authorized { name, .. } => {
+                self.login_token = None;
+                self.password.clear();
+                LoginStep::Authorized { name }
+            }
             LoginState::NeedsCode { token } => {
+                // A fresh code request restarts login, so any
+                // earlier 2FA step no longer applies.
+                self.password.clear();
                 self.login_token = Some(token);
                 LoginStep::NeedsCode
             }
             LoginState::NeedsPassword { token, hint } => {
-                self.password_token = Some(token);
+                self.password.set(token);
                 LoginStep::NeedsPassword { hint }
             }
         }
@@ -1699,9 +1553,7 @@ impl ChannelTransport for GrammersTransport {
         let token = self
             .login_token
             .take()
-            .ok_or_else(|| EngineError::Transport("আগে phone নম্বর দিতে হবে".into()))?;
-        // ভুল code এ token ফেলে দিলে আবার code চাইতে হতো।
-        // ব্যর্থ হলে token ফিরিয়ে রেখে আবার চেষ্টা চলবে।
+            .ok_or_else(|| EngineError::Transport("Enter a phone number first".into()))?;
         match self
             .runtime
             .block_on(self.adapter.submit_code(&token, code))
@@ -1715,24 +1567,53 @@ impl ChannelTransport for GrammersTransport {
     }
 
     fn submit_password(&mut self, password: &str) -> std::result::Result<LoginStep, EngineError> {
-        let token = self
-            .password_token
-            .take()
-            .ok_or_else(|| EngineError::Transport("2FA ধাপে নেই".into()))?;
-        let state = map_err(
-            self.runtime
-                .block_on(self.adapter.submit_password(token, password)),
-        )?;
-        Ok(self.apply_state(state))
+        // Mirror submit_code restoring its token on error: the
+        // password token cannot be restored (check_password
+        // consumes it and it is not Clone), so a transient
+        // error instead marks the step for a fresh-token
+        // refetch on the next attempt. A wrong password still
+        // returns a fresh token via NeedsPassword, and success
+        // clears the state in apply_state.
+        let token = match self.password.take_for_attempt() {
+            Some(PasswordAttempt::Token(token)) => token,
+            Some(PasswordAttempt::Refetch) => {
+                match self.runtime.block_on(self.adapter.fetch_password_token()) {
+                    Ok(token) => token,
+                    // The 2FA state changed under us, so no
+                    // retry at this step can succeed: drop the
+                    // whole login attempt and send the user back
+                    // to the phone step instead of looping on
+                    // refetch.
+                    Err(TelegramError::PasswordStateChanged) => {
+                        self.password.clear();
+                        self.login_token = None;
+                        return Ok(LoginStep::NeedsLogin);
+                    }
+                    Err(e) => {
+                        self.password.note_transient_error();
+                        return Err(EngineError::Transport(e.to_string()));
+                    }
+                }
+            }
+            None => return Err(EngineError::Transport("Not at the 2FA step".into())),
+        };
+        match self
+            .runtime
+            .block_on(self.adapter.submit_password(token, password))
+        {
+            Ok(state) => Ok(self.apply_state(state)),
+            Err(e) => {
+                self.password.note_transient_error();
+                Err(EngineError::Transport(e.to_string()))
+            }
+        }
     }
 
     fn sign_out(&mut self) -> std::result::Result<(), EngineError> {
         let result = map_err(self.runtime.block_on(self.adapter.sign_out()));
-        // পুরনো account এর channel reference আর login token
-        // পরের account এ চলবে না।
         self.channels.clear();
         self.login_token = None;
-        self.password_token = None;
+        self.password.clear();
         result
     }
 
@@ -1753,8 +1634,6 @@ impl ChannelTransport for GrammersTransport {
 
     fn list_channels(&mut self) -> std::result::Result<Vec<ChannelRef>, EngineError> {
         let infos = map_err(self.runtime.block_on(self.adapter.list_channels()))?;
-        // Public channel বাছাইয়ের তালিকায় নয়: encrypted হলেও
-        // part আর record সবার চোখে যাওয়া ঠিক নয়।
         Ok(infos
             .into_iter()
             .filter(|info| info.username.is_none())
@@ -1834,8 +1713,6 @@ impl ChannelTransport for GrammersTransport {
         writer: &mut dyn std::io::Write,
     ) -> std::result::Result<u64, EngineError> {
         let channel = self.channel(channel_id)?;
-        // Sync writer কে async দিকে পৌঁছে দেওয়া ছোট সেতু:
-        // chunk জমিয়ে লেখা, একবারে এক chunk ই RAM এ।
         struct Bridge<'a>(&'a mut dyn std::io::Write);
         impl tokio::io::AsyncWrite for Bridge<'_> {
             fn poll_write(
@@ -1929,10 +1806,6 @@ impl ChannelTransport for GrammersTransport {
             self.runtime
                 .block_on(self.adapter.scan_captions(&channel, None)),
         )?;
-        // সব record document নামানো নয়: descriptor আর snapshot
-        // শুধু নতুন কয়েকটা, journal সব কিন্তু মাপের সীমা সহ।
-        // Channel এ অন্য কেউ বড় document দিলে সেটা RAM ভরবে
-        // না, record টা বাদ যাবে আর engine সতর্কতা দেখাবে।
         let mut descriptor_ids: Vec<i64> = Vec::new();
         let mut snapshot_ids: Vec<i64> = Vec::new();
         for (message, caption) in &captions {
@@ -1944,11 +1817,6 @@ impl ChannelTransport for GrammersTransport {
         }
         descriptor_ids.sort_unstable();
         snapshot_ids.sort_unstable_by(|a, b| b.cmp(a));
-        // Descriptor ছোট (কয়েক KB), তাই অনেকগুলো রাখা যায়:
-        // মাত্র 32টা রাখলে ভুয়া descriptor বন্যা বসিয়ে আসলটা
-        // scan এর বাইরে ঠেলে unlock আটকানো যেত। শুধু
-        // নতুনগুলো রাখলেও flood আসল পুরনোটা ঠেলে দিত,
-        // তাই সবচেয়ে পুরনো 128 আর সবচেয়ে নতুন 128।
         let descriptor_truncated = descriptor_ids.len() > 256;
         let snapshot_truncated = snapshot_ids.len() > 32;
         let keep_descriptors: std::collections::HashSet<i64> = descriptor_ids
@@ -1959,19 +1827,6 @@ impl ChannelTransport for GrammersTransport {
             .collect();
         let keep_snapshots: std::collections::HashSet<i64> =
             snapshot_ids.into_iter().take(32).collect();
-        // Per-record cap এর পাশাপাশি মোট budget: ভুয়া
-        // journal/snapshot বন্যা বসালে প্রতিটা cap এর ভিতরে
-        // থাকলেও মোট RAM অনির্দিষ্ট হতো। নতুন থেকে নামানো
-        // হয় যাতে budget শেষ হলে পুরনোটাই বাদ পড়ে, আর
-        // বাদ পড়া record document=None হয়ে engine কে
-        // index_incomplete জানায় (চুপচাপ এগোনো নয়)।
-        // অজানা TDREC ধরন নামানোই হয় না, engine ওগুলো
-        // ব্যবহার করে না।
-        // বাজেটে অন্তত দুটো পূর্ণ মাপের snapshot: checkpoint
-        // সহ snapshot বড় হলে শুধু বাজেটের কারণে পুরনোটা
-        // document=None হয়ে load আটকে যাবে না (engine ও
-        // chosen এর চেয়ে পুরনো missing snapshot এ লেখা
-        // বন্ধ করে না)।
         let mut snapshot_budget: u64 = 2 * td_core::index::MAX_SNAPSHOT_SCAN_BYTES as u64;
         let mut journal_budget: u64 = 64 * 1024 * 1024;
         let mut documents: std::collections::HashMap<i64, Option<Vec<u8>>> =
@@ -2007,9 +1862,6 @@ impl ChannelTransport for GrammersTransport {
                         let downloaded =
                             self.download_capped(channel_id, message.message_id, allowed);
                         if let Some(remaining) = budget {
-                            // ব্যর্থ/বড় download ও budget খরচ
-                            // ধরা হয়, নইলে অসংখ্য বড় ভুয়া
-                            // record নামানোর চেষ্টাতেই সময় যেত।
                             let spent = downloaded
                                 .as_ref()
                                 .map(|d| d.len() as u64)
@@ -2042,9 +1894,6 @@ impl ChannelTransport for GrammersTransport {
                 document: documents.remove(&message.message_id).flatten(),
             });
         }
-        // Cap এ কাটা পড়া চুপচাপ নয়: engine জানবে scan
-        // অসম্পূর্ণ, unlock ব্যর্থ হলে কারণটা আলাদা বলবে আর
-        // snapshot rollback যাচাই এড়ানো যাবে না।
         if scan_truncated {
             out.push(ScannedMessage {
                 message_id: 0,
@@ -2093,7 +1942,6 @@ impl ChannelTransport for GrammersTransport {
     }
 }
 
-/// Proxy URL ভাঙা অংশ। Credential এখানে থাকে, বাইরে যায় না।
 struct ProxyParts {
     host: String,
     port: u16,
@@ -2101,9 +1949,6 @@ struct ProxyParts {
     password: Option<String>,
 }
 
-/// Percent-decode কঠোরভাবে: ভাঙা `%` escape বা decode এর পর
-/// invalid UTF-8 হলে None। Lossy decode এ credential নীরবে
-/// বদলে যেত, ভুল password দিয়ে auth ব্যর্থ হতো অজানা কারণে।
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2122,8 +1967,6 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// সব resolved ঠিকানা loopback হলেই কেবল true, একটাও
-/// বাইরের হলে বা একটাও না থাকলে false।
 fn all_loopback(addrs: impl Iterator<Item = std::net::IpAddr>) -> bool {
     let mut seen = false;
     for ip in addrs {
@@ -2135,13 +1978,6 @@ fn all_loopback(addrs: impl Iterator<Item = std::net::IpAddr>) -> bool {
     seen
 }
 
-/// Credential plaintext এ পাঠানো নিরাপদ কিনা: literal loopback
-/// IP, অথবা localhost নাম যেটা resolve হয়ে সব ঠিকানাই
-/// loopback। শুধু নাম দেখে বিশ্বাস নয়, hosts/DNS এ localhost
-/// বাইরে বাঁধা থাকলে ধরা পড়বে। অন্য নাম resolve করা হয় না,
-/// fail-closed: loopback এ resolve হওয়া অচেনা নামও বাতিল।
-/// Resolve আর connect এর মাঝে বদলে যাওয়ার (rebinding) সরু
-/// ফাঁক রয়ে যায়, literal IP দিলে সেটাও নেই।
 fn is_loopback_host(host: &str) -> bool {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return ip.is_loopback();
@@ -2157,11 +1993,6 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// CONNECT request line এ বসার আগে SOCKS5 থেকে আসা গন্তব্য
-/// কঠোর যাচাই: bracket সহ IPv6, ঠিকঠাক IPv4, নয়তো নিয়মমাফিক
-/// DNS নাম। `@`, `:`, `/`, `_`, ফাঁকা label, hyphen দিয়ে শুরু/
-/// শেষ label, সব-সংখ্যার ভাঙা IPv4 (999.1.1.1) সব বাতিল,
-/// নইলে upstream proxy authority অন্যভাবে পড়তে পারত।
 fn valid_connect_host(host: &str) -> bool {
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
@@ -2178,7 +2009,6 @@ fn valid_connect_host(host: &str) -> bool {
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
-            // Hex inet_aton রূপ (0x7f000001) DNS নাম নয়।
             || label.to_ascii_lowercase().starts_with("0x")
             || !label
                 .bytes()
@@ -2190,15 +2020,11 @@ fn valid_connect_host(host: &str) -> bool {
             all_numeric = false;
         }
     }
-    // সব label সংখ্যা অথচ IPv4 নয়: inet_aton ধাঁচের অস্পষ্ট
-    // রূপ, proxy ভিন্ন ঠিকানা বুঝতে পারে।
     !all_numeric
 }
 
-/// `scheme://[user[:pass]@]host:port` আকারের proxy URL parse।
-/// Error এ পুরো URL দেওয়া হয় না, credential ফাঁস ঠেকাতে।
 fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
-    let bad = || TelegramError::Config("proxy URL ঠিকমতো পড়া যায়নি".into());
+    let bad = || TelegramError::Config("Could not parse the proxy URL".into());
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let rest = rest.split('/').next().unwrap_or("");
     let (authority, host_port) = match rest.rsplit_once('@') {
@@ -2207,7 +2033,6 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
     };
     let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
         let (host, tail) = stripped.split_once(']').ok_or_else(bad)?;
-        // Bracket এর ভিতরে সত্যিকারের IPv6 ই থাকবে।
         if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(bad());
         }
@@ -2218,10 +2043,6 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
         (host.to_string(), port)
     } else {
         let (host, port) = host_port.rsplit_once(':').ok_or_else(bad)?;
-        // Bracket ছাড়া IPv6 (`http://::1:3128`) URL নিয়মে
-        // অবৈধ আর অস্পষ্ট: port ছাড়া `http://::1` কে host
-        // `:` port 1 বলে পড়া হতো। IPv6 হলে `[::1]:3128`
-        // আকার লাগবে; বাকি host এ colon থাকবে না।
         if host.contains(':') {
             return Err(bad());
         }
@@ -2275,30 +2096,16 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// স্থানীয় SOCKS5 server, যেটা প্রতিটা connection HTTP CONNECT
-/// দিয়ে upstream proxy তে পাঠায়। Grammers শুধু SOCKS5 বোঝে,
-/// কিন্তু অনেক network এ (এই পরীক্ষার VM সহ) শুধু HTTP proxy
-/// থাকে, সরাসরি TCP আটকে যায়। শুধু 127.0.0.1 এ শোনে, আর
-/// প্রতিবার নতুন random password লাগে: loopback হলেও অন্য
-/// local process/user যেন upstream credential দিয়ে tunnel
-/// ব্যবহার করতে না পারে।
 async fn spawn_connect_bridge(upstream: ProxyParts) -> Result<(String, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let local_port = listener.local_addr()?.port();
     let mut secret = [0u8; 16];
     getrandom::fill(&mut secret)
-        .map_err(|e| TelegramError::Config(format!("random source পাওয়া যায়নি: {e}")))?;
+        .map_err(|e| TelegramError::Config(format!("Could not get a random source: {e}")))?;
     let password: String = secret.iter().map(|b| format!("{b:02x}")).collect();
     let upstream = Arc::new(upstream);
     let expected = Arc::new(password.clone());
     let task = tokio::spawn(async move {
-        // একসাথে সীমিত connection: local flood এ FD শেষ
-        // করে bridge মেরে ফেলা যাবে না। Accept error এ
-        // loop মরে না, ছোট বিরতি দিয়ে আবার শোনে।
-        // Handshake আর প্রতিষ্ঠিত tunnel এর permit আলাদা:
-        // password না জানা local connection 32টা tunnel
-        // permit ধরে আসল grammers connection আটকাতে পারবে
-        // না। Handshake নিজেও সীমিত, timeout সহ।
         let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
         let tunnel_permits = Arc::new(tokio::sync::Semaphore::new(32));
         loop {
@@ -2336,7 +2143,6 @@ async fn bridge_one(
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    // Handshake এ timeout, ঝুলে থাকা connection thread আটকাবে না।
     let handshake = tokio::time::timeout(Duration::from_secs(15), async {
         bridge_setup(&mut client, upstream, expected_password).await
     })
@@ -2346,7 +2152,6 @@ async fn bridge_one(
         _ => return Ok(()),
     };
     drop(handshake_permit);
-    // Tunnel permit শুধু password যাচাই পেরোনোর পর।
     let Ok(_tunnel_permit) = tunnel_permits.try_acquire_owned() else {
         return Ok(());
     };
@@ -2364,11 +2169,6 @@ async fn bridge_one(
     Ok(())
 }
 
-/// CONNECT উত্তর header ঠিক terminator পর্যন্ত, এক byte করে:
-/// বেশি পড়লেই সেটা tunnel এর data হারাত। CRLF ছাড়া শুধু LF
-/// দেওয়া proxy ও আছে, সেখানে CRLF খুঁজতে গেলে tunnel byte
-/// গিলে ফেলত। Terminator ছাড়া cap পেরোলে বা EOF এলে error,
-/// বাকি header কে tunnel data বলে চালানো নয়।
 async fn read_connect_response<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2397,7 +2197,7 @@ async fn bridge_setup(
 ) -> std::io::Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // SOCKS5 greeting: version, method count, methods।
+    // SOCKS5 greeting: version, method count, methods.
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
     if head[0] != 5 {
@@ -2405,7 +2205,6 @@ async fn bridge_setup(
     }
     let mut methods = vec![0u8; head[1] as usize];
     client.read_exact(&mut methods).await?;
-    // Username/password (RFC 1929) ছাড়া কোনো method নয়।
     if !methods.contains(&2) {
         client.write_all(&[5, 0xff]).await?;
         return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -2422,7 +2221,6 @@ async fn bridge_setup(
     client.read_exact(&mut pass_len).await?;
     let mut password = vec![0u8; pass_len[0] as usize];
     client.read_exact(&mut password).await?;
-    // দৈর্ঘ্য মিলিয়ে সব byte তুলনা, আগেভাগে থামা নয়।
     let expected = expected_password.as_bytes();
     let mut diff = (username.len() != 2) as u8 | (password.len() != expected.len()) as u8;
     diff |= username.first().copied().unwrap_or(0) ^ b't';
@@ -2436,7 +2234,7 @@ async fn bridge_setup(
     }
     client.write_all(&[1, 0]).await?;
 
-    // Request: version, command(connect=1), reserved, addr type।
+    // Request: version, command(connect=1), reserved, addr type.
     let mut req = [0u8; 4];
     client.read_exact(&mut req).await?;
     if req[0] != 5 || req[1] != 1 {
@@ -2454,8 +2252,6 @@ async fn bridge_setup(
             client.read_exact(&mut len).await?;
             let mut name = vec![0u8; len[0] as usize];
             client.read_exact(&mut name).await?;
-            // Invalid UTF-8 lossy বদলে অন্য host বানানো নয়:
-            // ফাঁকা রেখে নিচের যাচাইয়ে বাতিল হবে।
             String::from_utf8(name).unwrap_or_default()
         }
         4 => {
@@ -2471,17 +2267,11 @@ async fn bridge_setup(
     let mut port_bytes = [0u8; 2];
     client.read_exact(&mut port_bytes).await?;
     let port = u16::from_be_bytes(port_bytes);
-    // এই tunnel শুধু Telegram DC র জন্য, port 443 ছাড়া নয়।
-    // স্থানীয় অন্য process এটা দিয়ে যেকোনো জায়গায় যাবে না।
-    // Host কঠোর DNS/IP আকারে না হলে CONNECT request line এ
-    // বসবে না: CRLF header injection ছাড়াও `@`/`:` জাতীয়
-    // authority গোলমাল upstream proxy অন্যভাবে পড়তে পারত।
     if port != 443 || !valid_connect_host(&host) {
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
 
-    // Upstream HTTP proxy তে CONNECT tunnel।
     let mut tunnel =
         tokio::net::TcpStream::connect((upstream.host.as_str(), upstream.port)).await?;
     let mut request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
@@ -2531,10 +2321,13 @@ mod tests {
         restrict_session_permissions(&session).unwrap();
         let mode =
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&own), 0o755, "root এর বাইরের একই নামের folder বদলাবে না");
+        assert_eq!(
+            mode(&own),
+            0o755,
+            "A folder with the same name outside the root must not change"
+        );
         assert_eq!(mode(&session), 0o600);
         assert_eq!(mode(&own.join("session.sqlite-wal")), 0o600);
-        // Symlink session fail-closed, লক্ষ্যের অধিকার বদলায় না।
         let target = base.join("target.sqlite");
         std::fs::write(&target, b"x").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2542,7 +2335,6 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(restrict_session_permissions(&link).is_err());
         assert_eq!(mode(&target), 0o644);
-        // নেই এমন জায়গায় বানাতে না পারলে error, চুপচাপ নয়।
         let missing = base.join("no-such-dir").join("session.sqlite");
         assert!(restrict_session_permissions(&missing).is_err());
         let _ = std::fs::remove_dir_all(&base);
@@ -2566,25 +2358,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("td-wal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // নেই: খালি।
         assert_eq!(
             read_session_wal(&dir.join("nope-wal")).unwrap(),
             Vec::<u8>::new()
         );
-        // আছে: আসল byte।
         std::fs::write(dir.join("s-wal"), b"wal").unwrap();
         assert_eq!(read_session_wal(&dir.join("s-wal")).unwrap(), b"wal");
-        // Directory পড়তে গেলে error, খালি WAL বলে চালানো নয়।
         assert!(read_session_wal(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shutdown_drops_client_before_session_wrap() {
-        // Client session Arc ধরে রাখে; shutdown এ wrap এর
-        // আগে ওটা না ফেললে Windows এ plaintext session/WAL
-        // delete sharing violation এ আটকায়। Connect নিজে
-        // network এ যায় না, pool task shutdown এ abort হয়।
         let dir = std::env::temp_dir().join(format!("td-shutdown-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2604,7 +2389,7 @@ mod tests {
         runtime.block_on(adapter.shutdown()).unwrap();
         assert!(
             adapter.client.is_none(),
-            "wrap এর আগে client/session handle ছাড়তে হবে"
+            "Client/session handles must be released before wrapping"
         );
         drop(adapter);
         drop(runtime);
@@ -2613,8 +2398,6 @@ mod tests {
 
     #[test]
     fn own_state_folder_only_for_permission_tightening() {
-        // 0700/ACL শুধু নিজের state folder এ, ব্যবহারকারীর
-        // অন্য folder এ নয়।
         let roots = vec![
             std::path::PathBuf::from("/home/u"),
             std::path::PathBuf::from("/home/u/AppData/Local"),
@@ -2675,7 +2458,6 @@ mod tests {
         let plain = parse_proxy_url("socks5://127.0.0.1:1080").unwrap();
         assert!(plain.username.is_none());
         assert!(parse_proxy_url("proxy.example:3128").is_err());
-        // Bracket ছাড়া IPv6 বাতিল, bracket সহ ঠিকঠাক।
         assert!(parse_proxy_url("http://::1:3128").is_err());
         assert!(parse_proxy_url("http://::1").is_err());
         assert!(parse_proxy_url("socks5://2001:db8::1:1080").is_err());
@@ -2684,8 +2466,6 @@ mod tests {
         assert_eq!(v6.port, 3128);
         assert!(parse_proxy_url("http://[not-an-ip]:3128").is_err());
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
-        // Invalid UTF-8 বা ভাঙা percent escape credential এ
-        // lossy বদল নয়, পুরো URL বাতিল। ঠিক UTF-8 চলবে।
         assert!(parse_proxy_url("http://user:%FF@127.0.0.1:3128").is_err());
         assert!(parse_proxy_url("http://user:p%zz@127.0.0.1:3128").is_err());
         assert!(parse_proxy_url("http://user:p%@127.0.0.1:3128").is_err());
@@ -2702,7 +2482,7 @@ mod tests {
             "localhost",
             "a-b.example",
         ] {
-            assert!(valid_connect_host(good), "{good} চলার কথা");
+            assert!(valid_connect_host(good), "{good} should work");
         }
         for bad in [
             "",
@@ -2723,7 +2503,7 @@ mod tests {
             "[not-an-ip]",
             "2001:db8::1",
         ] {
-            assert!(!valid_connect_host(bad), "{bad:?} বাতিল হওয়ার কথা");
+            assert!(!valid_connect_host(bad), "{bad:?} should be rejected");
         }
         assert!(is_loopback_host("127.0.0.2"));
         assert!(is_loopback_host("::1"));
@@ -2731,7 +2511,6 @@ mod tests {
         assert!(!is_loopback_host("192.168.1.1"));
         assert!(!is_loopback_host("proxy.example"));
         assert!(!is_loopback_host("localhost.evil.example"));
-        // Resolve হয়ে একটা বাইরের ঠিকানা থাকলেই বাতিল।
         assert!(all_loopback(
             ["127.0.0.1", "::1"].iter().map(|s| s.parse().unwrap())
         ));
@@ -2749,8 +2528,6 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        // Header আর tunnel data একই buffer এ: header এর পরের
-        // byte একটাও পড়া যাবে না, CRLF আর LF দুই রূপেই।
         for header in [
             &b"HTTP/1.1 200 OK\r\nProxy-Agent: x\r\n\r\n"[..],
             &b"HTTP/1.1 200 OK\n\n"[..],
@@ -2767,7 +2544,6 @@ mod tests {
             assert_eq!(response, header);
             assert_eq!(rest, b"TUNNEL-DATA");
         }
-        // Terminator ছাড়া EOF/cap: বাকিটা tunnel বলে চালানো নয়।
         let eof = runtime.block_on(async {
             let mut cursor = Cursor::new(b"HTTP/1.1 200 OK\r\n".to_vec());
             read_connect_response(&mut cursor).await
@@ -2792,8 +2568,6 @@ mod tests {
         assert!(config.validate().is_err());
         config.proxy_url = Some("http://127.0.0.1:3128".into());
         assert!(config.validate().is_ok());
-        // Credential সহ http proxy দূরের host এ plaintext:
-        // reject। Loopback এ ঠিক আছে।
         config.proxy_url = Some("http://user:pass@proxy.example:3128".into());
         assert!(config.validate().is_err());
         config.proxy_url = Some("http://user:pass@127.0.0.1:3128".into());
@@ -2828,7 +2602,7 @@ mod tests {
             reader.read(&mut buf).await
         });
         crate::install::set_metered_now(false);
-        assert!(result.is_err(), "metered হলে upload reader থামবে");
+        assert!(result.is_err(), "The upload reader must stop when metered");
         let ok = runtime.block_on(async {
             let mut reader = ThrottledReader::new(Cursor::new(vec![1u8; 64]), None);
             let mut buf = [0u8; 8];
@@ -2850,8 +2624,6 @@ mod tests {
                 caused_by: None,
             }),
         };
-        // 60 second এর বেশি হলেও পুরো সময়, default AutoSleep
-        // এখানে হাল ছেড়ে দিত।
         assert_eq!(
             policy.should_retry(&ctx),
             ControlFlow::Continue(Duration::from_secs(3600))
@@ -2912,7 +2684,6 @@ mod tests {
             let password = parts.password.clone().unwrap();
             assert_eq!(password.len(), 32);
 
-            // No-auth শুধু দিলে ফিরিয়ে দেওয়া।
             let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
                 .await
                 .unwrap();
@@ -2921,7 +2692,6 @@ mod tests {
             client.read_exact(&mut reply).await.unwrap();
             assert_eq!(reply, [5, 0xff]);
 
-            // ভুল password এ auth ব্যর্থ।
             let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
                 .await
                 .unwrap();
@@ -2935,8 +2705,6 @@ mod tests {
             client.read_exact(&mut reply).await.unwrap();
             assert_eq!(reply, [1, 1]);
 
-            // ঠিক password এ auth পাস; তারপর 443 নয় এমন port
-            // আগের নিয়মেই আটকায় (upstream এ যাওয়ার আগেই)।
             let mut client = tokio::net::TcpStream::connect(("127.0.0.1", parts.port))
                 .await
                 .unwrap();
@@ -2957,6 +2725,115 @@ mod tests {
             assert_eq!(denied[1], 2);
             task.abort();
         });
+    }
+
+    #[test]
+    fn password_step_survives_transient_errors() {
+        let mut state = PasswordTokenState::<&str>::default();
+        // Not at the step yet.
+        assert!(state.take_for_attempt().is_none());
+        // Code accepted, password needed: the stored token is
+        // used for the first attempt.
+        state.set("token-1");
+        assert!(matches!(
+            state.take_for_attempt(),
+            Some(PasswordAttempt::Token("token-1"))
+        ));
+        // Transient error consumed that token: the next attempt
+        // refetches instead of reporting "Not at the 2FA step",
+        // and a failed refetch keeps it that way.
+        state.note_transient_error();
+        assert!(matches!(
+            state.take_for_attempt(),
+            Some(PasswordAttempt::Refetch)
+        ));
+        state.note_transient_error();
+        assert!(matches!(
+            state.take_for_attempt(),
+            Some(PasswordAttempt::Refetch)
+        ));
+        // Wrong password returns a fresh token, used directly.
+        state.set("token-2");
+        assert!(matches!(
+            state.take_for_attempt(),
+            Some(PasswordAttempt::Token("token-2"))
+        ));
+        // Success (or sign-out / a fresh code request) clears
+        // the step entirely.
+        state.note_transient_error();
+        state.clear();
+        assert!(state.take_for_attempt().is_none());
+    }
+
+    #[test]
+    fn password_token_validation_rejects_changed_2fa_state() {
+        fn password() -> tl::types::account::Password {
+            tl::types::account::Password {
+                has_recovery: false,
+                has_secure_values: false,
+                has_password: true,
+                current_algo: Some(
+                    tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+                        tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow {
+                            salt1: vec![1],
+                            salt2: vec![2],
+                            g: 3,
+                            p: vec![4],
+                        },
+                    ),
+                ),
+                srp_b: Some(vec![5]),
+                srp_id: Some(6),
+                hint: None,
+                email_unconfirmed_pattern: None,
+                new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+                new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+                secure_random: vec![7],
+                pending_reset_date: None,
+                login_email_pattern: None,
+            }
+        }
+        // A complete result wraps as a token.
+        assert!(validate_password_token(password()).is_ok());
+        // Each field grammers unwraps (or panics on) missing
+        // or empty is a clean restart-login error, not a token
+        // that panics in check_password.
+        let mut changed = password();
+        changed.has_password = false;
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
+        let mut changed = password();
+        changed.current_algo = None;
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
+        let mut changed = password();
+        changed.current_algo = Some(tl::enums::PasswordKdfAlgo::Unknown);
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
+        let mut changed = password();
+        changed.srp_b = None;
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
+        let mut changed = password();
+        changed.srp_b = Some(Vec::new());
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
+        let mut changed = password();
+        changed.srp_id = None;
+        assert!(matches!(
+            validate_password_token(changed),
+            Err(TelegramError::PasswordStateChanged)
+        ));
     }
 
     #[test]
