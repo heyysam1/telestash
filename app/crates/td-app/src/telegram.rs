@@ -2101,32 +2101,98 @@ struct ProxyParts {
     password: Option<String>,
 }
 
-fn percent_decode(text: &str) -> String {
+/// Percent-decode কঠোরভাবে: ভাঙা `%` escape বা decode এর পর
+/// invalid UTF-8 হলে None। Lossy decode এ credential নীরবে
+/// বদলে যেত, ভুল password দিয়ে auth ব্যর্থ হতো অজানা কারণে।
+fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                out.push(value);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let value = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
+/// সব resolved ঠিকানা loopback হলেই কেবল true, একটাও
+/// বাইরের হলে বা একটাও না থাকলে false।
+fn all_loopback(addrs: impl Iterator<Item = std::net::IpAddr>) -> bool {
+    let mut seen = false;
+    for ip in addrs {
+        seen = true;
+        if !ip.is_loopback() {
+            return false;
+        }
+    }
+    seen
+}
+
+/// Credential plaintext এ পাঠানো নিরাপদ কিনা: literal loopback
+/// IP, অথবা localhost নাম যেটা resolve হয়ে সব ঠিকানাই
+/// loopback। শুধু নাম দেখে বিশ্বাস নয়, hosts/DNS এ localhost
+/// বাইরে বাঁধা থাকলে ধরা পড়বে। অন্য নাম resolve করা হয় না,
+/// fail-closed: loopback এ resolve হওয়া অচেনা নামও বাতিল।
+/// Resolve আর connect এর মাঝে বদলে যাওয়ার (rebinding) সরু
+/// ফাঁক রয়ে যায়, literal IP দিলে সেটাও নেই।
 fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower != "localhost" && !lower.ends_with(".localhost") {
+        return false;
+    }
+    use std::net::ToSocketAddrs;
+    match (host, 0).to_socket_addrs() {
+        Ok(addrs) => all_loopback(addrs.map(|addr| addr.ip())),
+        Err(_) => false,
+    }
+}
+
+/// CONNECT request line এ বসার আগে SOCKS5 থেকে আসা গন্তব্য
+/// কঠোর যাচাই: bracket সহ IPv6, ঠিকঠাক IPv4, নয়তো নিয়মমাফিক
+/// DNS নাম। `@`, `:`, `/`, `_`, ফাঁকা label, hyphen দিয়ে শুরু/
+/// শেষ label, সব-সংখ্যার ভাঙা IPv4 (999.1.1.1) সব বাতিল,
+/// নইলে upstream proxy authority অন্যভাবে পড়তে পারত।
+fn valid_connect_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let mut all_numeric = true;
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            // Hex inet_aton রূপ (0x7f000001) DNS নাম নয়।
+            || label.to_ascii_lowercase().starts_with("0x")
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_numeric = false;
+        }
+    }
+    // সব label সংখ্যা অথচ IPv4 নয়: inet_aton ধাঁচের অস্পষ্ট
+    // রূপ, proxy ভিন্ন ঠিকানা বুঝতে পারে।
+    !all_numeric
 }
 
 /// `scheme://[user[:pass]@]host:port` আকারের proxy URL parse।
@@ -2155,8 +2221,11 @@ fn parse_proxy_url(url: &str) -> Result<ProxyParts> {
     }
     let (username, password) = match authority {
         Some(auth) => match auth.split_once(':') {
-            Some((user, pass)) => (Some(percent_decode(user)), Some(percent_decode(pass))),
-            None => (Some(percent_decode(auth)), None),
+            Some((user, pass)) => (
+                Some(percent_decode(user).ok_or_else(bad)?),
+                Some(percent_decode(pass).ok_or_else(bad)?),
+            ),
+            None => (Some(percent_decode(auth).ok_or_else(bad)?), None),
         },
         None => (None, None),
     };
@@ -2374,7 +2443,9 @@ async fn bridge_setup(
             client.read_exact(&mut len).await?;
             let mut name = vec![0u8; len[0] as usize];
             client.read_exact(&mut name).await?;
-            String::from_utf8_lossy(&name).into_owned()
+            // Invalid UTF-8 lossy বদলে অন্য host বানানো নয়:
+            // ফাঁকা রেখে নিচের যাচাইয়ে বাতিল হবে।
+            String::from_utf8(name).unwrap_or_default()
         }
         4 => {
             let mut ip = [0u8; 16];
@@ -2391,8 +2462,10 @@ async fn bridge_setup(
     let port = u16::from_be_bytes(port_bytes);
     // এই tunnel শুধু Telegram DC র জন্য, port 443 ছাড়া নয়।
     // স্থানীয় অন্য process এটা দিয়ে যেকোনো জায়গায় যাবে না।
-    // Host এ CRLF থাকলে CONNECT request এ header ঢুকে যেত।
-    if port != 443 || host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // Host কঠোর DNS/IP আকারে না হলে CONNECT request line এ
+    // বসবে না: CRLF header injection ছাড়াও `@`/`:` জাতীয়
+    // authority গোলমাল upstream proxy অন্যভাবে পড়তে পারত।
+    if port != 443 || !valid_connect_host(&host) {
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
@@ -2592,6 +2665,63 @@ mod tests {
         assert!(plain.username.is_none());
         assert!(parse_proxy_url("proxy.example:3128").is_err());
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+        // Invalid UTF-8 বা ভাঙা percent escape credential এ
+        // lossy বদল নয়, পুরো URL বাতিল। ঠিক UTF-8 চলবে।
+        assert!(parse_proxy_url("http://user:%FF@127.0.0.1:3128").is_err());
+        assert!(parse_proxy_url("http://user:p%zz@127.0.0.1:3128").is_err());
+        assert!(parse_proxy_url("http://user:p%@127.0.0.1:3128").is_err());
+        let utf8 = parse_proxy_url("http://user:p%C3%A9@127.0.0.1:3128").unwrap();
+        assert_eq!(utf8.password.as_deref(), Some("pé"));
+    }
+
+    #[test]
+    fn connect_host_and_loopback_validation() {
+        for good in [
+            "149.154.167.51",
+            "[2001:db8::1]",
+            "dc1.telegram.org",
+            "localhost",
+            "a-b.example",
+        ] {
+            assert!(valid_connect_host(good), "{good} চলার কথা");
+        }
+        for bad in [
+            "",
+            "evil.com\r\nInjected: 1",
+            "user@evil.com",
+            "evil.com:443",
+            "evil.com/path",
+            "evil_host.com",
+            "-evil.com",
+            "evil-.com",
+            "evil..com",
+            ".evil.com",
+            "evil.com.",
+            "999.1.1.1",
+            "1.2.3",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "[not-an-ip]",
+            "2001:db8::1",
+        ] {
+            assert!(!valid_connect_host(bad), "{bad:?} বাতিল হওয়ার কথা");
+        }
+        assert!(is_loopback_host("127.0.0.2"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("192.168.1.1"));
+        assert!(!is_loopback_host("proxy.example"));
+        assert!(!is_loopback_host("localhost.evil.example"));
+        // Resolve হয়ে একটা বাইরের ঠিকানা থাকলেই বাতিল।
+        assert!(all_loopback(
+            ["127.0.0.1", "::1"].iter().map(|s| s.parse().unwrap())
+        ));
+        assert!(!all_loopback(
+            ["127.0.0.1", "203.0.113.7"]
+                .iter()
+                .map(|s| s.parse().unwrap())
+        ));
+        assert!(!all_loopback(std::iter::empty()));
     }
 
     #[test]

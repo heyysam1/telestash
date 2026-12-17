@@ -1210,7 +1210,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         self.ensure_ready()?;
         self.prune_queued();
-        let size = size.min((MAX_FRAME / 2) as u32) as usize;
+        let size = (size as usize).min(MAX_READ);
         let staged = self
             .staged_lock()
             .get(&staged_key(path))
@@ -1996,15 +1996,29 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     }
 }
 
+/// এক read এ সর্বোচ্চ byte: IPC frame এর অর্ধেক, যাতে উত্তর
+/// এক frame এ ধরে। Caller cap করলেও read_range নিজে আবার
+/// cap করে, অন্য পথে বড় size এলেও allocation সীমিত থাকে।
+const MAX_READ: usize = MAX_FRAME / 2;
+
 fn read_range(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
     let file = std::fs::File::open(path).map_err(|_| VfsError::Io)?;
     read_range_file(file, offset, size)
 }
 
 fn read_range_file(mut file: std::fs::File, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
+    // File এর বাকি অংশের বেশি allocation নয়: EOF এর পরে বা
+    // ছোট file এ বড় size চাইলেও buffer ছোটই থাকে।
+    let remaining = file
+        .metadata()
+        .map(|m| m.len().saturating_sub(offset))
+        .map_err(|_| VfsError::Io)?;
+    let size = (size.min(MAX_READ) as u64).min(remaining) as usize;
     file.seek(SeekFrom::Start(offset))
         .map_err(|_| VfsError::Io)?;
-    let mut buf = vec![0u8; size];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| VfsError::Io)?;
+    buf.resize(size, 0);
     let mut filled = 0;
     while filled < size {
         match file.read(&mut buf[filled..]) {
@@ -3703,6 +3717,25 @@ mod tests {
                 .values()
                 .any(|f| f.name.contains("telestash-move")));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_caps_allocation() {
+        let dir = std::env::temp_dir().join(format!("td-read-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((MAX_READ + 10) as u64).unwrap();
+        drop(file);
+        // যত বড় size-ই চাওয়া হোক, এক read MAX_READ এর বেশি নয়।
+        let data = read_range(&path, 0, usize::MAX).unwrap();
+        assert_eq!(data.len(), MAX_READ);
+        // EOF এর পরে ফাঁকা, allocation ও নয়।
+        assert!(read_range(&path, (MAX_READ + 100) as u64, usize::MAX)
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
