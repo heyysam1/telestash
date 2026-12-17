@@ -10,8 +10,6 @@ description = "Tele Stash tiny always-on service holding the T: drive (Windows)"
 [target.'cfg(windows)'.build-dependencies]
 winfsp = "0.12"
 
-# Service শুধু Windows এ td-mount ব্যবহার করে; অন্য
-# platform এ dependency রাখলে unused warning আসে।
 [target.'cfg(windows)'.dependencies]
 td-mount = { path = "../td-mount" }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_Threading"] }
