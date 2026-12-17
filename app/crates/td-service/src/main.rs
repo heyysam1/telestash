@@ -93,6 +93,21 @@ mod registry {
             data_len: u32,
         ) -> i32;
         fn RegCloseKey(key: *mut c_void) -> i32;
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
     }
 
     const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
@@ -155,17 +170,53 @@ mod registry {
         }
     }
 
-    /// Drive owner user এর SID (M2)। আলাদা key
+    /// মানটা registry তে আদৌ আছে কিনা, ধরন যাই হোক।
+    /// Owner pin এর ক্ষেত্রে "নেই" আর "আছে কিন্তু নষ্ট"
+    /// আলাদা: নষ্ট pin first-claim এ ফিরবে না।
+    fn value_present(subkey: &str, value_name: &str) -> bool {
+        let sub_key = wide(subkey);
+        let value = wide(value_name);
+        unsafe {
+            let mut key: *mut c_void = std::ptr::null_mut();
+            // KEY_QUERY_VALUE = 0x0001
+            let status = RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                sub_key.as_ptr(),
+                0,
+                0x0001,
+                &mut key,
+            );
+            if status != 0 || key.is_null() {
+                return false;
+            }
+            let status = RegQueryValueExW(
+                key,
+                value.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            RegCloseKey(key);
+            status == 0
+        }
+    }
+
+    /// Drive owner pin এর অবস্থা (M2)। আলাদা key
     /// HKLM\SOFTWARE\TeleStashService এ থাকে, যেখানে
     /// সাধারণ user এর modify নেই (installer default ACL
     /// রাখে): DriveLetter এর users-modify key তে রাখলে
     /// যেকেউ owner বদলে drive দখল করতে পারত। Service
     /// SYSTEM বলে লিখতে পারে, app/user শুধু পড়তে পারে।
     /// Owner বদল admin এর কাজ: মান মুছে service restart।
-    pub fn owner_sid() -> Option<String> {
-        let sid = read_string_from(r"SOFTWARE\TeleStashService", "OwnerSid")?;
-        // আকার যাচাই pipe নামের নিয়মেই: নষ্ট মান owner নয়।
-        td_mount::ipc::pipe_name_for_sid(&sid).map(|_| sid)
+    /// মান আছে কিন্তু আকার মেলেনি/পড়া যায়নি (ভুল ধরন,
+    /// ফাঁকা, অতিরিক্ত লম্বা) হলে Invalid: সেটাকে "pin
+    /// নেই" ধরে first-claim খুললে নষ্ট pin ই দখলের পথ
+    /// হতো, তাই fail-closed।
+    pub fn owner_pin() -> td_mount::ipc::OwnerPin {
+        let raw = read_string_from(r"SOFTWARE\TeleStashService", "OwnerSid");
+        let present = raw.is_some() || value_present(r"SOFTWARE\TeleStashService", "OwnerSid");
+        td_mount::ipc::OwnerPin::from_stored(raw.as_deref(), present)
     }
 
     /// প্রথম owner দাবি স্থায়ী করা। ব্যর্থ হলে false,
@@ -174,9 +225,13 @@ mod registry {
         if td_mount::ipc::pipe_name_for_sid(sid).is_none() {
             return false;
         }
-        // আগেই owner থাকলে বদলানো নয়: দাবি একবারই।
-        if let Some(existing) = owner_sid() {
-            return existing == sid;
+        // আগেই বৈধ owner থাকলে বদলানো নয়: দাবি একবারই।
+        // নষ্ট pin থাকলেও ওপরে লেখা নয়: সেটা সারানো
+        // installer/admin এর কাজ, first-claim এর নয়।
+        match owner_pin() {
+            td_mount::ipc::OwnerPin::Pinned(existing) => return existing == sid,
+            td_mount::ipc::OwnerPin::Invalid => return false,
+            td_mount::ipc::OwnerPin::Unpinned => {}
         }
         let sub_key = wide(r"SOFTWARE\TeleStashService");
         let value_name = wide("OwnerSid");
@@ -208,7 +263,7 @@ mod registry {
                 (data.len() * 2) as u32,
             );
             RegCloseKey(key);
-            status == 0 && owner_sid().as_deref() == Some(sid)
+            status == 0 && owner_pin().pinned_sid() == Some(sid)
         }
     }
 }
@@ -326,7 +381,7 @@ mod win_service {
         }
         let host = td_mount::win::mount_drive_with_owner(
             &mount_point,
-            super::registry::owner_sid(),
+            super::registry::owner_pin(),
             Some(std::sync::Arc::new(|sid: &str| {
                 super::registry::write_owner_sid(sid)
             })),
@@ -480,7 +535,7 @@ fn main() {
     };
     let _host = match td_mount::win::mount_drive_with_owner(
         &mount_point,
-        registry::owner_sid(),
+        registry::owner_pin(),
         Some(std::sync::Arc::new(|sid: &str| {
             registry::write_owner_sid(sid)
         })),
