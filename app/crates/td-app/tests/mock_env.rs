@@ -957,6 +957,54 @@ fn rename_move_folder_and_file_survive_reload() {
     assert_eq!(fresh.download_file(file_id, NOW).unwrap(), b"jpeg");
 }
 
+#[test]
+fn rename_move_trash_dest_must_be_real_destination() {
+    let (_server, mut engine, _codes, _channel) = setup_owner();
+    let folder = engine.create_folder(ROOT_FOLDER_ID, "Dest", NOW).unwrap();
+    let other = engine.create_folder(ROOT_FOLDER_ID, "Other", NOW).unwrap();
+    upload(&mut engine, "src.txt", b"src");
+    upload(&mut engine, "victim.txt", b"victim");
+    let id_of = |engine: &Engine<MockTransport>, name: &str| {
+        engine
+            .index
+            .files
+            .values()
+            .find(|f| f.name == name && !f.trashed)
+            .unwrap()
+            .id
+    };
+    let src = id_of(&engine, "src.txt");
+    let victim = id_of(&engine, "victim.txt");
+    // ভুল folder এর, বা নাম না মেলা file trash_dest দিলে
+    // rename ব্যর্থ, সম্পর্কহীন file trash হয় না।
+    assert!(engine
+        .rename_move_file(src, folder, "victim.txt", Some(victim), NOW)
+        .is_err());
+    assert!(engine
+        .rename_move_file(src, ROOT_FOLDER_ID, "renamed.txt", Some(victim), NOW)
+        .is_err());
+    assert!(!engine.index.files[&victim].trashed);
+    assert_eq!(engine.index.files[&src].name, "src.txt");
+    // Folder এর ক্ষেত্রেও একই: গন্তব্য parent এ না থাকা বা
+    // নাম না মেলা folder trash হয় না।
+    let nested = engine.create_folder(folder, "Nested", NOW).unwrap();
+    assert!(engine
+        .rename_move_folder(other, ROOT_FOLDER_ID, "Nested", Some(nested), NOW)
+        .is_err());
+    assert!(!engine.index.folders[&nested].trashed);
+    assert!(engine
+        .rename_move_folder(other, ROOT_FOLDER_ID, "Renamed", Some(folder), NOW)
+        .is_err());
+    assert!(!engine.index.folders[&other].trashed);
+    assert!(!engine.index.folders[&folder].trashed);
+    // সত্যিকারের গন্তব্য হলে replace ঠিকই হয়।
+    engine
+        .rename_move_file(src, ROOT_FOLDER_ID, "victim.txt", Some(victim), NOW)
+        .unwrap();
+    assert!(engine.index.files[&victim].trashed);
+    assert_eq!(engine.index.files[&src].name, "victim.txt");
+}
+
 // ------------------------------------------------------------------
 // Lock, passphrase বদল, recovery code
 // ------------------------------------------------------------------
