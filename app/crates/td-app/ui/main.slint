@@ -1,9 +1,3 @@
-// Tele Stash UI, Stitch design export এর 36 screen ধরে বানানো।
-// Window 440x640 fixed, dark আর light, software renderer।
-// রঙ/মাপ design system থেকে: কালো #0A0A0A,
-// card #171717, লেখা #F2EFE9, accent #F23A1D থেকে #FF6A2B,
-// light background #F4F2EE, card সাদা, লেখা #171615।
-// কোনো dummy data নেই: আসল data না থাকলে শূন্য আর খালি অবস্থা দেখায়।
 
 import { ScrollView } from "std-widgets.slint";
 
@@ -386,8 +380,6 @@ component LockGlyph inherits Rectangle {
     }
 }
 
-// Recovery code দিয়ে unlock এর পর নতুন passphrase বসানোর card।
-// শুধু ওই অবস্থাতেই দেখা যায়, বাকি সময় design আগের মতোই।
 component ResetPassphraseCard inherits Card {
     in property <string> status-text: "";
     in-out property <string> input-text;
@@ -424,7 +416,6 @@ component ResetPassphraseCard inherits Card {
     }
 }
 
-// ---- Main window, uploading আর recent দুই অবস্থা ----
 
 component MainPage inherits VerticalLayout {
     in property <bool> uploading: false;
@@ -684,7 +675,6 @@ component HeatCell inherits Rectangle {
     height: 27px;
     border-radius: 4px;
     // design palette: L0 surface-container-high, L1 primary-container,
-    // L2 primary 50%, L3 primary 75% (card এর উপর blend), L4 primary।
     background: level == 0 ? (Theme.dark ? #262626 : #e2ddd6)
         : level == 1 ? (Theme.dark ? #3b140e : #ffe3dc)
         : level == 2 ? (Theme.dark ? #86291a : #f99d8e)
@@ -756,7 +746,6 @@ component ActivityPage inherits VerticalLayout {
         VerticalLayout {
             padding: 16px;
             spacing: 8px;
-            // আসল activity data, level -1 মানে ওই ঘরে দিন নেই।
             for row in 5: HorizontalLayout {
                 spacing: 4px;
                 for col in 7: Rectangle {
@@ -1222,23 +1211,9 @@ component ChannelPage inherits VerticalLayout {
                 BodyText { text: root.channel-text; font-size: 16px; font-weight: 700; }
             }
             Rectangle { }
-            Rectangle {
-                height: 26px;
-                border-radius: 13px;
-                background: Theme.card2;
-                border-width: 1px;
-                border-color: Theme.border;
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 6px;
-                    Rectangle {
-                        width: 8px; height: 8px; border-radius: 4px;
-                        background: Theme.accent; y: 9px;
-                    }
-                    MutedText { text: root.status-text; color: Theme.text; }
-                }
-            }
+            // No status pill here: the status line below the
+            // card already shows the same text (wrapped), and
+            // showing it in both places duplicated every error.
         }
     }
     if root.status-text != "": MutedText { text: root.status-text; wrap: word-wrap; }
@@ -1882,8 +1857,6 @@ component SetupChannelPage inherits VerticalLayout {
             label: "Use existing channel";
             clicked => { root.action("existing-channel"); }
         }
-        // Logo prompt এলে list লুকিয়ে জায়গা ছাড়া হয়, নইলে
-        // prompt এর button 640px window এর নিচে কেটে যেত।
         if root.channels.length > 0 && !root.show-logo-prompt: SmallLabel { text: "YOUR CHANNELS — TAP ONE"; }
         if root.channels.length > 0 && !root.show-logo-prompt: ScrollView {
             height: Math.min(root.channels.length * 52px, 208px);
@@ -2025,7 +1998,6 @@ export component TrayIcon inherits SystemTrayIcon {
     }
 }
 
-// ---- মূল window ----
 
 export component MainWindow inherits Window {
     width: 440px;
