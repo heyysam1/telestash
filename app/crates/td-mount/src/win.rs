@@ -1130,10 +1130,14 @@ impl FileSystemContext for WinFs {
                     .unwrap_or_else(|e| e.into_inner())
                     .enqueue_delete(path, context.directory);
             } else {
+                // মোছার handle টা detached নয়: delete-pending
+                // file ওই handle দিয়ে বন্ধ হওয়া পর্যন্ত পড়া
+                // যায়। বাকি খোলা handle detached, একই path
+                // এ নতুন file বসলে সেটায় যাবে না।
                 self.open_paths
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .detach(&path);
+                    .detach_except(&path, Some(&context.path));
             }
         } else if !context.directory {
             // Handle বন্ধ: লেখা শেষ। FlushFileBuffers ডাকা

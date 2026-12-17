@@ -357,11 +357,28 @@ impl OpenPaths {
     /// একই path এ নতুন file বসলে পুরনো handle সেটায়
     /// পড়া/লেখা করবে না।
     pub fn detach(&mut self, path: &str) {
+        self.detach_except(path, None);
+    }
+
+    /// মোছার ডাক দেওয়া handle টা বাদে বাকি সব detached।
+    /// Windows এ delete-pending file মোছার handle দিয়ে
+    /// বন্ধ হওয়া পর্যন্ত পড়া যায়; ওই handle টাকেও
+    /// detached করলে cleanup এর পরের পড়া (mapped file
+    /// জাতীয়) অকারণে NotFound পেত। বাকি handle detached
+    /// থাকে, একই path এ নতুন file বসলে সেটায় যাবে না।
+    pub fn detach_except(
+        &mut self,
+        path: &str,
+        except: Option<&std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    ) {
         self.entries.retain(|entry| entry.strong_count() > 0);
         for entry in &self.entries {
             let Some(shared) = entry.upgrade() else {
                 continue;
             };
+            if except.is_some_and(|keep| std::sync::Arc::ptr_eq(keep, &shared)) {
+                continue;
+            }
             let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
             if slot
                 .as_deref()
@@ -479,10 +496,15 @@ mod tests {
         open.rename("/Docs", "/Papers", false);
         assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
         assert_eq!(a.lock().unwrap().as_deref(), Some("/Papers/b.txt"));
-        // মোছা হলে খোলা handle detached।
+        // মোছা হলে খোলা handle detached, কিন্তু মোছার
+        // handle টা নিজে নয়: delete-pending file ওই
+        // handle দিয়ে বন্ধ হওয়া পর্যন্ত পড়া যায়।
+        open.detach_except("/Papers/b.txt", Some(&a));
+        assert_eq!(a.lock().unwrap().as_deref(), Some("/Papers/b.txt"));
+        assert_eq!(b.lock().unwrap().as_deref(), None);
+        assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
         open.detach("/Papers/b.txt");
         assert_eq!(a.lock().unwrap().as_deref(), None);
-        assert_eq!(child.lock().unwrap().as_deref(), Some("/Papers/sub/c.txt"));
         // Folding এ byte দৈর্ঘ্য বদলানো নাম: K (Kelvin,
         // ৩ byte) folder K নামে rename হলে ভিতরের handle
         // panic ছাড়াই সরে, ß/SS রূপেও একই।
