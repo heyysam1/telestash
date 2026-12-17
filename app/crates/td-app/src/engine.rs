@@ -163,6 +163,18 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
             "এটা regular file নয়",
         ));
     }
+    #[cfg(unix)]
+    {
+        // O_NONBLOCK শুধু FIFO/device খুলতে গিয়ে আটকে
+        // না থাকার জন্য; regular file নিশ্চিত হলে caller
+        // এর blocking read semantics ফেরত দেওয়া।
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     Ok(file)
 }
 
@@ -1068,6 +1080,7 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
         }
         options.open(path)
     }

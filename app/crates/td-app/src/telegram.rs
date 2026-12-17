@@ -788,10 +788,32 @@ fn restrict_acl_windows(path: &std::path::Path, inheritable: bool) -> Result<()>
 /// shared জায়গা) এর অধিকার বদলানো নয়: Windows ACL আর
 /// Unix 0700 দুটোই শুধু নিজের folder এই বসবে।
 fn is_own_state_folder(parent: &std::path::Path) -> bool {
+    if let Ok(home) = std::env::var("TD_HOME") {
+        let home = std::path::PathBuf::from(home.trim());
+        if home.is_absolute() && parent == home {
+            return true;
+        }
+    }
+    let roots: Vec<std::path::PathBuf> = ["HOME", "USERPROFILE", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    is_own_state_folder_in(parent, &roots)
+}
+
+fn is_own_state_folder_in(parent: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    // শুধু নাম মিললেই নয়: অন্য জায়গার একই নামের folder
+    // (যেমন /tmp/TeleStash) আমাদের নয়, তার অধিকার বদলানো
+    // যাবে না। আসল state থাকে home/profile/local-app-data
+    // এর ঠিক নিচে, অথবা TD_HOME দিয়ে স্পষ্ট বেছে দেওয়া।
     matches!(
         parent.file_name().and_then(|n| n.to_str()),
         Some(".telegram-drive") | Some("TeleStash")
-    )
+    ) && parent
+        .parent()
+        .is_some_and(|grandparent| roots.iter().any(|root| root == grandparent))
 }
 
 /// Unix এ session plaintext এর অধিকার: নিজের state folder
@@ -808,8 +830,15 @@ fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
     let fail =
         |e: std::io::Error| TelegramError::Config(format!("session এর অধিকার আটকানো যায়নি: {e}"));
     if let Some(parent) = session_path.parent() {
-        if is_own_state_folder(parent) && parent.is_dir() {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        if is_own_state_folder(parent) {
+            // Path ধরে chmod নয়: symlink বসানো থাকলে লক্ষ্যের
+            // অধিকার বদলে যেত। Nofollow handle এই অধিকার।
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(parent)
+                .map_err(fail)?;
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(fail)?;
         }
     }
@@ -817,6 +846,7 @@ fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(session_path)
     {
         Ok(_) => {}
@@ -829,9 +859,21 @@ fn restrict_session_permissions(session_path: &std::path::Path) -> Result<()> {
         } else {
             session_sidecar_path(session_path, suffix)
         };
-        if path.exists() {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .map_err(fail)?;
+        // Exists দেখে path ধরে chmod নয়: মাঝে symlink বসালে
+        // লক্ষ্য বদলে যেত। Nofollow handle খুলে তাতেই 0600;
+        // symlink হলে ELOOP, fail-closed। নেই এমন sidecar
+        // শুধু বাদ।
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(fail)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => {}
+            Err(e) => return Err(fail(e)),
         }
     }
     Ok(())
@@ -2405,9 +2447,17 @@ mod tests {
         restrict_session_permissions(&session).unwrap();
         let mode =
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&own), 0o700);
+        assert_eq!(mode(&own), 0o755, "root এর বাইরের একই নামের folder বদলাবে না");
         assert_eq!(mode(&session), 0o600);
         assert_eq!(mode(&own.join("session.sqlite-wal")), 0o600);
+        // Symlink session fail-closed, লক্ষ্যের অধিকার বদলায় না।
+        let target = base.join("target.sqlite");
+        std::fs::write(&target, b"x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = own.join("link.sqlite");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(restrict_session_permissions(&link).is_err());
+        assert_eq!(mode(&target), 0o644);
         // নেই এমন জায়গায় বানাতে না পারলে error, চুপচাপ নয়।
         let missing = base.join("no-such-dir").join("session.sqlite");
         assert!(restrict_session_permissions(&missing).is_err());
@@ -2481,17 +2531,34 @@ mod tests {
     fn own_state_folder_only_for_permission_tightening() {
         // 0700/ACL শুধু নিজের state folder এ, ব্যবহারকারীর
         // অন্য folder এ নয়।
-        assert!(is_own_state_folder(std::path::Path::new(
-            "/home/u/.telegram-drive"
-        )));
-        assert!(is_own_state_folder(std::path::Path::new(
-            "/home/u/AppData/Local/TeleStash"
-        )));
-        assert!(!is_own_state_folder(std::path::Path::new("/home/u")));
-        assert!(!is_own_state_folder(std::path::Path::new(
-            "/home/u/Documents"
-        )));
-        assert!(!is_own_state_folder(std::path::Path::new("/tmp/shared")));
+        let roots = vec![
+            std::path::PathBuf::from("/home/u"),
+            std::path::PathBuf::from("/home/u/AppData/Local"),
+        ];
+        assert!(is_own_state_folder_in(
+            std::path::Path::new("/home/u/.telegram-drive"),
+            &roots
+        ));
+        assert!(is_own_state_folder_in(
+            std::path::Path::new("/home/u/AppData/Local/TeleStash"),
+            &roots
+        ));
+        assert!(!is_own_state_folder_in(
+            std::path::Path::new("/home/u"),
+            &roots
+        ));
+        assert!(!is_own_state_folder_in(
+            std::path::Path::new("/home/u/Documents"),
+            &roots
+        ));
+        assert!(!is_own_state_folder_in(
+            std::path::Path::new("/tmp/TeleStash"),
+            &roots
+        ));
+        assert!(!is_own_state_folder_in(
+            std::path::Path::new("/tmp/shared"),
+            &roots
+        ));
     }
 
     #[test]
