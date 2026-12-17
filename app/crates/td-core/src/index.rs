@@ -1,25 +1,3 @@
-//! Index আর recovery: কোন file কোন folder এ, তার part গুলো কোথায়।
-//!
-//! মূল নীতি: **channel নিজেই source of truth, PC র index
-//! শুধু ফেলে দেওয়ার মতো cache।** তালিকা চার স্তরে থাকে:
-//!
-//! 1. প্রতিটা part এর caption এ encrypted recovery record, 1024
-//!    character সীমার মধ্যে। শুধু caption scan করেই index আবার
-//!    বানানো যায়, snapshot না থাকলেও।
-//! 2. Append-only journal: folder/file এর প্রতিটা পরিবর্তন একটা
-//!    record, পুরনো record edit হয় না। Delete মানে tombstone
-//!    (trash), আসল part মোছা অনেক পরে।
-//! 3. পুরো তালিকার encrypted snapshot, sequence আর আগের snapshot
-//!    এর hash chain সহ, যাতে নষ্ট বা ভুয়া snapshot ধরা পড়ে।
-//! 4. Snapshot আর descriptor channel এর বাইরেও copy (দ্বিতীয়
-//!    channel, Google Drive, recovery kit), কারণ encrypted বলে
-//!    যেকোনো জায়গায় রাখা নিরাপদ।
-//!
-//! SQLite cache পরে আসবে, এখানে ধরন আর নিয়মগুলো test সহ আছে।
-//! সব metadata DMK দিয়ে encrypt হয়ে channel এ যায়, Telegram আসল
-//! নাম বা path দেখে না। Encryption আগের `crypto` module দিয়েই,
-//! নতুন করে বানানো নয়।
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{open_with_master_key, seal_with_master_key, MasterKey};
@@ -31,66 +9,23 @@ pub type FolderId = [u8; 16];
 pub type DriveId = [u8; 16];
 pub type DeviceId = [u8; 16];
 
-/// Root folder এর নির্দিষ্ট পরিচয়, সব drive এই একই।
 pub const ROOT_FOLDER_ID: FolderId = [0u8; 16];
 
-/// Telegram caption এর সীমা free account এ। নকশা এটা ধরেই, Premium
-/// এর বড় caption এর ওপর নির্ভর নয়।
 pub const CAPTION_LIMIT: usize = 1024;
 
-/// Caption এ নাম রাখার সর্বোচ্চ byte। এর চেয়ে লম্বা নাম caption এ
-/// যাবে না, snapshot/journal থেকে ফিরবে, caption-only rebuild এ
-/// তখন অস্থায়ী নাম বসবে।
 pub const MAX_CAPTION_NAME_BYTES: usize = 200;
 
-/// Trash থেকে আসল মোছার আগে grace period: 30 দিন।
 pub const TRASH_GRACE_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// Journal counter/revision/lamport এর ঊর্ধ্বসীমা। আসল ব্যবহারে
-/// এত বড় মান অসম্ভব; সীমা ছাড়া ভুয়া record counter MAX এ
-/// বসিয়ে পরের সব local record একই পরিচয়ে আটকে দিত, আর
-/// revision saturating হয়ে দ্বন্দ্ব যাচাই অর্থহীন হতো।
 pub const MAX_JOURNAL_SEQUENCE: u64 = 1 << 62;
 pub const MAX_REVISION: u64 = 1 << 62;
 
-/// Snapshot এ বসা counter/lamport/sequence এর plausibility
-/// সীমা। Snapshot এক লাফে seen/lamport MAX এর কাছে বসিয়ে
-/// দিলে পরের local record এর পরিচয়ই আটকে যেত (engine
-/// counter সীমায় লেখা বন্ধ করে), অথচ snapshot বাছাইয়ে
-/// ওই ভুয়া snapshot ই সবচেয়ে নতুন বলে জিতত। আসল drive এ
-/// এক ট্রিলিয়ন journal record অসম্ভব; সীমার বাইরের
-/// snapshot নষ্ট ধরে caption/journal rebuild এ ফেরা হয়,
-/// লেখা চিরদিনের জন্য আটকায় না। Journal record এর ক্ষেত্রে
-/// শুধু এই সীমা যথেষ্ট নয় (সীমায় বসালেই পরেরটা আটকাত),
-/// সেখানে `MAX_JOURNAL_JUMP` এর আপেক্ষিক সীমা কাজ করে।
 pub const MAX_PLAUSIBLE_SEQUENCE: u64 = 1 << 40;
 
-/// একটা journal record জানা অবস্থা থেকে counter/lamport এ
-/// সর্বোচ্চ কতটা লাফ দিতে পারবে। আসল record এ লাফ হয়
-/// হারানো journal message বা পোড়ানো counter এর মাপে, আর
-/// পুরো ইতিহাস replay তে মান ধাপে ধাপে বাড়ে; snapshot
-/// থাকলে ভিত্তি snapshot এর seen/lamport। দশ লাখের বেশি
-/// লাফ মানে হয় দশ লাখের বেশি record সত্যিই হারিয়েছে
-/// (scan সীমাই তার চেয়ে ছোট, তালিকা তখন এমনিতেই
-/// অসম্পূর্ণ), নয়তো ভুয়া record seen/lamport বিষিয়ে
-/// পরের সব local লেখা আটকাতে চাইছে। লাফের বাইরের record
-/// seen/lamport না ছুঁয়েই বাতিল হয়, তাই একটা ভুয়া record
-/// drive brick করতে পারে না; সীমায় পৌঁছাতে হলে আক্রমণকারীকে
-/// কার্যত ততগুলো record ই channel এ তুলতে হতো।
 pub const MAX_JOURNAL_JUMP: u64 = 1_000_000;
 
-/// Trash সময় record সময় থেকে এতটার বেশি পেছনে/সামনে হলে
-/// ভুয়া ধরা হয়: আসল client দুটোতেই একই now বসায়, clock
-/// skew এর জন্য দুই দিন ছাড়। Backdate করে grace এড়ানো যাবে না।
 pub const TRASH_TIME_SKEW_SECS: i64 = 2 * 24 * 60 * 60;
 
-/// File/folder এর নাম চলবে কিনা। Drive টা Windows Explorer এ
-/// T: হিসেবে ওঠে, তাই Windows এ চলবে না এমন নাম (সংরক্ষিত
-/// CON/PRN/AUX/NUL/COM1..., শেষে dot বা space, < > : " | ? *
-/// আর control character) আগেই বাতিল, নইলে ওই file Explorer এ
-/// দেখাই যেত না বা অন্য file এর সাথে গুলিয়ে যেত। Path separator
-/// থাকলেও নয়, নাম কখনো path নয়। সর্বোচ্চ 255 UTF-16 unit,
-/// NTFS/WinFsp এর component সীমা।
 pub fn validate_name(name: &str) -> Result<()> {
     let bad = || Err(Error::Malformed("invalid file or folder name"));
     if name.is_empty() || name.trim() != name || name.ends_with('.') {
@@ -107,16 +42,12 @@ pub fn validate_name(name: &str) -> Result<()> {
     }) {
         return bad();
     }
-    // "CON .txt" জাতীয় নামেও Windows stem এর শেষের
-    // space/dot ফেলে reserved ধরতে পারে।
     let stem = name
         .split('.')
         .next()
         .unwrap_or(name)
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
-    // Windows COM¹/LPT² জাতীয় superscript রূপও reserved ধরে,
-    // আর CONIN$/CONOUT$ ও।
     let stem_norm: String = stem
         .chars()
         .map(|c| match c {
@@ -139,29 +70,14 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// নাম মেলানোর চাবি: NFC normalization এর পর lowercase, আবার
-/// NFC। শুধু lowercase এ "café" র NFC (é এক codepoint) আর NFD
-/// (e + combining accent) রূপ আলাদা থেকে যেত, অথচ চোখে একই
-/// নাম, mount এ path দিয়ে খুঁজতে গেলে কোনটা আসবে ঠিক নেই।
-/// NTFS নিজে normalization করে না বলে দুটোই রাখতে পারত, কিন্তু
-/// দেখতে একই দুটো file রাখা ব্যবহারকারীর জন্যই ফাঁদ, তাই এখানে
-/// canonically equivalent নাম একই ধরা হয়। Compatibility রূপ
-/// (ﬁ ligature বনাম fi) আলাদাই থাকে, Windows এও আলাদা।
 pub fn name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    // শুধু lowercase এ ß/SS আর final sigma ς/Σ আলাদা
-    // থেকে যেত, অথচ case-insensitive file system এ একই
-    // নাম। Uppercase হয়ে আবার lowercase করলে ওই জোড়া
-    // মেলে; compatibility ligature (ﬁ) uppercase এ FI
-    // হয়ে যেত বলে সেটা আগেই নিজের রূপে ফেরানো হয়।
     let folded: String = name
         .nfc()
         .collect::<String>()
         .chars()
         .flat_map(|c| match c {
             '\u{fb00}'..='\u{fb06}' => vec![c],
-            // ẞ uppercase এ নিজেই থাকে, lowercase এ ß হয়,
-            // SS এর সাথে মিলত না: দুটোই ss।
             'ß' | 'ẞ' => vec!['s', 's'],
             _ => c.to_uppercase().collect(),
         })
@@ -170,9 +86,6 @@ pub fn name_key(name: &str) -> String {
     folded.nfc().collect()
 }
 
-/// দুটো নাম একই folder এ গুলিয়ে যাবে কিনা। Windows file system
-/// case-insensitive, তাই "Note.txt" আর "note.txt" একই নাম,
-/// Unicode normalization এর ভিন্ন রূপও একই নাম।
 pub fn names_collide(a: &str, b: &str) -> bool {
     name_key(a) == name_key(b)
 }
@@ -181,10 +94,7 @@ pub fn names_collide(a: &str, b: &str) -> bool {
 pub struct FolderEntry {
     pub id: FolderId,
     pub parent: Option<FolderId>,
-    /// আসল নাম, শুধু decrypt করা অবস্থায় memory তে। Channel এ
-    /// নাম কখনো plaintext যাবে না।
     pub name: String,
-    /// বদলালে বাড়ে, দুই device এর দ্বন্দ্ব ধরতে লাগে।
     pub revision: u64,
     pub trashed: bool,
     pub trashed_unix: Option<i64>,
@@ -196,19 +106,11 @@ pub struct FileEntry {
     pub folder: FolderId,
     pub name: String,
     pub manifest: Manifest,
-    /// DMK দিয়ে মোড়ানো file key: (nonce, ciphertext)।
     pub wrapped_file_key: ([u8; 24], Vec<u8>),
-    /// বদলালে বাড়ে, দুই device এর দ্বন্দ্ব ধরতে লাগে।
     pub revision: u64,
-    /// Trash এ আছে কিনা। Delete মানে প্রথমে এটাই, আসল part মোছা
-    /// grace period শেষে।
     pub trashed: bool,
     pub trashed_unix: Option<i64>,
-    /// Part গুলোর Telegram message_id, part index অনুযায়ী সাজানো।
-    /// এটা শুধু ঠিকানা, পরিচয় নয়: channel বদলালে ঠিকানা নতুন
-    /// করে মেলানো যায়, file_id একই থাকে।
     pub part_addresses: Vec<(u32, i64)>,
-    /// যেসব part channel এ পাওয়া যায়নি। খালি মানেই সম্পূর্ণ।
     pub missing_parts: Vec<u32>,
 }
 
@@ -218,37 +120,16 @@ impl FileEntry {
     }
 }
 
-/// পুরো তালিকা। PC তে এটা cache, channel থেকে যেকোনো সময় আবার
-/// বানানো যায়।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriveIndex {
     pub folders: BTreeMap<FolderId, FolderEntry>,
     pub files: BTreeMap<FileId, FileEntry>,
-    /// সব device মিলিয়ে দেখা সবচেয়ে বড় journal counter।
-    /// পুরনো snapshot header এর journal_sequence এর সাথে মেলাতে
-    /// রাখা; আসল dedup নিচের per-device হিসাব দিয়ে হয়, কারণ
-    /// দুই device একই counter ব্যবহার করতেই পারে (H1)।
     pub last_journal_sequence: u64,
-    /// Per-device watermark: এই counter পর্যন্ত সব record
-    /// প্রয়োগ হয়েছে। Record এর পরিচয় (device_id, counter),
-    /// শুধু counter নয়।
     pub journal_watermarks: BTreeMap<DeviceId, u64>,
-    /// Watermark এর ওপরে প্রয়োগ হওয়া sparse record (মাঝে
-    /// conflict/gap থাকলে)। Watermark এগোলে এখান থেকে সরে।
     pub applied_journal: BTreeSet<(DeviceId, u64)>,
-    /// Per-device দেখা সবচেয়ে বড় counter, প্রয়োগ হোক বা
-    /// conflict হোক। নিজের পরের counter এখান থেকে, যাতে
-    /// conflict হওয়া record এর counter আবার ব্যবহার না হয়।
     pub journal_seen: BTreeMap<DeviceId, u64>,
-    /// দেখা সবচেয়ে বড় Lamport মান। পরের local record এর
-    /// lamport এটা + 1।
     pub journal_lamport: u64,
-    /// Purge শুরু হয়েছে কিন্তু শেষ হয়নি এমন file। Entry
-    /// তালিকায় থাকে (part ঠিকানা সহ), যাতে crash/snapshot
-    /// এর পরও বাকি part মোছা যায় আর restore না হয়।
     pub purging: BTreeSet<FileId>,
-    /// Purge শেষ হওয়া file এর tombstone। Entry আর নেই, কিন্তু
-    /// পুরনো FileAdded/caption আবার এলে file ফিরবে না।
     pub purged: BTreeSet<FileId>,
 }
 
@@ -285,22 +166,18 @@ impl DriveIndex {
         }
     }
 
-    /// এই (device, counter) record আগেই প্রয়োগ হয়েছে কিনা।
     pub fn journal_applied(&self, device_id: &DeviceId, sequence: u64) -> bool {
         sequence > 0
             && (sequence <= self.journal_watermarks.get(device_id).copied().unwrap_or(0)
                 || self.applied_journal.contains(&(*device_id, sequence)))
     }
 
-    /// Record দেখা হয়েছে বলে চিহ্ন, প্রয়োগের আগেই। Counter
-    /// আবার ব্যবহার ঠেকাতে।
     pub fn journal_mark_seen(&mut self, device_id: &DeviceId, sequence: u64) {
         let seen = self.journal_seen.entry(*device_id).or_insert(0);
         *seen = (*seen).max(sequence);
         self.last_journal_sequence = self.last_journal_sequence.max(sequence);
     }
 
-    /// প্রয়োগ সফল বলে চিহ্ন। Watermark যতটা পারে এগোয়।
     pub fn journal_mark_applied(&mut self, device_id: &DeviceId, sequence: u64) {
         self.journal_mark_seen(device_id, sequence);
         if sequence == 0 || self.journal_applied(device_id, sequence) {
@@ -316,9 +193,6 @@ impl DriveIndex {
         }
     }
 
-    /// এই device এর পরের journal counter। দেখা সবচেয়ে বড়
-    /// counter এর পরেরটা, অন্য device এর counter এর সাথে
-    /// মিললেও ক্ষতি নেই, পরিচয়ে device_id থাকে।
     pub fn next_journal_counter(&self, device_id: &DeviceId) -> u64 {
         let seen = self.journal_seen.get(device_id).copied().unwrap_or(0);
         let watermark = self.journal_watermarks.get(device_id).copied().unwrap_or(0);
@@ -332,9 +206,6 @@ impl DriveIndex {
         seen.max(watermark).max(sparse).saturating_add(1)
     }
 
-    /// Tombstone: file trash এ যাবে, part মোছা হবে না।
-    /// শুধু local হিসাবের জন্য (test/version): আসল বদল journal
-    /// record দিয়েই হয়, নইলে revision দুবার বাড়ত।
     pub fn trash_file(&mut self, id: &FileId, now_unix: i64) -> bool {
         match self.files.get_mut(id) {
             Some(file)
@@ -369,8 +240,6 @@ impl DriveIndex {
         }
     }
 
-    /// Grace period পেরিয়ে যাওয়া trashed file, যেগুলোর part এখন
-    /// সত্যিই মোছা যায়। মোছার কাজটা caller এর, এখানে শুধু তালিকা।
     pub fn purge_candidates(&self, now_unix: i64) -> Vec<FileId> {
         self.files
             .values()
@@ -385,7 +254,6 @@ impl DriveIndex {
             .collect()
     }
 
-    /// Channel এ মোট কত byte আছে (সব part এর ciphertext মিলিয়ে)।
     pub fn total_stored_bytes(&self) -> u64 {
         self.files
             .values()
@@ -396,10 +264,6 @@ impl DriveIndex {
 }
 
 // ---------------------------------------------------------------------
-// Compact binary codec। Snapshot, journal, caption তিনটাই এই একই
-// গঠনে লেখা হয়। বাইরের serialization library নয়, কারণ caption এর
-// মাপের ওপর পুরো নিয়ন্ত্রণ দরকার আর format টা আমাদের নিজের।
-// প্রতিটা পড়া bounds যাচাই করে, নষ্ট data তে panic নয়, error।
 // ---------------------------------------------------------------------
 
 struct Writer(Vec<u8>);
@@ -423,7 +287,6 @@ impl Writer {
         }
     }
     fn i64(&mut self, v: i64) {
-        // Zigzag: ছোট ঋণাত্মক সংখ্যাও ছোট থাকে।
         self.varint(((v.wrapping_shl(1)) ^ (v >> 63)) as u64);
     }
     fn bool(&mut self, v: bool) {
@@ -531,12 +394,6 @@ impl<'a> Reader<'a> {
         }
         Ok(n as usize)
     }
-    /// Count এর পাশাপাশি বাকি byte এর হিসাব: প্রতিটা entry
-    /// অন্তত `min_each` byte জায়গা নেয়, তাই বাকি byte দিয়ে
-    /// সম্ভব নয় এমন count আগেই বাতিল। নইলে ছোট্ট ভুয়া
-    /// record বিশাল count দাবি করে পড়ার সময় allocation
-    /// আর loop দুটোই ফুলিয়ে তুলত, entry গুলো আসলে না
-    /// থাকলেও।
     fn count_min(&mut self, max: u64, min_each: usize) -> Result<usize> {
         let n = self.count(max)?;
         if n > (self.data.len() - self.pos) / min_each.max(1) {
@@ -599,12 +456,6 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     for _ in 0..count {
         parts.push(read_part_meta(r)?);
     }
-    // এখানে manifest.validate() নয়: অসম্পূর্ণ file (কিছু part
-    // হারানো) র manifest এ শুধু পাওয়া part গুলো থাকে, সেটা
-    // validate এ আটকাবে অথচ entry টা snapshot এ রাখতেই হবে,
-    // নইলে একটা অসম্পূর্ণ file পুরো snapshot অকেজো করে দিত।
-    // গঠন যাচাই entry স্তরে হয় (`file_entry_structure_ok`),
-    // সম্পূর্ণ file এ সেখানে পুরো manifest validate হয়।
     Ok(Manifest {
         file_id,
         total_plaintext_len,
@@ -616,11 +467,6 @@ fn read_manifest(r: &mut Reader) -> Result<Manifest> {
     })
 }
 
-/// Manifest এর মাথা (মোট মাপ, part/chunk মাপ) নিজে ঠিক আছে
-/// কিনা, আর ঠিক থাকলে হিসাবের ধ্রুবকগুলো: (chunk, total_chunks,
-/// chunks_per_part, last_chunk_plain)। Split এর নিয়ম নির্দিষ্ট
-/// বলে গঠনটা অঙ্কেই বের হয়। মাথার হিসাবই না মিললে (part_count
-/// অমিল, chunk বিশাল) None।
 fn geometry_head(
     total_plaintext_len: u64,
     part_size: u64,
@@ -639,7 +485,6 @@ fn geometry_head(
     if total_chunks > u64::from(u32::MAX) {
         return None;
     }
-    // Part বন্ধ হয় part_plain >= part_size হলেই, পূর্ণ chunk ধরে।
     let chunks_per_part = part_size.div_ceil(chunk).max(1);
     if total_chunks.div_ceil(chunks_per_part) != u64::from(part_count) {
         return None;
@@ -652,11 +497,6 @@ fn geometry_head(
     Some((chunk, total_chunks, chunks_per_part, last_chunk_plain))
 }
 
-/// একটা নির্দিষ্ট part এর প্রত্যাশিত গঠন: (first_chunk,
-/// chunk_count, ciphertext_len)। পুরো part_count এর তালিকা
-/// বানানো হয় না: ভুয়া caption এ part_count দশ লাখ বসালে
-/// প্রতিটা যাচাইয়ে তত বড় Vec allocation হতো, অথচ দরকার
-/// শুধু ওই একটা part এর হিসাব, সেটা O(1) অঙ্কেই হয়।
 fn expected_part_geometry_at(
     total_plaintext_len: u64,
     part_size: u64,
@@ -686,10 +526,6 @@ fn expected_part_geometry_at(
     ))
 }
 
-/// একটা part এর হিসাব manifest এর মাথার প্রত্যাশিত গঠনের সাথে
-/// মেলে কিনা। Caption rebuild এ অসম্পূর্ণ file এর পাওয়া part
-/// গুলো এভাবেই যাচাই হয়, পুরো manifest validate তখন চলবে না
-/// কারণ হারানো part তালিকায় নেই।
 fn part_geometry_ok(
     total_plaintext_len: u64,
     part_size: u64,
@@ -709,13 +545,6 @@ fn part_geometry_ok(
     })
 }
 
-/// File entry র গঠন ঠিক আছে কিনা, journal আর snapshot দুই
-/// জায়গাতেই একই নিয়ম। সম্পূর্ণ file (missing খালি) এ পুরো
-/// manifest validate হয়। অসম্পূর্ণ file এ manifest এ শুধু
-/// পাওয়া part, ঠিকানা ঠিক সেই part গুলোরই, আর ঠিকানা ও
-/// missing মিলিয়ে 0..part_count পুরোটা ঢাকা থাকতে হবে, পাওয়া
-/// part গুলোর গঠনও মাথার হিসাবের সাথে মিলতে হবে। Message id
-/// বৈধ সীমায় আর এক entry তে দুবার নয়।
 fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     if entry.manifest.file_id != entry.id || entry.wrapped_file_key.1.len() != 48 {
         return false;
@@ -742,11 +571,6 @@ fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     if missing.len() != entry.missing_parts.len() {
         return false;
     }
-    // Addressed আর missing disjoint হতে হবে এমন নয়:
-    // সন্দেহজনক (geometry/conflict) part ঠিকানা সহই missing
-    // চিহ্নিত থাকে, যাতে পরে যাচাই/মোছা যায় আর entry টা
-    // snapshot এ লিখে আবার পড়া যায়। Missing অখালি মানেই
-    // file অসম্পূর্ণ, download ওই part ব্যবহার করে না।
     let covered: BTreeSet<u32> = address_indexes.union(&missing).copied().collect();
     let part_count = covered.len();
     if part_count == 0
@@ -758,12 +582,6 @@ fn file_entry_structure_ok(entry: &FileEntry) -> bool {
     if entry.missing_parts.is_empty() {
         return entry.manifest.validate().is_ok();
     }
-    // Missing চিহ্নিত part সন্দেহজনক/অব্যবহারযোগ্য বলেই
-    // চিহ্নিত: caption geometry না মিললে rebuild সব part
-    // missing করে, ঠিকানা তবু থাকে যাতে পরে যাচাই/মোছা যায়।
-    // ওই part এর গঠন আবার দাবি করলে এমন entry snapshot এ
-    // লেখা যেত কিন্তু পড়া যেত না, পুরো snapshot নষ্ট হতো।
-    // Missing নয় এমন পাওয়া part এর গঠন মিলতেই হবে।
     entry
         .manifest
         .parts
@@ -861,12 +679,7 @@ fn read_file(r: &mut Reader) -> Result<FileEntry> {
 }
 
 // ---------------------------------------------------------------------
-// Journal: append-only পরিবর্তনের record।
 //
-// প্রতিটা record এ sequence (পুরো drive এ একটানা নম্বর), কোন device
-// থেকে এসেছে, আর বদলের ক্ষেত্রে base_revision থাকে। দুই device একই
-// file একসাথে বদলালে দ্বিতীয়টার base_revision মিলবে না, সেটা
-// conflict হিসেবে ফিরবে, চুপচাপ overwrite হবে না।
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -884,7 +697,6 @@ pub enum JournalRecord {
         parent: FolderId,
         base_revision: u64,
     },
-    /// Tombstone: trash এ পাঠানো, আসল মোছা নয়।
     FolderTrashed {
         id: FolderId,
         at_unix: i64,
@@ -897,8 +709,6 @@ pub enum JournalRecord {
     FileAdded {
         entry: Box<FileEntry>,
     },
-    /// File এর নতুন version (আবার upload)। Entry র revision হতে
-    /// হবে base_revision + 1।
     FileUpdated {
         entry: Box<FileEntry>,
         base_revision: u64,
@@ -922,33 +732,19 @@ pub enum JournalRecord {
         id: FileId,
         base_revision: u64,
     },
-    /// Purge শুরু: part মোছার আগেই এই record channel এ যায়।
-    /// এটা প্রয়োগ হলেই file তালিকা থেকে সরে, restore আর হয়
-    /// না। মাঝে crash হলে part থেকে যেতে পারে, কিন্তু পরের
-    /// purge চালালে এই record দেখে বাকি part মুছে FilePurged
-    /// দিয়ে শেষ করা যায়। উল্টো ক্রমে (part আগে, record পরে)
-    /// crash হলে part নেই অথচ trashed entry থাকে, restore
-    /// করলে ভাঙা live file হতো।
     FilePurgeStarted {
         id: FileId,
         base_revision: u64,
     },
-    /// Grace period শেষে আসল part মোছা হয়েছে, তালিকা থেকেও যাবে।
-    /// মোছার আগে owner অনুমতি engine যাচাই করে, journal শুধু
-    /// ঘটনাটা সব device এ ছড়ায়।
     FilePurged {
         id: FileId,
         base_revision: u64,
     },
-    /// Device যুক্ত/সক্রিয় হওয়ার খবর, অন্য device এর তালিকার জন্য।
     DeviceSeen {
         id: DeviceId,
         name: String,
         at_unix: i64,
     },
-    /// Device নিয়ন্ত্রণ: state 0=Active 1=Revoked 2=Blocked
-    /// 3=Paused, সাথে read-only আর সীমা। Journal দিয়ে ছড়ায় বলে
-    /// অন্য device sync করলেই revoke/block কার্যকর হয়।
     DeviceChanged {
         id: DeviceId,
         state_code: u8,
@@ -961,10 +757,6 @@ pub enum JournalRecord {
     DeviceRemoved {
         id: DeviceId,
     },
-    /// Passphrase দিয়ে আবার যোগ দেওয়া device। DeviceSeen থেকে
-    /// আলাদা, কারণ শুধু এটাই revoke/remove তুলতে পারে; সাধারণ
-    /// DeviceSeen (keyring session, পুরনো record আবার পড়া)
-    /// revoke উল্টে দেবে না (H6)।
     DeviceRejoined {
         id: DeviceId,
         name: String,
@@ -985,22 +777,13 @@ pub enum JournalRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalEnvelope {
-    /// Per-device counter, পরিচয় (device_id, sequence)।
     pub sequence: u64,
     pub device_id: DeviceId,
     pub timestamp_unix: i64,
-    /// Lamport clock: লেখার সময় দেখা সবচেয়ে বড় মান + 1।
-    /// Timestamp second মাপের, একই second এ দুই device এর
-    /// causal ক্রম (unblock -> rejoin -> revoke) শুধু
-    /// timestamp দিয়ে ধরা যায় না; lamport সেটা ধরে। পুরনো
-    /// record এ 0, সেগুলো timestamp ক্রমে সাজে।
     pub lamport: u64,
     pub record: JournalRecord,
 }
 
-/// Journal record এর মোট ক্রম: lamport, তারপর timestamp,
-/// device, counter। একই lamport মানে সত্যিই একসাথে লেখা,
-/// তখন device/counter দিয়ে নির্দিষ্ট ক্রম।
 pub fn journal_order(a: &JournalEnvelope, b: &JournalEnvelope) -> std::cmp::Ordering {
     a.lamport
         .cmp(&b.lamport)
@@ -1011,63 +794,35 @@ pub fn journal_order(a: &JournalEnvelope, b: &JournalEnvelope) -> std::cmp::Orde
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictKind {
-    /// একই sequence দুবার, মানে দুজন writer একসাথে লিখেছে।
     DuplicateSequence,
-    /// মাঝের record পাওয়া যায়নি। Record টা তবু প্রয়োগ হয়, কিন্তু
-    /// ফাঁকটা জানানো হয়, যাতে পরে যাচাই করা যায়।
-    SequenceGap {
-        expected: u64,
-        got: u64,
-    },
-    /// File/folder এর বর্তমান revision, record যেটা ধরে লিখেছিল
-    /// তার সাথে মেলে না। Record প্রয়োগ হয়নি।
-    RevisionMismatch {
-        expected: u64,
-        got: u64,
-    },
+    SequenceGap { expected: u64, got: u64 },
+    RevisionMismatch { expected: u64, got: u64 },
     MissingFolder,
     MissingFile,
-    /// একই id দিয়ে আলাদা জিনিস যোগ করার চেষ্টা।
     DuplicateId,
-    /// Folder কে নিজের ভিতরে সরানোর চেষ্টা।
     InvalidMove,
-    /// Record এর ভিতরের তথ্যই ঠিক নেই: অবৈধ নাম, manifest এর
-    /// file_id মেলে না, একই folder এ নামের সংঘর্ষ, root বদলানোর
-    /// চেষ্টা। প্রয়োগ হয়নি।
     InvalidRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     pub sequence: u64,
-    /// কোন device এর record, conflict দেখানোর সময় লাগে।
     pub device_id: DeviceId,
     pub kind: ConflictKind,
-    /// Record বাতিলের পাশাপাশি মাঝে ফাঁকও থাকলে
-    /// (expected, got): দুটোই জানানো হবে, একটা আরেকটাকে
-    /// ঢাকবে না।
     pub also_gap: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayReport {
     pub applied: usize,
-    /// প্রয়োগ বাতিল হওয়া record। Gap এ প্রয়োগ হওয়া record
-    /// এখানে নয়, `gaps` এ: outcome দুটো আলাদা।
     pub conflicts: Vec<Conflict>,
-    /// মাঝের record না পেয়েও প্রয়োগ হওয়া record এর gap
-    /// সতর্কতা, আর বাতিল record এর পাশের gap।
     pub gaps: Vec<Conflict>,
 }
 
-/// `apply_journal` এর ফলাফল স্পষ্ট আকারে: gap সহ প্রয়োগ
-/// হয়েছে কিনা `Err` দেখে অনুমান করতে হবে না।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
     Applied,
-    /// Record প্রয়োগ হয়েছে, কিন্তু মাঝের record পাওয়া যায়নি।
     AppliedWithGap(Conflict),
-    /// Record প্রয়োগ হয়নি।
     Rejected(Conflict),
 }
 
@@ -1081,17 +836,13 @@ impl DriveIndex {
             }
             hops += 1;
             if hops > self.folders.len() + 1 {
-                return true; // চক্র থাকলে নিরাপদ দিকে থামা।
+                return true;
             }
             current = self.folders.get(&id).and_then(|f| f.parent);
         }
         false
     }
 
-    /// একটা journal record প্রয়োগ করা। Conflict হলে index বদলায়
-    /// না (SequenceGap ছাড়া, ওটা শুধু সতর্কতা) আর Conflict ফেরে।
-    /// Gap সহ প্রয়োগকে `Err` ভেবে `?` দিয়ে ফেলে দেওয়ার ফাঁদ
-    /// এড়াতে নতুন caller `apply_journal_outcome` ব্যবহার করবে।
     pub fn apply_journal(&mut self, env: &JournalEnvelope) -> std::result::Result<(), Conflict> {
         match self.apply_journal_outcome(env) {
             ApplyOutcome::Applied => Ok(()),
@@ -1108,26 +859,11 @@ impl DriveIndex {
             also_gap: None,
         };
         if seq == 0 || seq > MAX_JOURNAL_SEQUENCE || env.lamport > MAX_JOURNAL_SEQUENCE {
-            // Counter 1 থেকে শুরু। 0 এলে duplicate ধরা যেত না,
-            // একই record বারবার প্রয়োগ হতো। ঊর্ধ্বসীমার বাইরের
-            // counter/lamport ভুয়া: seen/watermark বিষিয়ে পরের
-            // local record এর পরিচয়ই আটকে দিত।
             return ApplyOutcome::Rejected(conflict(ConflictKind::InvalidRecord));
         }
-        // Dedup শুধু (device_id, counter) পরিচয়ে। অন্য device
-        // এর একই counter আলাদা record, revoke সহ কোনোটাই
-        // হারাবে না (H1)।
         if self.journal_applied(&env.device_id, seq) {
             return ApplyOutcome::Rejected(conflict(ConflictKind::DuplicateSequence));
         }
-        // Gap শুধু সত্যিই না-দেখা counter এর জন্য। আগের
-        // record conflict হয়ে থাকলে সেটা seen, প্রয়োগ হয়নি
-        // বলে watermark আটকে থাকে; শুধু watermark ধরে হিসাব
-        // করলে পরের প্রতিটা record এই একই ফাঁকের সতর্কতা
-        // ফিরত, যদিও মাঝের record দেখা হয়েছে আর তার
-        // conflict আগেই জানানো হয়েছে। Seen এর পরের counter
-        // এলে নতুন ফাঁক নেই; seen পেরিয়ে লাফ দিলে ফাঁকটা
-        // seen+1 থেকে।
         let seen_before = self.journal_seen.get(&env.device_id).copied().unwrap_or(0);
         let watermark = self
             .journal_watermarks
@@ -1150,15 +886,6 @@ impl DriveIndex {
         } else {
             None
         };
-        // Plausibility লাফ: জানা অবস্থা থেকে counter বা
-        // lamport অবিশ্বাস্য দূরে লাফ দিলে record টা
-        // seen/lamport ছোঁয়ার আগেই বাতিল। নইলে একটা ভুয়া
-        // record (অন্য device এর পরিচয় ধার করেও) seen
-        // 2^62 এর কাছে বসিয়ে ওই device এর পরের সব local
-        // record আটকে দিত, lamport বসালে সব device এরই।
-        // আসল replay তে মান ধাপে ধাপে বাড়ে, snapshot থাকলে
-        // ভিত্তি snapshot থেকেই আসে, তাই বৈধ ইতিহাস এতে
-        // আটকায় না। ফাঁকটা তবু জানানো হয়, চুপচাপ নয়।
         if seq > contiguous.saturating_add(MAX_JOURNAL_JUMP)
             || env.lamport > self.journal_lamport.saturating_add(MAX_JOURNAL_JUMP)
         {
@@ -1182,9 +909,6 @@ impl DriveIndex {
                 }
             }
             Err(mut conflict) => {
-                // Record বাতিল হলেও মাঝের ফাঁকটা আসল: seen
-                // এগিয়ে গেছে বলে পরের record এ আর সতর্কতা
-                // আসত না, ফাঁক চিরদিন আড়ালে থাকত। দুটোই ফেরে।
                 if let Some(gap) = gap {
                     if let ConflictKind::SequenceGap { expected, got } = gap.kind {
                         conflict.also_gap = Some((expected, got));
@@ -1195,8 +919,6 @@ impl DriveIndex {
         }
     }
 
-    /// ওই folder এ ওই নামে অন্য file/folder আছে কিনা (case
-    /// মিলিয়ে, Windows এর নিয়মে)। Trash এ থাকা গোনা হয় না।
     fn name_taken(
         &self,
         folder: &FolderId,
@@ -1204,9 +926,6 @@ impl DriveIndex {
         exclude_file: Option<&FileId>,
         exclude_folder: Option<&FolderId>,
     ) -> bool {
-        // চাবি একবারই: আগে প্রতিটা candidate এর জন্য দুই পক্ষের
-        // normalization আবার হতো, বড় folder এ replay ধীর হতো।
-        // Folder মিললেই শুধু candidate এর চাবি বানানো হয়।
         let key = name_key(name);
         self.files.values().any(|f| {
             !f.trashed
@@ -1221,20 +940,11 @@ impl DriveIndex {
         })
     }
 
-    /// অস্থায়ী recovered folder এর ফাঁকা নাম root এ। শুধু
-    /// short_hex বসালে দুটো folder এর প্রথম 4 byte মিললেই
-    /// একই নামে দুটো live folder দাঁড়াত, বা আগে থেকে ওই
-    /// নামে file/folder থাকলেও সংঘর্ষ হতো; তখন snapshot
-    /// এর live-name যাচাই পুরো snapshot বাতিল করত। নামে
-    /// চিহ্ন বসিয়ে ফাঁকা নাম নেওয়া হয়, আসল record এলে
-    /// নাম এমনিতেই বদলে যায়।
     fn recovered_folder_name(&self, id: &FolderId) -> String {
         let base = format!("Recovered folder {}", short_hex(id));
         if !self.name_taken(&ROOT_FOLDER_ID, &base, None, None) {
             return base;
         }
-        // প্রতিটা candidate আলাদা নাম, জীবন্ত entry এর সংখ্যার
-        // বেশি চেষ্টা লাগতেই পারে না: bound টা সেই হিসাবেই।
         let limit = self.files.len() + self.folders.len() + 2;
         for attempt in 2..=limit + 2 {
             let candidate = format!("{base} ({attempt})");
@@ -1245,18 +955,7 @@ impl DriveIndex {
         format!("{base} ({})", short_hex(id))
     }
 
-    /// Entry র নিজের গঠন যাচাই, চারপাশের অবস্থা (folder আছে
-    /// কিনা, নাম ফাঁকা কিনা) ছাড়া। Idempotent replay যাচাইয়ে
-    /// এটাই লাগে: file যোগ হওয়ার পর folder trash হলে বা
-    /// নাম অন্য কেউ নিলে পুরনো FileAdded আবার এলে সেটা
-    /// conflict নয়, আগেই প্রয়োগ হওয়া record।
     fn check_file_entry_basic(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
-        // Trash অবস্থা আর সময় একসাথে থাকতে হবে: সময় ছাড়া
-        // trashed entry purge candidate কখনো হতো না, চিরদিন
-        // আটকে থাকত। Caption rebuild অজানা সময়ে rebuild এর
-        // সময় বসিয়ে দেয়, journal এ অজানা সময় আসবে না।
-        // File id কোনো folder এর id হলে snapshot এর id গঠন
-        // ভাঙে, root এর id ও তাই বাতিল।
         if validate_name(&entry.name).is_err()
             || entry.revision == 0
             || entry.revision > MAX_REVISION
@@ -1270,14 +969,10 @@ impl DriveIndex {
         Ok(())
     }
 
-    /// FileAdded/FileUpdated এর entry যাচাই: নাম, folder, manifest
-    /// আর part ঠিকানা সব মিলতে হবে, নইলে record প্রয়োগ নয়।
     fn check_file_entry(&self, entry: &FileEntry) -> std::result::Result<(), ConflictKind> {
         self.check_file_entry_basic(entry)?;
         match self.folders.get(&entry.folder) {
             None => return Err(ConflictKind::MissingFolder),
-            // Trash folder এ জীবন্ত file ঢুকলে সেটা অদৃশ্য হয়ে
-            // যেত, restore ও আটকে যেত।
             Some(folder) if folder.trashed && !entry.trashed => {
                 return Err(ConflictKind::InvalidRecord);
             }
@@ -1351,10 +1046,6 @@ impl DriveIndex {
         if base_revision_of.is_some_and(|base| base >= MAX_REVISION) {
             return Err(conflict(ConflictKind::InvalidRecord));
         }
-        // Trashed entry সরাসরি বসিয়ে trash সময় পেছানো যাবে
-        // না: আসল client trashed entry তৈরি করে না, trash
-        // আলাদা record এ আসে। তবু এলে সময় record সময়ের
-        // কাছাকাছি হতে হবে।
         let trashed_entry_time = match &env.record {
             JournalRecord::FolderCreated { entry } if entry.trashed => entry.trashed_unix,
             JournalRecord::FileAdded { entry } if entry.trashed => entry.trashed_unix,
@@ -1384,13 +1075,6 @@ impl DriveIndex {
                 {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                // আগেই প্রয়োগ হওয়া creation আবার এলে conflict
-                // নয়: হুবহু একই entry, বা তারপর rename/move এ
-                // revision বেড়ে গিয়ে থাকলে পুরনো record টা
-                // stale, চুপচাপ বাদ। একই revision এ আলাদা
-                // entry মানেই একই id তে দুটো folder, conflict।
-                // Revision 0 অস্থায়ী recovered folder, আসল
-                // record এলে সেটা বদলে যাবে, নিচে।
                 match self.folders.get(&entry.id) {
                     Some(existing) if existing == entry => return Ok(()),
                     Some(existing) if existing.revision > entry.revision => return Ok(()),
@@ -1403,12 +1087,8 @@ impl DriveIndex {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let parent = entry.parent.expect("checked above");
-                // সব যাচাই mutation এর আগে: conflict হলে index
-                // বদলাবে না, অস্থায়ী parent ও বসবে না।
                 match self.folders.get(&parent) {
                     None if self.files.contains_key(&parent) => {
-                        // Parent id আসলে একটা file এর: ওই id তে
-                        // folder বসালে snapshot এর id গঠন ভাঙত।
                         return Err(conflict(ConflictKind::MissingFolder));
                     }
                     Some(p) if p.trashed && !entry.trashed => {
@@ -1419,9 +1099,6 @@ impl DriveIndex {
                 if self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                // Placeholder বদলানোর পথে চক্র: C-এর parent
-                // অজানা P placeholder, পরে P-এর parent C এলে
-                // P<->C চক্র হয়ে subtree root থেকে ছিন্ন হতো।
                 if self.is_descendant(&parent, &entry.id) {
                     return Err(conflict(ConflictKind::InvalidMove));
                 }
@@ -1439,11 +1116,7 @@ impl DriveIndex {
                 if *id == ROOT_FOLDER_ID || validate_name(name).is_err() {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                // Lost-response duplicate: একই rename আগেই
-                // প্রয়োগ হয়ে থাকলে আবার conflict নয়।
                 if self.folders.get(id).is_some_and(|f| f.revision == 0) {
-                    // Placeholder বদলালে revision বেড়ে আসল
-                    // FolderCreated পরে DuplicateId হয়ে হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.folders.get(id).is_some_and(|f| {
@@ -1481,8 +1154,6 @@ impl DriveIndex {
                 base_revision,
             } => {
                 if self.folders.get(id).is_some_and(|f| f.revision == 0) {
-                    // Placeholder বদলালে revision বেড়ে আসল
-                    // FolderCreated পরে DuplicateId হয়ে হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.folders.get(id).is_some_and(|f| {
@@ -1534,8 +1205,6 @@ impl DriveIndex {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.folders.get(id).is_some_and(|f| f.revision == 0) {
-                    // Placeholder বদলালে revision বেড়ে আসল
-                    // FolderCreated পরে DuplicateId হয়ে হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self
@@ -1556,13 +1225,9 @@ impl DriveIndex {
                     }));
                 }
                 if folder.trashed {
-                    // আবার trash করলে grace period নতুন করে শুরু
-                    // হতো, পুরনো tombstone এর সময় হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.has_live_descendant(id) {
-                    // জীবন্ত সন্তানসহ folder trash হলে সেগুলো
-                    // অদৃশ্য হতো, restore ও আটকাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let folder = self
@@ -1576,8 +1241,6 @@ impl DriveIndex {
             }
             JournalRecord::FolderRestored { id, base_revision } => {
                 if self.folders.get(id).is_some_and(|f| f.revision == 0) {
-                    // Placeholder বদলালে revision বেড়ে আসল
-                    // FolderCreated পরে DuplicateId হয়ে হারাত।
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self
@@ -1605,8 +1268,6 @@ impl DriveIndex {
                         }
                         Some(_) => {}
                     }
-                    // Trash থাকা অবস্থায় একই নামে নতুন folder/file
-                    // এলে restore এ দুটো এক নামে দাঁড়াত।
                     if self.name_taken(&parent, &name, None, Some(id)) {
                         return Err(conflict(ConflictKind::InvalidRecord));
                     }
@@ -1633,18 +1294,6 @@ impl DriveIndex {
                 if let Err(kind) = self.check_file_entry_basic(entry) {
                     return Err(conflict(kind));
                 }
-                // Idempotent: একই addition আবার এলে (lost
-                // response, duplicate message নতুন counter এ)
-                // conflict নয়, file এর পরের অবস্থা যাই হোক।
-                // যোগ হওয়ার পর rename/trash/move এ revision
-                // বেড়ে থাকলেও manifest আর মোড়ানো key একই
-                // থাকে, তখন পুরনো entry stale replay; নাম/
-                // অবস্থার তফাত পরের বদল। Manifest বদলে গিয়ে
-                // থাকলে (update) পুরনো addition আর চেনা যায়
-                // না, সেটা conflict ই থাকবে, চুপচাপ বাদ নয়। চারপাশের যাচাই
-                // (folder trash, নাম অন্যের) এর আগে এই পরীক্ষা,
-                // নইলে বৈধ replay ওই কারণে আটকাত। একই id তে
-                // আলাদা manifest মানেই দুটো file, conflict।
                 match self.files.get(&entry.id) {
                     Some(existing)
                         if (entry.revision < existing.revision
@@ -1657,14 +1306,9 @@ impl DriveIndex {
                     Some(_) => return Err(conflict(ConflictKind::DuplicateId)),
                     None => {}
                 }
-                // Purge চলমান অথচ তালিকায় নেই এমন file addition
-                // দিয়ে ফিরিয়ে আনা যাবে না, part মোছা চলছে।
                 if self.purging.contains(&entry.id) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
-                // Folder record হারিয়ে থাকলে file বাতিল নয়:
-                // placeholder folder এ ফিরবে, আসল record এলে
-                // সেটা বদলে যাবে (FolderCreated এর মতোই)।
                 let made_placeholder = !self.folders.contains_key(&entry.folder);
                 if made_placeholder && !self.ensure_placeholder_folder(entry.folder) {
                     return Err(conflict(ConflictKind::MissingFolder));
@@ -1693,15 +1337,8 @@ impl DriveIndex {
                     .get(&entry.id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
                 if current == entry.as_ref() || entry.revision < current.revision {
-                    // আগেই প্রয়োগ হওয়া update আবার এলে বা
-                    // তার চেয়ে নতুন revision এসে গিয়ে থাকলে
-                    // stale replay, conflict নয়।
                     return Ok(());
                 }
-                // Purge শুরু হওয়া file update করে ফিরিয়ে আনা
-                // যাবে না: part মোছা চলছে বা শেষ, নতুন
-                // version জীবন্ত দেখালে তার part ই মোছা হতো
-                // আর purging চিহ্নও থেকে যেত।
                 if self.purging.contains(&entry.id) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
@@ -1876,10 +1513,6 @@ impl DriveIndex {
                 }
                 match self.files.get(id) {
                     None => {
-                        // অজানা id তে intent বসালে ভবিষ্যতের
-                        // আসল file ওই id তে চিরদিন আটকাত
-                        // (tombstone poisoning)। শুধু আগেই শুরু
-                        // হওয়া/শেষ হওয়া purge এর duplicate চলবে।
                         if self.purging.contains(id) || self.purged.contains(id) {
                             Ok(())
                         } else {
@@ -1899,13 +1532,9 @@ impl DriveIndex {
                                 env.timestamp_unix < t.saturating_add(TRASH_GRACE_SECS)
                             }) =>
                     {
-                        // Grace period শেষের আগে purge শুরু নয়,
-                        // record টা যেই পাঠাক।
                         Err(conflict(ConflictKind::InvalidRecord))
                     }
                     Some(_) => {
-                        // Entry ফেলা হয় না: part ঠিকানা থাকলে
-                        // crash এর পর বাকি মোছা শেষ করা যায়।
                         self.purging.insert(*id);
                         Ok(())
                     }
@@ -1917,7 +1546,6 @@ impl DriveIndex {
                 }
                 match self.files.get(id) {
                     None => {
-                        // অজানা id তে tombstone নয় (poisoning)।
                         if self.purging.contains(id) || self.purged.contains(id) {
                             self.purging.remove(id);
                             self.purged.insert(*id);
@@ -1926,8 +1554,6 @@ impl DriveIndex {
                             Err(conflict(ConflictKind::InvalidRecord))
                         }
                     }
-                    // Purge শুরু হয়ে থাকলে completion ই শেষ কথা,
-                    // resumed purge এর base_revision পুরনো/0 হলেও।
                     Some(file)
                         if self.purging.contains(id)
                             && file.trashed
@@ -1960,8 +1586,6 @@ impl DriveIndex {
                     }
                 }
             }
-            // Device ঘটনা তালিকা বদলায় না, engine journal পড়ে
-            // device registry তে প্রয়োগ করে।
             JournalRecord::DeviceSeen { .. }
             | JournalRecord::DeviceChanged { .. }
             | JournalRecord::DeviceAccessChanged { .. }
@@ -1970,22 +1594,9 @@ impl DriveIndex {
         }
     }
 
-    /// অনেক record একসাথে replay: lamport/timestamp/device/counter
-    /// ক্রমে সাজিয়ে (`journal_order`), প্রতিটা প্রয়োগের চেষ্টা,
-    /// conflict গুলো জমা করে ফেরত। একটা conflict বাকিগুলো
-    /// আটকায় না, কিন্তু কোনোটাই চুপচাপ হারায় না।
     pub fn replay_journal(&mut self, mut records: Vec<JournalEnvelope>) -> ReplayReport {
-        // ক্রম journal_order এর: lamport আগে (causal ক্রম),
-        // তারপর timestamp, device, counter।
         records.sort_by(journal_order);
         let mut report = ReplayReport::default();
-        // একই batch এ হুবহু একই record আবার এলে (duplicate
-        // message) চুপচাপ একবারই। একই পরিচয়ে আলাদা record
-        // এলে conflict দেখানো হয়, দ্বিতীয়টা প্রয়োগ হয় না,
-        // কিন্তু engine device record গুলো আলাদাভাবে পড়ে বলে
-        // revoke হারায় না।
-        // Clone নয়, records এর index: বড় batch এ পুরো envelope
-        // দ্বিতীয়বার memory তে থাকত।
         let mut seen_in_batch: BTreeMap<(DeviceId, u64), usize> = BTreeMap::new();
         for (position, env) in records.iter().enumerate() {
             let identity = (env.device_id, env.sequence);
@@ -2318,8 +1929,6 @@ const JOURNAL_MAGIC_V2: &[u8; 8] = b"TDJRNL02";
 const JOURNAL_MAGIC_V1: &[u8; 8] = b"TDJRNL01";
 const JOURNAL_AAD: &[u8] = b"telegram-drive/journal/v1";
 
-/// Journal record গুলো batch করে encrypt করা, channel এ এক message
-/// এ যাবে। অনেক পরিবর্তন একসাথে হলে message সংখ্যা কমে।
 pub fn seal_journal_batch(
     dmk: &MasterKey,
     drive_id: &DriveId,
@@ -2345,10 +1954,6 @@ pub fn seal_journal_batch(
     Ok(out)
 }
 
-/// V3 batch drive_id তে বাঁধা (AAD + plaintext মাথা): অন্য
-/// drive এর batch একই DMK থাকলেও এই drive এ চলবে না। V1/V2
-/// পুরনো batch compatibility র জন্য পড়া হয়, সেগুলোতে bind
-/// ছিল না।
 pub fn open_journal_batch(
     dmk: &MasterKey,
     drive_id: &DriveId,
@@ -2381,7 +1986,6 @@ pub fn open_journal_batch(
         let sequence = r.varint()?;
         let device_id = r.array()?;
         let timestamp_unix = r.i64()?;
-        // V1 batch এ lamport ছিল না, 0 ধরা হয়।
         let lamport = if v2 || v3 { r.varint()? } else { 0 };
         records.push(JournalEnvelope {
             sequence,
@@ -2396,14 +2000,7 @@ pub fn open_journal_batch(
 }
 
 // ---------------------------------------------------------------------
-// Snapshot: পুরো তালিকার encrypted copy।
 //
-// গঠন: magic, drive_id, sequence, journal_sequence, তৈরি সময়,
-// আগের snapshot এর hash, vault descriptor (মোড়ানো DMK, plaintext
-// header এই থাকে কারণ নিজেই encrypted জিনিস, শূন্য PC থেকে এটাই
-// প্রথম দরকার), তারপর DMK দিয়ে encrypt করা তালিকা, শেষে পুরো
-// blob এর BLAKE3 hash। Hash বা AEAD যেকোনো একটা না মিললেই
-// snapshot বাতিল, আগের প্রজন্ম থেকে ফেরা যাবে।
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2411,22 +2008,6 @@ pub struct SnapshotMeta {
     pub sequence: u64,
     pub previous_hash: [u8; 32],
     pub hash: [u8; 32],
-    /// Blob format version। 2 থেকে header (drive_id, sequence,
-    /// journal_sequence, descriptor) AEAD এর AAD তে বাঁধা, তাই
-    /// header বদলে পুরনো snapshot কে নতুন বলে চালানো যায় না।
-    /// 3 থেকে per-device journal হিসাব payload এ থাকে।
-    /// 6 থেকে journal ইতিহাসের checkpoint (device/version
-    /// হিসাব) payload এ থাকে, যাতে snapshot এ ঢাকা journal
-    /// message মোছা যায়।
-    ///
-    /// Compatibility note (v6): v6 না চেনা পুরনো build এই
-    /// snapshot পড়তে পারবে না, caption/journal rebuild এ
-    /// ফিরবে। Checkpoint এর ভরসায় journal prune হয়ে গেলে
-    /// পুরনো build এ device/version হিসাব আর পুরো ফিরবে
-    /// না। তাই সব device আপডেট না করে পুরনো build এ
-    /// ফেরা (downgrade) নিরাপদ নয়; format এখানে বদলানো
-    /// হয়নি, শুধু সীমাটা লিখে রাখা হলো।
-    /// 1 আর পড়া হয় না, header বাঁধা ছিল না বলে।
     pub version: u8,
 }
 
@@ -2434,36 +2015,16 @@ pub struct SnapshotMeta {
 pub struct Snapshot {
     pub meta: SnapshotMeta,
     pub drive_id: DriveId,
-    /// এই snapshot পর্যন্ত journal প্রয়োগ করা আছে, এর পরের record
-    /// replay করতে হবে।
     pub journal_sequence: u64,
     pub created_unix: i64,
-    /// Vault descriptor এর copy, যেমনটা দেওয়া হয়েছিল।
     pub descriptor: Vec<u8>,
     pub index: DriveIndex,
-    /// Version 6 checkpoint: journal ইতিহাস থেকে তৈরি
-    /// device/version হিসাবের opaque copy, AEAD payload এর
-    /// ভিতরে। খালি মানে checkpoint নেই (পুরনো snapshot বা
-    /// cap এর বড়), তখন journal ইতিহাস মোছা যাবে না।
     pub checkpoint: Vec<u8>,
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TDSNAP01";
-/// এই build সবচেয়ে নতুন যে snapshot format পড়তে পারে।
-/// Channel এ এর চেয়ে নতুন format এর snapshot থাকলে
-/// সেটা নতুন app এর লেখা: পুরনো build (downgrade) ওটা
-/// পড়তে না পেরে পুরনো অবস্থা থেকে লিখতে গেলে নতুন
-/// device/version হিসাব হারাত। তাই header peek করে
-/// লেখা বন্ধ করে update চাওয়া হয় (engine এ)।
 pub const MAX_SNAPSHOT_VERSION: u8 = 6;
 
-/// Snapshot header এর প্রথম অংশ (version, drive_id,
-/// sequence) decrypt ছাড়াই পড়া, শুধু downgrade
-/// যাচাইয়ের জন্য। Header AEAD তে বাঁধা হলেও এই peek
-/// যাচাই করা নয়: ভুয়া নতুন-format snapshot channel এ
-/// লিখতে পারা কেউ বসালে লেখা বন্ধ হয়ে যাবে, সেটা
-/// fail-closed দিকেই ভুল, পুরনো build দিয়ে নতুন
-/// হিসাব নষ্ট করার চেয়ে নিরাপদ।
 pub fn snapshot_header_peek(blob: &[u8]) -> Option<(u8, DriveId, u64)> {
     let mut r = Reader::new(blob);
     if r.take(8).ok()? != SNAPSHOT_MAGIC {
@@ -2474,26 +2035,11 @@ pub fn snapshot_header_peek(blob: &[u8]) -> Option<(u8, DriveId, u64)> {
     let sequence = r.varint().ok()?;
     Some((version, drive_id, sequence))
 }
-/// Snapshot header এ descriptor এর সর্বোচ্চ মাপ। আসল
-/// descriptor কয়েক KB (সর্বোচ্চ 64 recovery entry ধরলেও
-/// 9KB এর নিচে), descriptor message এর scan cap ও 32KiB।
-/// Header এ 1MiB পর্যন্ত মেনে নিলে ভুয়া snapshot থেকে
-/// বিশাল জঞ্জাল descriptor candidate হিসেবে উঠত, অথচ
-/// আসল descriptor কখনোই অত বড় নয়।
 pub const MAX_DESCRIPTOR_BYTES: usize = 32 * 1024;
-/// Checkpoint এর সর্বোচ্চ মাপ। এর বড় হলে checkpoint বাদ
-/// পড়ে snapshot তবু লেখা হয়, শুধু journal prune হবে না।
 pub const MAX_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
-/// Channel scan এ একটা snapshot document নামানোর সর্বোচ্চ
-/// মাপ। এর বড় snapshot post করা যাবে না: নিজের scan এই
-/// সেটা document=None হয়ে ফিরত আর load অসম্পূর্ণ দেখাত।
-/// Checkpoint (32MiB পর্যন্ত) আর index মিলিয়ে এই সীমার
-/// ভিতরে থাকতে হবে, নইলে checkpoint বাদ দিয়ে snapshot।
 pub const MAX_SNAPSHOT_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const SNAPSHOT_AAD: &[u8] = b"telegram-drive/snapshot/v1";
 
-/// Index থেকে snapshot blob বানানো, channel এ document হিসেবে
-/// উঠবে। `previous_hash` আগের snapshot এর hash, প্রথমটায় শূন্য।
 #[allow(clippy::too_many_arguments)]
 pub fn make_snapshot(
     index: &DriveIndex,
@@ -2516,9 +2062,6 @@ pub fn make_snapshot(
     )
 }
 
-/// Checkpoint সহ snapshot। Checkpoint থাকলেই snapshot এ
-/// ঢাকা journal message পরে মোছা নিরাপদ, কারণ device আর
-/// version হিসাব journal ছাড়াই এই copy থেকে ফেরে।
 #[allow(clippy::too_many_arguments)]
 pub fn make_snapshot_with_checkpoint(
     index: &DriveIndex,
@@ -2530,11 +2073,6 @@ pub fn make_snapshot_with_checkpoint(
     descriptor: &[u8],
     checkpoint: &[u8],
 ) -> Result<(SnapshotMeta, Vec<u8>)> {
-    // Writer নিজের reader এর নিয়মেই লিখবে: sequence 0 বা
-    // সীমার বাইরে, আর প্রথম snapshot এ অশূন্য previous_hash
-    // থাকলে reader পুরো snapshot বাতিল করত, অথচ caller
-    // সফল ভেবে post করে দিত। মান সীমায় বেঁধে দেওয়া হয়,
-    // meta তেও সেই মানই ফেরে যাতে caller টের পায়।
     let sequence = sequence.clamp(1, MAX_PLAUSIBLE_SEQUENCE);
     let previous_hash = if sequence == 1 {
         [0u8; 32]
@@ -2550,10 +2088,6 @@ pub fn make_snapshot_with_checkpoint(
     for file in index.files.values() {
         write_file(&mut plain, file);
     }
-    // Version 3: per-device journal হিসাব (watermark, sparse
-    // applied, seen)। এটা না থাকলে snapshot এর পর কোন record
-    // প্রয়োগ হয়েছে তা শুধু একটা scalar দিয়ে বোঝা যেত না,
-    // দুই device এর একই counter গুলিয়ে যেত (H1)।
     plain.varint(index.journal_watermarks.len() as u64);
     for (device_id, watermark) in &index.journal_watermarks {
         plain.fixed(device_id);
@@ -2570,32 +2104,19 @@ pub fn make_snapshot_with_checkpoint(
         plain.varint(*seen);
     }
     plain.varint(index.journal_lamport);
-    // Version 4: purge চলমান file এর তালিকা।
     plain.varint(index.purging.len() as u64);
     for id in &index.purging {
         plain.fixed(id);
     }
-    // Version 5: purge শেষ file এর tombstone।
     plain.varint(index.purged.len() as u64);
     for id in &index.purged {
         plain.fixed(id);
     }
-    // Version 6: journal ইতিহাসের checkpoint। Cap এর বড়
-    // হলে বাদ, নিজের reader ই নইলে snapshot বাতিল করত।
-    // Checkpoint না থাকলে (খালি বা cap এর বড়) format
-    // version 5 ই লেখা হয়, checkpoint field টাই থাকে
-    // না: v6 না চেনা পুরনো build ও snapshot টা পড়তে
-    // পারে, downgrade এ তালিকা হারায় না। Checkpoint
-    // থাকলেই শুধু v6 দরকার।
     let checkpoint_included = !checkpoint.is_empty() && checkpoint.len() <= MAX_CHECKPOINT_BYTES;
     let version: u8 = if checkpoint_included { 6 } else { 5 };
     if checkpoint_included {
         plain.bytes(checkpoint);
     }
-    // Header আগে বানিয়ে AAD তে বাঁধা হয় (version 2)। আগের
-    // version এ header শুধু unkeyed hash দিয়ে ছিল, যে কেউ
-    // sequence/journal_sequence/descriptor বদলে hash আবার
-    // হিসাব করে বসাতে পারত।
     let mut header = Writer::new();
     header.fixed(SNAPSHOT_MAGIC);
     header.u8(version);
@@ -2604,9 +2125,6 @@ pub fn make_snapshot_with_checkpoint(
     header.varint(index.last_journal_sequence.min(MAX_PLAUSIBLE_SEQUENCE));
     header.i64(created_unix);
     header.fixed(&previous_hash);
-    // Cap এর বড় descriptor লিখলে নিজের reader ই snapshot
-    // বাতিল করত। বড়টা বাদ: descriptor message ই আসল
-    // anchor, snapshot এর copy শুধু বাড়তি সুরক্ষা।
     header.bytes(if descriptor.len() <= MAX_DESCRIPTOR_BYTES {
         descriptor
     } else {
@@ -2633,9 +2151,6 @@ pub fn make_snapshot_with_checkpoint(
     ))
 }
 
-/// Snapshot blob পড়া আর যাচাই করা। `expected_previous` দিলে hash
-/// chain মেলানো হয়। নষ্ট blob এ SnapshotCorrupt, ভুল DMK তে
-/// Decrypt, chain না মিললে SnapshotChainMismatch।
 pub fn read_snapshot(
     blob: &[u8],
     dmk: &MasterKey,
@@ -2655,13 +2170,6 @@ pub fn read_snapshot(
         return Err(Error::SnapshotCorrupt);
     }
     let version = r.u8()?;
-    // Version 1 আর পড়া হয় না: ওতে payload AEAD দিয়ে বাঁধা
-    // থাকলেও header (drive_id, sequence, journal_sequence,
-    // descriptor) বাঁধা ছিল না, channel এ লিখতে পারা কেউ
-    // journal_sequence বাড়িয়ে trailer hash আবার হিসাব করে
-    // বসালে পরের journal record গুলো প্রয়োগ হওয়া বলে ধরে
-    // পুরনো অবস্থায় ফিরিয়ে নেওয়া যেত। V1 ই একমাত্র snapshot
-    // থাকলে caption+journal rebuild পথ আছে, সেটাই নিরাপদ।
     if !(2..=MAX_SNAPSHOT_VERSION).contains(&version) {
         return Err(Error::SnapshotCorrupt);
     }
@@ -2794,8 +2302,6 @@ pub fn read_snapshot(
         Vec::new()
     };
     pr.finish().map_err(|_| Error::SnapshotCorrupt)?;
-    // গঠন যাচাই: duplicate id চুপচাপ overwrite হবে না, root
-    // থাকতে হবে, parent/folder এর ঠিকানা থাকতে হবে, চক্র নয়।
     if index.folders.len() != folder_count || index.files.len() != file_count {
         return Err(Error::SnapshotCorrupt);
     }
@@ -2814,7 +2320,6 @@ pub fn read_snapshot(
                 _ => return Err(Error::SnapshotCorrupt),
             }
         }
-        // Parent শৃঙ্খল root এ শেষ হতে হবে, চক্র হলে নষ্ট।
         let mut cursor = folder.parent;
         let mut hops = 0usize;
         while let Some(id) = cursor {
@@ -2830,16 +2335,11 @@ pub fn read_snapshot(
             return Err(Error::SnapshotCorrupt);
         }
     }
-    // নাম, ঠিকানা আর id র গঠন: AEAD পেরোলেও ভুল লেখা snapshot
-    // mount এ অদৃশ্য/গুলিয়ে যাওয়া file বানাতে পারবে না।
     let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
     for folder in index.folders.values() {
         if folder.revision > MAX_REVISION {
             return Err(Error::SnapshotCorrupt);
         }
-        // Journal জীবন্ত সন্তানসহ folder trash করে না, জীবন্ত
-        // folder trashed parent এর ভিতরেও ঢোকে না: snapshot এ
-        // ওই অবস্থা থাকলে সেটা journal পথে তৈরি হয়নি।
         if !folder.trashed
             && folder
                 .parent
@@ -2872,10 +2372,6 @@ pub fn read_snapshot(
         }
     }
     for file in index.files.values() {
-        // Trashed অথচ সময় নেই এমন পুরনো snapshot entry গ্রহণ
-        // হয়, engine load এর সময় বসিয়ে আবার snapshot তোলে,
-        // নইলে ওই file চিরদিন purge এর বাইরে থাকত। উল্টোটা
-        // (জীবন্ত অথচ trash সময়) নষ্ট হিসাব।
         if validate_name(&file.name).is_err()
             || file.revision == 0
             || file.revision > MAX_REVISION
@@ -2896,10 +2392,6 @@ pub fn read_snapshot(
             return Err(Error::SnapshotCorrupt);
         }
     }
-    // Purging id এর entry না থাকা বৈধ: engine purge শুরু হলে
-    // entry তালিকা থেকে সরিয়ে দেয়, id টা pending হিসেবে
-    // থাকে আর checkpoint এ base_revision থাকে। জীবন্ত file
-    // purging হওয়া বৈধ নয়।
     if index
         .purging
         .iter()
@@ -2922,8 +2414,6 @@ pub fn read_snapshot(
         let seen = index.journal_seen.entry(*device_id).or_insert(0);
         *seen = (*seen).max(*watermark);
     }
-    // Header এর journal_sequence payload এর seen/watermark
-    // এর নিচে হলে rollback floor হিসেবে বড়টাই থাকে।
     index.last_journal_sequence = journal_sequence
         .max(index.journal_seen.values().copied().max().unwrap_or(0))
         .max(
@@ -2959,13 +2449,6 @@ pub fn read_snapshot(
     })
 }
 
-/// Snapshot header থেকে vault descriptor এর copy বের করা,
-/// DMK ছাড়াই। Descriptor message হারিয়ে গেলে এটাই anchor:
-/// descriptor নিজেই passphrase দিয়ে মোড়ানো, header এ থাকা
-/// নিরাপদ, আর blob এর hash trailer যাচাই হয়। ভুয়া descriptor
-/// বসালে passphrase মিলবে না, data র ক্ষতি হয় না (H4)। Version
-/// 1 snapshot এর header থেকেও descriptor নেওয়া হয় শুধু এই
-/// anchor হিসেবে, snapshot টা নিজে আর পড়া হয় না।
 pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     if blob.len() < 8 + 32 {
         return None;
@@ -2994,33 +2477,18 @@ pub fn extract_snapshot_descriptor(blob: &[u8]) -> Option<(DriveId, Vec<u8>)> {
     if descriptor.is_empty() {
         return None;
     }
-    // Header unauthenticated: drive_id সহ ফেরে, caller
-    // descriptor এর নিজের drive_id মিলিয়ে তবেই candidate
-    // নেবে। আসল যাচাই unlock এ MAC দিয়েই হয়।
     Some((drive_id, descriptor))
 }
 
-/// নির্দিষ্ট drive এর snapshot header থেকেই descriptor নেওয়া:
-/// header এর drive_id প্রত্যাশিতটার সাথে না মিললে candidate
-/// নয়। Header তবু unauthenticated, আসল যাচাই descriptor এর
-/// নিজের MAC দিয়েই unlock এ হয়।
 pub fn extract_snapshot_descriptor_for(blob: &[u8], expected: &DriveId) -> Option<Vec<u8>> {
     let (drive_id, descriptor) = extract_snapshot_descriptor(blob)?;
     (drive_id == *expected).then_some(descriptor)
 }
 
-/// অনেক snapshot প্রজন্ম থেকে সবচেয়ে নতুন বৈধটা বেছে নেওয়া। নতুনটা
-/// নষ্ট হলে আগেরটায় ফেরা, এটাই পুরনো প্রজন্ম রাখার কারণ।
 pub fn choose_latest_valid_snapshot(blobs: &[Vec<u8>], dmk: &MasterKey) -> Option<Snapshot> {
     choose_latest_valid_snapshot_for(blobs, dmk, None)
 }
 
-/// নির্দিষ্ট drive এর snapshot বাছা। সবচেয়ে নতুন format এর
-/// pool থেকেই বাছা হয়, পুরনো format এর ভুয়া বেশি sequence
-/// দিয়ে নতুনটাকে হারানো যাবে না (version 1 তো পড়াই হয় না)।
-/// একই sequence
-/// দুটো থাকলে hash ধরে নির্দিষ্ট একটাই বাছা হয়, scan এর
-/// ক্রমের ওপর নির্ভর নয়।
 pub fn choose_latest_valid_snapshot_for(
     blobs: &[Vec<u8>],
     dmk: &MasterKey,
@@ -3034,19 +2502,12 @@ pub fn choose_latest_valid_snapshot_for(
     choose_latest_valid_snapshot_from(&valid).cloned()
 }
 
-/// আগেই পড়া বৈধ snapshot তালিকা থেকে সবচেয়ে নতুনটা।
-/// Caller এর কাছে message id সহ তালিকা থাকলে (prune এর
-/// জন্য) একই blob দুবার পড়তে হয় না।
 pub fn choose_latest_valid_snapshot_from(valid: &[Snapshot]) -> Option<&Snapshot> {
     let refs: Vec<&Snapshot> = valid.iter().collect();
     choose_latest_valid_snapshot_from_refs(&refs)
 }
 
-/// Reference তালিকা থেকে বাছাই, caller এর কাছে message id
-/// সহ snapshot থাকলে clone ছাড়াই।
 pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Option<&'a Snapshot> {
-    // সবচেয়ে নতুন format এর pool ই শুধু: পুরনো format এর
-    // ভুয়া বেশি sequence দিয়ে নতুনটাকে হারানো যাবে না।
     let best_version = valid
         .iter()
         .map(|snap| snap.meta.version)
@@ -3057,20 +2518,6 @@ pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Opt
         .copied()
         .filter(|snap| snap.meta.version == best_version)
         .collect();
-    // Hash chain যাচাই: একই sequence এ দুটো fork থাকলে যেটার
-    // previous_hash pool এর আসল snapshot কে ধরে (বা প্রথম
-    // snapshot হিসেবে শূন্য) সেটাই জিতবে, শুধু hash এর ক্রমে
-    // অজানা fork জিতবে না। বেশি sequence এর orphan তবু জেতে:
-    // পুরনো snapshot মোছা (cleanup) হলে আসল নতুনটার আগেরটা
-    // pool এ থাকে না, আর AEAD ছাড়া বেশি sequence বানানোও
-    // যায় না। নতুনটা channel থেকে মুছে ফেললে পুরনোটা ফেরা
-    // chain দিয়ে ঠেকানো যায় না, সেটা engine স্থানীয়ভাবে
-    // মনে রাখা sequence দিয়ে ধরে।
-    // Chain link সব বৈধ snapshot এর hash ধরে, শুধু সেরা
-    // version এর pool ধরে নয়: version বদলের পর প্রথম নতুন
-    // snapshot এর previous_hash আগের version এর snapshot
-    // কে ধরে, pool এ সেটা না থাকলে আসলটাই chain-বিচ্ছিন্ন
-    // দেখাত আর একই sequence এর fork জিতে যেত।
     let by_hash: BTreeMap<[u8; 32], &Snapshot> =
         valid.iter().map(|snap| (snap.meta.hash, *snap)).collect();
     let chain_linked = |snap: &Snapshot| {
@@ -3090,12 +2537,7 @@ pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Opt
 }
 
 // ---------------------------------------------------------------------
-// Part caption: প্রতিটা part নিজের পরিচয় বহন করে।
 //
-// Caption এ থাকে file/folder পরিচয়, revision, part কত নম্বরের মধ্যে
-// কত, মোড়ানো file key, manifest এর মাথা আর এই part এর হিসাব, আর
-// জায়গা ধরলে নাম। সবটা DMK দিয়ে encrypt করে base64, মোট 1024
-// character এর অনেক ভিতরে থাকে। Telegram শুধু অর্থহীন লেখা দেখে।
 // ---------------------------------------------------------------------
 
 const CAPTION_PREFIX: &str = "TD1.";
@@ -3107,15 +2549,8 @@ pub struct PartCaption {
     pub file_id: FileId,
     pub folder_id: FolderId,
     pub revision: u64,
-    /// নাম, caption এ ধরলে। লম্বা নাম হলে None।
     pub name: Option<String>,
-    /// Upload এর সময় trash অবস্থা। পরে trash হলে journal জানে,
-    /// caption পুরনো থেকে যায়, তাই rebuild এ journal থাকলে সেটাই
-    /// শেষ কথা।
     pub trashed: bool,
-    /// Trash এর সময়, trashed হলে। Caption এর শেষে থাকে,
-    /// পুরনো caption এ নেই (তখন None, rebuild এর সময়
-    /// থেকে grace ধরা হয়)।
     pub trashed_unix: Option<i64>,
     pub wrapped_file_key: ([u8; 24], Vec<u8>),
     pub total_plaintext_len: u64,
@@ -3128,7 +2563,6 @@ pub struct PartCaption {
 }
 
 impl PartCaption {
-    /// File entry আর তার একটা part থেকে caption record বানানো।
     pub fn from_entry(drive_id: DriveId, entry: &FileEntry, part: &PartMeta) -> Self {
         Self {
             drive_id,
@@ -3162,18 +2596,12 @@ fn caption_fields_ok(caption: &PartCaption, check_name: bool) -> bool {
         && caption.chunk_size <= 64 * 1024 * 1024
         && caption.part_size != 0
         && caption.wrapped_file_key.1.len() == 48
-        // নামের যাচাই শুধু writer এ: পুরনো caption এ অবৈধ নাম
-        // থাকলে rebuild নাম বদলে file ফেরায়, বাতিল করে না।
         && (!check_name
             || caption.name.as_deref().is_none_or(|name| {
                 name.len() > MAX_CAPTION_NAME_BYTES || validate_name(name).is_ok()
             }))
 }
 
-/// Caption লেখা বানানো। নাম MAX_CAPTION_NAME_BYTES এর বেশি হলে নাম
-/// বাদ দিয়ে বানানো হয়। তবু 1024 পেরোলে error, চুপচাপ কাটা নয়।
-/// Reader যে গঠন বাতিল করে writer সেটা লিখবেই না: নইলে part
-/// upload হয়ে যেত, recovery তে caption পড়াই যেত না।
 pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
     if !caption_fields_ok(caption, true) {
         return Err(Error::Malformed("caption fields out of range"));
@@ -3202,8 +2630,6 @@ pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
     plain.fixed(&caption.plaintext_blake3);
     write_part_meta(&mut plain, &caption.part);
     plain.varint(caption.part_count as u64);
-    // শেষে trashed_unix: পুরনো caption এ এই অংশ নেই, পড়ার
-    // সময় অংশটা থাকলে নেওয়া হয়, না থাকলে None।
     plain.opt_i64(caption.trashed_unix);
 
     let (nonce, ct) = seal_with_master_key(dmk, CAPTION_AAD, &plain.0)?;
@@ -3217,13 +2643,7 @@ pub fn make_caption(dmk: &MasterKey, caption: &PartCaption) -> Result<String> {
     Ok(text)
 }
 
-/// Caption লেখা পড়া। অন্যের message, ভুল DMK বা নষ্ট লেখা হলে
-/// error, scan এর সময় সেগুলো বাদ দিয়ে এগোনো যায়।
 pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
-    // আসল caption কখনোই CAPTION_LIMIT পেরোয় না (writer
-    // নিজেই আটকায়)। সীমার বাইরের লেখা decode/decrypt এর
-    // আগেই বাতিল: scan এ ভুয়া TD1. লেখার বন্যা এলে
-    // প্রতিটার পেছনে বড় allocation আর AEAD চেষ্টা চলবে না।
     if text.len() > CAPTION_LIMIT {
         return Err(Error::Malformed("caption too long"));
     }
@@ -3268,10 +2688,6 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
         None
     };
     r.finish()?;
-    // গঠন যাচাই: part_count বিশাল হলে rebuild এ missing তালিকা
-    // বানাতে গিয়ে memory ভরত, index সীমার বাইরে হলে manifest
-    // গুলিয়ে যেত। Caption DMK দিয়ে বাঁধা, তবু নষ্ট data তে
-    // app আটকাবে না।
     let caption = PartCaption {
         drive_id,
         file_id,
@@ -3296,24 +2712,10 @@ pub fn parse_caption(dmk: &MasterKey, text: &str) -> Result<PartCaption> {
 }
 
 // ---------------------------------------------------------------------
-// Caption scan থেকে rebuild: snapshot আর journal দুটোই হারালেও
-// channel এর message গুলো পড়েই তালিকা ফেরে।
 // ---------------------------------------------------------------------
 
-/// Caption rebuild এ সব file মিলিয়ে missing তালিকায়
-/// সর্বোচ্চ কত entry রাখা হবে। একটা caption ই part_count
-/// সীমা পর্যন্ত দাবি করে তত বড় missing তালিকা বানাতে
-/// পারত, অথচ channel এ ওই file এর একটা part থাকলেই
-/// চলত; এমন caption অনেকগুলো এলে missing তালিকাতেই
-/// memory ভরত। বাজেট পেরোলে ওই file entry বসানো হয় না
-/// (কাটা missing তালিকা বসালে snapshot গঠন ভাঙত),
-/// conflict আর incomplete চিহ্ন থাকে, part channel এই
-/// থাকে। আসল drive এ দশ লাখ missing part মানে scan
-/// সীমার অনেক বাইরের ইতিহাস, তালিকা তখন এমনিতেই
-/// অসম্পূর্ণ।
 const MAX_REBUILD_MISSING_TOTAL: usize = 1_000_000;
 
-/// Scan এ পাওয়া একটা message: caption লেখা আর তার ঠিকানা।
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScannedCaption {
     pub text: String,
@@ -3323,14 +2725,9 @@ pub struct ScannedCaption {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RebuildReport {
     pub index: DriveIndex,
-    /// আমাদের নয় বা পড়া যায়নি এমন caption, বাদ দেওয়া হয়েছে।
     pub skipped_captions: usize,
-    /// পুরনো revision এর part, নতুন version থাকায় বাদ।
     pub stale_parts: usize,
-    /// মিল না খাওয়া তথ্য, মানুষকে দেখানোর জন্য। কোনোটাই চুপচাপ
-    /// মেনে নেওয়া হয়নি।
     pub conflicts: Vec<String>,
-    /// যেসব file এর সব part পাওয়া যায়নি।
     pub incomplete_files: Vec<FileId>,
 }
 
@@ -3338,11 +2735,6 @@ fn short_hex(id: &[u8; 16]) -> String {
     id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// একই revision এর দুই caption এর file-স্তরের তথ্য হুবহু এক
-/// কিনা। Part নিজে আলাদা, বাকি সব মিলতে হবে: chunk/part
-/// মাপ, nonce, hash, মোড়ানো key, নাম, folder, trash অবস্থা।
-/// একটা অমিল মানেই কোন manifest ঠিক জানা নেই, তাই ওই
-/// revision সম্পূর্ণ ধরা যাবে না।
 fn same_caption_metadata(a: &PartCaption, b: &PartCaption) -> bool {
     a.drive_id == b.drive_id
         && a.folder_id == b.folder_id
@@ -3358,14 +2750,6 @@ fn same_caption_metadata(a: &PartCaption, b: &PartCaption) -> bool {
         && a.trashed_unix == b.trashed_unix
 }
 
-/// Caption গুলো থেকে index আবার বানানো। Folder এর আসল নাম caption
-/// এ থাকে না, তাই অজানা folder এর জায়গায় অস্থায়ী নামের folder
-/// বসে, journal replay হলে আসল নাম ফিরে আসে। Missing part থাকলে
-/// file অসম্পূর্ণ বলে চিহ্নিত থাকে, হারিয়ে যায় না। Trashed file
-/// এর সময় caption এ থাকলে সেটাই, না থাকলে (পুরনো caption)
-/// `now_unix` থেকে grace period ধরা হয়: trashed অথচ সময়
-/// নেই এমন entry বানালে journal যাচাইয়ে আটকাত আর purge
-/// candidate কখনোই হতো না।
 pub fn rebuild_from_captions(
     dmk: &MasterKey,
     drive_id: &DriveId,
@@ -3377,10 +2761,6 @@ pub fn rebuild_from_captions(
         ..Default::default()
     };
     let mut by_file: BTreeMap<FileId, Vec<(PartCaption, i64)>> = BTreeMap::new();
-    // একই message_id দুই আলাদা caption দাবি করলে কোনোটাই
-    // বিশ্বাসযোগ্য নয়: message একটাই, ঠিকানা গুলিয়ে গেছে।
-    // হুবহু একই caption একই id তে আবার এলে সেটা scan এর
-    // duplicate, একবারই গোনা হয়।
     let mut caption_by_message: BTreeMap<i64, &str> = BTreeMap::new();
     let mut poisoned_messages: BTreeSet<i64> = BTreeSet::new();
     for item in scanned {
@@ -3396,8 +2776,6 @@ pub fn rebuild_from_captions(
     }
     let mut seen_scanned: BTreeSet<(i64, &str)> = BTreeSet::new();
     for item in scanned {
-        // Message id বৈধ সীমার বাইরে হলে ঠিকানাটাই ভুয়া, ওই
-        // caption দিয়ে file সম্পূর্ণ দেখানো যাবে না।
         if item.message_id <= 0 || item.message_id > i64::from(i32::MAX) {
             report.skipped_captions += 1;
             continue;
@@ -3410,8 +2788,6 @@ pub fn rebuild_from_captions(
             continue;
         }
         match parse_caption(dmk, &item.text) {
-            // অন্য drive এর caption (একই DMK অন্য vault এ
-            // থাকলেও) এই drive এর তালিকায় ঢুকবে না।
             Ok(caption) if &caption.drive_id == drive_id => by_file
                 .entry(caption.file_id)
                 .or_default()
@@ -3426,28 +2802,10 @@ pub fn rebuild_from_captions(
         ));
     }
 
-    // সব file id আগে থেকে জানা: কোনো caption এর folder_id
-    // পরে আসা file এর id হলেও ওই id তে recovered folder
-    // বসবে না, নইলে পরে file টাই id সংঘর্ষে বাদ পড়ত।
     let all_file_ids: BTreeSet<FileId> = by_file.keys().copied().collect();
-    // জীবন্ত নামের হিসাব set এ: প্রতিটা file এর জন্য পুরো
-    // তালিকা ঘুরে নাম মেলালে caption বন্যায় rebuild
-    // বর্গহারে ধীর হতো। চাবি (folder, name_key), file আর
-    // recovered folder দুটোই এতে থাকে, trashed file থাকে না
-    // (আগের নাম-সংঘর্ষের নিয়মই)।
     let mut live_names: BTreeSet<(FolderId, String)> = BTreeSet::new();
     let mut missing_budget = MAX_REBUILD_MISSING_TOTAL;
     for (file_id, mut captions) in by_file {
-        // সবচেয়ে নতুন সম্পূর্ণ revision টাই জিতবে। নতুন
-        // revision এর part অর্ধেক উঠে থাকলে (upload মাঝপথে
-        // বন্ধ) আগের সম্পূর্ণ version ফেলে দেওয়া যাবে না (M5)।
-        // কোনোটাই সম্পূর্ণ না হলে সবচেয়ে নতুনটাই, missing
-        // চিহ্ন সহ।
-        // Revision ধরে একবার সাজিয়ে group ভাগ করা হয়।
-        // আগে প্রতিটা revision এর সম্পূর্ণতা যাচাই পুরো
-        // caption তালিকা আবার ঘুরত: একই file এর অনেক
-        // revision এর ভুয়া caption এলে rebuild বর্গহারে
-        // আটকে যেত। এখন প্রতিটা caption একবারই যাচাই হয়।
         captions.sort_by_key(|(c, _)| (c.revision, c.part.index));
         let groups: Vec<&[(PartCaption, i64)]> = captions
             .chunk_by(|a, b| a.0.revision == b.0.revision)
@@ -3464,8 +2822,6 @@ pub fn rebuild_from_captions(
                 same_caption_metadata(c, first)
                     && (c.part.index as usize) < first.part_count as usize
                     && match by_index.get(&c.part.index) {
-                        // একই part আবার ওঠা সম্পূর্ণতাই, আলাদা
-                        // part একই index দাবি করলে দ্বন্দ্ব।
                         Some(existing) => *existing == &c.part,
                         None => {
                             by_index.insert(c.part.index, &c.part);
@@ -3476,10 +2832,6 @@ pub fn rebuild_from_captions(
             if !consistent {
                 return false;
             }
-            // সব part থাকলেই সম্পূর্ণ নয়: manifest এর হিসাব
-            // (মোট মাপ, chunk/part মাপ, প্রতিটা part এর গঠন)
-            // মিলতে হবে, নইলে ভুল manifest দিয়ে download
-            // চেষ্টা হতো আর snapshot ও নষ্ট হতো।
             Manifest {
                 file_id,
                 total_plaintext_len: first.total_plaintext_len,
@@ -3497,8 +2849,6 @@ pub fn rebuild_from_captions(
             .last()
             .is_some_and(|g| g.iter().any(|(c, _)| c.trashed));
         let latest_revision = if newest_trashed {
-            // নতুন revision trash অবস্থায় অসম্পূর্ণ হলেও
-            // পুরনো জীবন্ত version ফিরবে না।
             newest
         } else {
             groups
@@ -3518,13 +2868,8 @@ pub fn rebuild_from_captions(
         let before = captions.len();
         captions.retain(|(c, _)| c.revision == latest_revision);
         report.stale_parts += before - captions.len();
-        // সাজানোই আছে: revision এর ভিতরে part index ক্রমে।
 
         let first = captions[0].0.clone();
-        // একই revision এর caption গুলোর মধ্যে মিল যাচাই।
-        // অমিল থাকলে কোন manifest ঠিক জানা নেই: conflict
-        // দেখানোই যথেষ্ট নয়, file অসম্পূর্ণ চিহ্নিত থাকবে
-        // যাতে ভুল manifest দিয়ে download না হয়।
         let metadata_conflict = captions[1..]
             .iter()
             .any(|(caption, _)| !same_caption_metadata(caption, &first));
@@ -3545,8 +2890,6 @@ pub fn rebuild_from_captions(
                     duplicate_conflict = true;
                     conflicted_indexes.insert(caption.part.index);
                 }
-                // একই part আবার ওঠা থাকলে নতুন message টাই জীবন্ত
-                // ধরা হয়, পুরনোটা মোছা থাকতে পারে।
                 Some((_, existing_id)) if *message_id > *existing_id => {
                     parts.insert(caption.part.index, (caption.part.clone(), *message_id));
                 }
@@ -3563,10 +2906,6 @@ pub fn rebuild_from_captions(
             ));
         }
 
-        // Manifest এর হিসাব যাচাই: পাওয়া প্রতিটা part এর গঠন
-        // মাথার (মোট মাপ, part/chunk মাপ, part_count) হিসাবের
-        // সাথে মিলতে হবে। না মিললে কোন হিসাব ঠিক জানা নেই,
-        // metadata অমিলের মতোই সব part সন্দেহজনক।
         let manifest_conflict = parts.values().any(|(part, _)| {
             !part_geometry_ok(
                 first.total_plaintext_len,
@@ -3590,14 +2929,7 @@ pub fn rebuild_from_captions(
         }
 
         let present: BTreeSet<u32> = parts.keys().copied().collect();
-        // দ্বন্দ্বে থাকা part ও missing হিসেবে চিহ্নিত, নইলে
-        // is_complete() সত্য বলে ভুল file নামাতে যেত।
-        // Metadata/manifest অমিলে সব part ই সন্দেহজনক, তাই
-        // সব missing।
         let all_suspect = metadata_conflict || manifest_conflict;
-        // তালিকা বানানোর আগেই মাপের হিসাব: part_count এর
-        // দাবি দিয়েই বড় allocation হবে না, বাজেটের বাইরে
-        // গেলে entry ই বসবে না (নিচে)।
         let missing_count = if all_suspect {
             first.part_count as usize
         } else {
@@ -3607,9 +2939,6 @@ pub fn rebuild_from_captions(
             report.incomplete_files.push(file_id);
         }
 
-        // File id root বা আগেই ফেরা folder এর id হলে entry
-        // বসালে snapshot এর id গঠন ভাঙত। Part channel এই
-        // থাকে, conflict দেখিয়ে বাদ।
         if file_id == ROOT_FOLDER_ID || report.index.folders.contains_key(&file_id) {
             report.conflicts.push(format!(
                 "file {}: file id collides with a folder id, skipped on rebuild",
@@ -3620,10 +2949,6 @@ pub fn rebuild_from_captions(
             }
             continue;
         }
-        // Missing বাজেট পেরোলে entry বসানো হয় না: কাটা
-        // missing তালিকা snapshot গঠন ভাঙত, আর পুরোটা
-        // রাখলে ভুয়া caption এর দাবিতেই memory ভরত।
-        // File incomplete চিহ্নিতই থাকে, part channel এ আছে।
         if missing_count > missing_budget {
             report.conflicts.push(format!(
                 "file {}: missing part list too large, skipped on rebuild",
@@ -3637,8 +2962,6 @@ pub fn rebuild_from_captions(
             .collect();
         debug_assert_eq!(missing_parts.len(), missing_count);
 
-        // Folder id file এর নিজের বা অন্য file এর id হলে ওই
-        // folder বানানো যাবে না, file root এ ফিরবে।
         let folder_id = if first.folder_id == file_id || all_file_ids.contains(&first.folder_id) {
             report.conflicts.push(format!(
                 "file {}: folder id collides with a file id, recovered into root",
@@ -3649,17 +2972,10 @@ pub fn rebuild_from_captions(
             first.folder_id
         };
 
-        // অজানা folder এর জন্য অস্থায়ী folder, যাতে file হারিয়ে
-        // না যায়। Journal থাকলে পরে আসল folder মিলে যাবে।
         if folder_id != ROOT_FOLDER_ID && !report.index.folders.contains_key(&folder_id) {
-            // নাম root এ ফাঁকা দেখে: দুটো recovered folder এর
-            // short_hex মিললে বা ওই নামে file থাকলে একই
-            // নামে দুটো live জিনিস দাঁড়িয়ে snapshot নষ্ট হতো।
             let base = format!("Recovered folder {}", short_hex(&folder_id));
             let mut folder_name = base.clone();
             if live_names.contains(&(ROOT_FOLDER_ID, name_key(&folder_name))) {
-                // প্রতিটা candidate আলাদা নাম, জীবন্ত নামের
-                // সংখ্যার বেশি চেষ্টা লাগতেই পারে না।
                 let limit = live_names.len() + 2;
                 for attempt in 2..=limit + 2 {
                     let candidate = format!("{base} ({attempt})");
@@ -3699,10 +3015,6 @@ pub fn rebuild_from_captions(
                 }
                 format!("recovered-{}", short_hex(&file_id))
             });
-        // একই folder এ একই নামে আরেকটা file/folder আগেই ফিরে
-        // এলে দুটোই থাকবে, দ্বিতীয়টার নামে চিহ্ন বসবে, একটা
-        // আরেকটাকে ঢেকে দেবে না। চিহ্ন বসানো নামটাও আবার
-        // সংঘর্ষে পড়লে আবার চিহ্ন, যতক্ষণ না ফাঁকা নাম মেলে।
         let name_taken = |candidate: &str| live_names.contains(&(folder_id, name_key(candidate)));
         if name_taken(&name) {
             report.conflicts.push(format!(
@@ -3747,11 +3059,6 @@ pub fn rebuild_from_captions(
                 wrapped_file_key: first.wrapped_file_key.clone(),
                 revision: latest_revision,
                 trashed: entry_trashed,
-                // Caption এর trash সময় backdate করা থাকলে
-                // rebuild এর পরপরই purge eligible হতো।
-                // Grace অন্তত rebuild থেকে আবার গোনা হয়:
-                // আসল পুরনো trash এর purge দেরি হবে, আগে
-                // মোছা হবে না।
                 trashed_unix: if captions.iter().any(|(c, _)| c.trashed) {
                     Some(
                         captions
@@ -3776,8 +3083,6 @@ pub fn rebuild_from_captions(
 }
 
 // ---------------------------------------------------------------------
-// Base64url, padding ছাড়া। Caption এর জন্য, বাইরের library নয়
-// কারণ গঠনটা ছোট আর মাপের হিসাব নিজের হাতে রাখা দরকার।
 // ---------------------------------------------------------------------
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -3902,11 +3207,9 @@ mod tests {
             let caption = PartCaption::from_entry([8u8; 16], &entry, part);
             let text = make_caption(&dmk, &caption).unwrap();
             assert!(text.len() <= CAPTION_LIMIT, "caption len {}", text.len());
-            // আসল নাম caption এ plaintext নেই।
             assert!(!text.contains("ছবি"));
             assert_eq!(parse_caption(&dmk, &text).unwrap(), caption);
         }
-        // ভুল key আর অন্যের লেখা বাদ পড়ে।
         let caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
         let text = make_caption(&dmk, &caption).unwrap();
         assert!(parse_caption(&MasterKey::generate(), &text).is_err());
@@ -3916,12 +3219,11 @@ mod tests {
     #[test]
     fn caption_with_very_long_name_still_fits() {
         let dmk = MasterKey::generate();
-        let long_name = "ক".repeat(300); // 900 byte, caption সীমার বাইরে
+        let long_name = "ক".repeat(300);
         let entry = test_file(1, ROOT_FOLDER_ID, &long_name, 1);
         let caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
         let text = make_caption(&dmk, &caption).unwrap();
         assert!(text.len() <= CAPTION_LIMIT, "caption len {}", text.len());
-        // নাম বাদ গেছে, বাকি সব ঠিক আছে।
         let parsed = parse_caption(&dmk, &text).unwrap();
         assert_eq!(parsed.name, None);
         assert_eq!(parsed.file_id, entry.id);
@@ -3953,7 +3255,6 @@ mod tests {
         assert_eq!(snap.descriptor, b"descriptor-bytes");
         assert_eq!(snap.meta, meta1);
 
-        // Chain: দ্বিতীয় snapshot প্রথমটার hash ধরে, ভুল chain ধরা পড়ে।
         let (_meta2, blob2) = make_snapshot(
             &index,
             [8u8; 16],
@@ -3970,8 +3271,6 @@ mod tests {
             Err(Error::SnapshotChainMismatch)
         ));
 
-        // এক byte নষ্ট হলেই ধরা পড়ে, আর নতুনটা নষ্ট হলে আগের
-        // প্রজন্ম থেকে ফেরা যায়।
         let mut corrupt = blob2.clone();
         let mid = corrupt.len() / 2;
         corrupt[mid] ^= 0xff;
@@ -3983,7 +3282,6 @@ mod tests {
         assert_eq!(chosen.meta.sequence, 1);
         let chosen = choose_latest_valid_snapshot(&[blob1, blob2], &dmk).unwrap();
         assert_eq!(chosen.meta.sequence, 2);
-        // ভুল key তে কোনোটাই খোলে না।
         assert!(
             choose_latest_valid_snapshot(&[chosen_index_blob(&dmk)], &MasterKey::generate())
                 .is_none()
@@ -4040,8 +3338,6 @@ mod tests {
         assert_eq!(stored.revision, 3);
         assert_eq!(index.last_journal_sequence, 4);
 
-        // Tombstone: grace period এর আগে purge নয়, পরে হয়। Restore
-        // করলে আবার purge তালিকা থেকে বেরিয়ে যায়।
         assert!(index
             .purge_candidates(1_700_000_000 + TRASH_GRACE_SECS - 1)
             .is_empty());
@@ -4062,8 +3358,6 @@ mod tests {
             .purge_candidates(1_700_000_000 + TRASH_GRACE_SECS * 2)
             .is_empty());
 
-        // Conflict: পুরনো base_revision দিয়ে rename, প্রয়োগ হবে না,
-        // নাম আগেরটাই থাকবে।
         let report = index.replay_journal(vec![envelope(
             6,
             JournalRecord::FileRenamed {
@@ -4080,8 +3374,6 @@ mod tests {
         ));
         assert_eq!(index.files[&file.id].name, "b.jpg");
 
-        // একই sequence আবার এলে duplicate, মাঝে ফাঁক থাকলে gap
-        // সতর্কতা কিন্তু record প্রয়োগ হয়।
         let report = index.replay_journal(vec![envelope(
             5,
             JournalRecord::FileRenamed {
@@ -4103,8 +3395,6 @@ mod tests {
             },
         )]);
         assert_eq!(report.applied, 1);
-        // 6 নম্বর record দেখা হয়েছে (conflict), তাই ফাঁক
-        // 7 থেকে, 6 থেকে নয়।
         assert!(report.conflicts.is_empty());
         assert!(matches!(
             report.gaps[0].kind,
@@ -4114,8 +3404,6 @@ mod tests {
             }
         ));
         assert_eq!(index.folders[&folder.id].name, "Pictures");
-        // পরের record এ একই ফাঁকের সতর্কতা আবার নয়, যদিও
-        // watermark conflict এর কারণে আটকে আছে।
         let report = index.replay_journal(vec![envelope(
             10,
             JournalRecord::FolderRenamed {
@@ -4126,8 +3414,6 @@ mod tests {
         )]);
         assert_eq!(report.applied, 1);
         assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
-        // Gap সহ record conflict এ বাতিল হলেও ফাঁকের সতর্কতা
-        // হারাবে না, applied ও গোনা হবে না।
         let report = index.replay_journal(vec![envelope(
             13,
             JournalRecord::FolderRenamed {
@@ -4155,8 +3441,6 @@ mod tests {
 
     #[test]
     fn journal_same_counter_two_devices_both_apply() {
-        // H1: দুই device একই counter ব্যবহার করলে দুটো record
-        // ই প্রয়োগ হবে, revoke সহ কোনোটা হারাবে না।
         let mut index = DriveIndex::new();
         let folder_a = test_folder(2, "FromA");
         let folder_b = test_folder(3, "FromB");
@@ -4176,7 +3460,6 @@ mod tests {
         );
         env_b.device_id = [11u8; 16];
         env_b.timestamp_unix = 100;
-        // Revoke record ও একই counter এ অন্য device থেকে।
         let mut revoke = envelope(
             1,
             JournalRecord::DeviceChanged {
@@ -4201,8 +3484,6 @@ mod tests {
         assert_eq!(index.next_journal_counter(&[10u8; 16]), 2);
         assert_eq!(index.next_journal_counter(&[99u8; 16]), 1);
 
-        // একই পরিচয়ে আলাদা record: conflict দেখা যাবে,
-        // দ্বিতীয়টা চুপচাপ প্রয়োগ হবে না।
         let mut clash = envelope(
             1,
             JournalRecord::FolderCreated {
@@ -4230,7 +3511,6 @@ mod tests {
         index.journal_mark_seen(&[11u8; 16], 5);
         let (meta, blob) =
             make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc").unwrap();
-        // Checkpoint নেই বলে v5: পুরনো build ও পড়তে পারে।
         assert_eq!(meta.version, 5);
         assert_eq!(snapshot_header_peek(&blob), Some((5, [8u8; 16], 1)));
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
@@ -4259,10 +3539,8 @@ mod tests {
         .unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
         assert_eq!(snap.checkpoint, b"checkpoint-bytes");
-        // Checkpoint থাকলেই v6, peek ও সেটাই বলে।
         assert_eq!(snap.meta.version, 6);
         assert_eq!(snapshot_header_peek(&blob), Some((6, [8u8; 16], 1)));
-        // Cap এর বড় checkpoint বাদ পড়ে, snapshot তবু পড়া যায়।
         let big = vec![7u8; MAX_CHECKPOINT_BYTES + 1];
         let (_meta, blob) =
             make_snapshot_with_checkpoint(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"desc", &big)
@@ -4275,8 +3553,6 @@ mod tests {
 
     #[test]
     fn rebuild_prefers_newest_complete_revision() {
-        // M5: নতুন revision অর্ধেক উঠে থাকলে আগের সম্পূর্ণ
-        // version টাই ফিরবে।
         let dmk = MasterKey::generate();
         let mut old = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
         old.revision = 1;
@@ -4290,7 +3566,6 @@ mod tests {
                 message_id: 100 + part.index as i64,
             });
         }
-        // নতুন revision এর শুধু প্রথম part উঠেছে।
         scanned.push(ScannedCaption {
             text: make_caption(
                 &dmk,
@@ -4309,8 +3584,6 @@ mod tests {
 
     #[test]
     fn rebuild_caption_metadata_disagreement_is_incomplete() {
-        // একই revision এর caption এ chunk_size অমিল: conflict
-        // surface হবে আর file complete বলে ঢুকবে না।
         let dmk = MasterKey::generate();
         let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
         let mut scanned = Vec::new();
@@ -4357,7 +3630,6 @@ mod tests {
         );
         assert!(open_journal_batch(&MasterKey::generate(), &[8u8; 16], &blob).is_err());
         assert!(open_journal_batch(&dmk, &[8u8; 16], b"not a journal").is_err());
-        // অন্য drive এ একই DMK দিয়েও খুলবে না।
         assert!(open_journal_batch(&dmk, &[9u8; 16], &blob).is_err());
     }
 
@@ -4366,7 +3638,6 @@ mod tests {
         let mut index = DriveIndex::new();
         let missing_folder = [42u8; 16];
         let file = test_file(1, missing_folder, "a.jpg", 1);
-        // Folder record হারানো file placeholder এ ফেরে।
         let report = index.replay_journal(vec![envelope(
             1,
             JournalRecord::FileAdded {
@@ -4375,7 +3646,6 @@ mod tests {
         )]);
         assert_eq!(report.applied, 1, "{:?}", report.conflicts);
         assert_eq!(index.folders[&missing_folder].revision, 0);
-        // Placeholder trash/rename আসল record আটকাত বলে বাতিল।
         let report = index.replay_journal(vec![envelope(
             2,
             JournalRecord::FolderTrashed {
@@ -4385,7 +3655,6 @@ mod tests {
             },
         )]);
         assert_eq!(report.applied, 0);
-        // জীবন্ত সন্তানসহ আসল folder ও trash নয়।
         let folder = test_folder(2, "Photos");
         let child = test_file(3, folder.id, "b.jpg", 1);
         index.replay_journal(vec![
@@ -4412,8 +3681,6 @@ mod tests {
         )]);
         assert_eq!(report.applied, 0);
         assert!(!index.folders[&folder.id].trashed);
-        // Purge tombstone: stale FileAdded ফিরবে না, snapshot
-        // roundtrip এর পরও নয়।
         let mut trashed = file.clone();
         trashed.trashed = true;
         trashed.trashed_unix = Some(1_700_000_000 - TRASH_GRACE_SECS - 1);
@@ -4466,8 +3733,6 @@ mod tests {
                 message_id: 100 + part.index as i64,
             });
         }
-        // Incomplete file এর মাঝের part channel এ নেই, আর পুরনো
-        // revision এর একটা part ও পড়ে আছে।
         for part in [&incomplete.manifest.parts[0], &incomplete.manifest.parts[2]] {
             let caption = PartCaption::from_entry([8u8; 16], &incomplete, part);
             scanned.push(ScannedCaption {
@@ -4482,7 +3747,6 @@ mod tests {
             text: make_caption(&dmk, &stale_caption).unwrap(),
             message_id: 300,
         });
-        // অন্যের message scan এ এলে বাদ।
         scanned.push(ScannedCaption {
             text: "just a channel post".to_string(),
             message_id: 400,
@@ -4500,8 +3764,6 @@ mod tests {
         assert_eq!(rebuilt.manifest.parts.len(), 3);
         assert_eq!(rebuilt.part_addresses.len(), 3);
         assert_eq!(rebuilt.wrapped_file_key, complete.wrapped_file_key);
-        // Folder এর আসল নাম caption এ নেই, অস্থায়ী folder বসেছে,
-        // file হারায়নি।
         assert!(report.index.folders[&folder_id]
             .name
             .starts_with("Recovered folder"));
@@ -4514,9 +3776,6 @@ mod tests {
 
     #[test]
     fn caption_temp_folder_replaced_by_journal_record() {
-        // Caption rebuild এর অস্থায়ী folder (revision 0, root এ)
-        // journal এর আসল record এলে নাম/parent/revision আসলটা
-        // হবে, তারপর rename ও revision মিলে চলবে।
         let dmk = MasterKey::generate();
         let parent = test_folder(3, "Photos");
         let mut child = test_folder(2, "2026");
@@ -4588,7 +3847,6 @@ mod tests {
             make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 100, b"d").unwrap();
         let (meta2, blob2) =
             make_snapshot(&index, [8u8; 16], &dmk, 2, meta1.hash, 200, b"d").unwrap();
-        // একই sequence 2, কিন্তু previous_hash অজানা fork।
         let (_fork_meta, fork) =
             make_snapshot(&index, [8u8; 16], &dmk, 2, [9u8; 32], 300, b"d").unwrap();
         let chosen = choose_latest_valid_snapshot(&[blob1, fork, blob2], &dmk).unwrap();
@@ -4597,7 +3855,6 @@ mod tests {
 
     #[test]
     fn snapshot_then_journal_replay_restores_latest_state() {
-        // শূন্য PC র পথ: snapshot বসানো, তারপরের journal replay।
         let dmk = MasterKey::generate();
         let mut index = DriveIndex::new();
         let folder = test_folder(2, "Photos");
@@ -4644,7 +3901,6 @@ mod tests {
         }
         assert!(validate_name(&"x".repeat(256)).is_err());
         assert!(names_collide("Note.TXT", "note.txt"));
-        // NFC বনাম NFD: চোখে একই নাম, normalization আলাদা।
         assert!(names_collide("caf\u{e9}.txt", "cafe\u{301}.txt"));
         assert!(names_collide("CAF\u{c9}.txt", "cafe\u{301}.txt"));
         assert!(!names_collide("caf\u{e9}.txt", "cafe.txt"));
@@ -4670,15 +3926,12 @@ mod tests {
             index.apply_journal(&zero).unwrap_err().kind,
             ConflictKind::InvalidRecord
         );
-        // Parent এর record হারিয়ে থাকলে অস্থায়ী parent বসে,
-        // child হারায় না; আসল parent record এলে বদলে যাবে।
         let mut orphan = test_folder(6, "Orphan");
         orphan.parent = Some([99; 16]);
         let env = envelope(1, JournalRecord::FolderCreated { entry: orphan });
         index.apply_journal(&env).unwrap();
         assert_eq!(index.folders[&[99; 16]].revision, 0);
         assert_eq!(index.folders[&[6; 16]].parent, Some([99; 16]));
-        // Root rename/trash যাবে না।
         let env = envelope(
             2,
             JournalRecord::FolderRenamed {
@@ -4688,7 +3941,6 @@ mod tests {
             },
         );
         assert!(index.apply_journal(&env).is_err());
-        // একই folder এ case মিলিয়ে duplicate নাম যাবে না।
         let env = envelope(
             2,
             JournalRecord::FolderCreated {
@@ -4750,7 +4002,6 @@ mod tests {
             ),
         ];
         assert_eq!(index.replay_journal(records).applied, 5);
-        // একই নামে জীবন্ত file থাকায় restore নয়, দুটো এক নামে নয়।
         let env = envelope(
             6,
             JournalRecord::FileRestored {
@@ -4763,7 +4014,6 @@ mod tests {
             ConflictKind::InvalidRecord
         );
         assert!(index.files[&old.id].trashed);
-        // Trash folder এ move নয়।
         let env = envelope(
             6,
             JournalRecord::FileMoved {
@@ -4773,7 +4023,6 @@ mod tests {
             },
         );
         assert!(index.apply_journal(&env).is_err());
-        // জীবন্ত file purge নয়, tombstone লাগবে।
         let env = envelope(
             6,
             JournalRecord::FilePurged {
@@ -4786,7 +4035,6 @@ mod tests {
             ConflictKind::InvalidRecord
         );
         assert!(index.files.contains_key(&[3; 16]));
-        // আবার trash করে grace period বাড়ানো নয়।
         let env = envelope(
             6,
             JournalRecord::FileTrashed {
@@ -4805,16 +4053,12 @@ mod tests {
         let (_meta, blob) =
             make_snapshot(&DriveIndex::new(), [8; 16], &dmk, 7, [0; 32], 100, b"d").unwrap();
         assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().meta.version, 5);
-        // Header এর sequence বদলে trailer hash আবার হিসাব করে
-        // বসালেও AEAD AAD মিলবে না।
         let mut forged = blob.clone();
         let body_len = forged.len() - 32;
-        // sequence varint magic(8)+version(1)+drive_id(16) এর পর।
         forged[25] = 99;
         let hash = *blake3::hash(&forged[..body_len]).as_bytes();
         forged[body_len..].copy_from_slice(&hash);
         assert!(read_snapshot(&forged, &dmk, None).is_err());
-        // অন্য drive এর snapshot বাছা হবে না।
         assert!(choose_latest_valid_snapshot_for(
             std::slice::from_ref(&blob),
             &dmk,
@@ -4831,7 +4075,6 @@ mod tests {
         let caption = |part: &PartMeta| {
             make_caption(&dmk, &PartCaption::from_entry([8u8; 16], &file, part)).unwrap()
         };
-        // বৈধ নয় এমন message id: part টা বাদ, file অসম্পূর্ণ।
         let scanned = vec![
             ScannedCaption {
                 text: caption(&file.manifest.parts[0]),
@@ -4846,7 +4089,6 @@ mod tests {
         assert_eq!(report.skipped_captions, 2);
         assert!(report.index.files.is_empty());
 
-        // অন্য drive এর caption এই drive এ ঢুকবে না।
         let scanned = vec![ScannedCaption {
             text: caption(&file.manifest.parts[0]),
             message_id: 100,
@@ -4855,7 +4097,6 @@ mod tests {
         assert_eq!(report.skipped_captions, 1);
         assert!(report.index.files.is_empty());
 
-        // একই message id দুই আলাদা caption দাবি করলে দুটোই বাদ।
         let scanned = vec![
             ScannedCaption {
                 text: caption(&file.manifest.parts[0]),
@@ -4871,8 +4112,6 @@ mod tests {
         assert!(report.index.files.is_empty());
         assert_eq!(report.conflicts.len(), 1);
 
-        // সব part আছে কিন্তু manifest এর হিসাব মেলে না
-        // (ciphertext_len ভুল): সম্পূর্ণ নয়, সব part missing।
         let mut bad = file.clone();
         bad.manifest.parts[0].ciphertext_len += 1;
         let scanned: Vec<ScannedCaption> = bad
@@ -4889,8 +4128,6 @@ mod tests {
         assert!(!rebuilt.is_complete());
         assert_eq!(rebuilt.missing_parts, vec![0, 1]);
         assert_eq!(report.incomplete_files, vec![file.id]);
-        // সন্দেহজনক part missing চিহ্নিত entry snapshot এ
-        // লিখে আবার পড়া যাবে, পুরো snapshot নষ্ট হবে না।
         let (_meta, blob) =
             make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         let snap = read_snapshot(&blob, &dmk, None).unwrap();
@@ -4899,8 +4136,6 @@ mod tests {
 
     #[test]
     fn incomplete_file_survives_snapshot_roundtrip() {
-        // মাঝের part হারানো file snapshot এ গেলেও snapshot
-        // পড়া যাবে, একটা অসম্পূর্ণ file পুরোটা নষ্ট করবে না।
         let dmk = MasterKey::generate();
         let mut file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 3);
         file.manifest.parts.retain(|part| part.index != 1);
@@ -4917,7 +4152,6 @@ mod tests {
     #[test]
     fn journal_rejects_inconsistent_entries() {
         let mut index = DriveIndex::new();
-        // Trashed অথচ সময় নেই: purge কখনো হতো না।
         let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
         entry.trashed = true;
         entry.trashed_unix = None;
@@ -4931,7 +4165,6 @@ mod tests {
             index.apply_journal(&env).unwrap_err().kind,
             ConflictKind::InvalidRecord
         );
-        // একই message id দুই part এ।
         let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
         entry.part_addresses[1].1 = entry.part_addresses[0].1;
         let env = envelope(
@@ -4944,7 +4177,6 @@ mod tests {
             index.apply_journal(&env).unwrap_err().kind,
             ConflictKind::InvalidRecord
         );
-        // Missing তালিকায় ভুয়া index।
         let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
         entry.missing_parts = vec![7];
         let env = envelope(
@@ -4962,9 +4194,6 @@ mod tests {
 
     #[test]
     fn snapshot_v1_header_is_not_trusted() {
-        // হাতে বানানো version 1 blob: payload ঠিকঠাক encrypt
-        // করা, কিন্তু header বাঁধা নয় বলে পড়া হবে না।
-        // Descriptor anchor হিসেবে তবু বের করা যাবে।
         let dmk = MasterKey::generate();
         let index = DriveIndex::new();
         let mut plain = Writer::new();
@@ -5039,9 +4268,6 @@ mod tests {
             ),
         ]);
         assert_eq!(report.applied, 5, "{:?}", report.conflicts);
-        // একই addition নতুন counter এ আবার: file rename/trash
-        // হয়েছে, folder ও trash, তবু conflict নয় আর বর্তমান
-        // অবস্থা বদলায় না।
         let report = index.replay_journal(vec![envelope(
             6,
             JournalRecord::FileAdded {
@@ -5054,7 +4280,6 @@ mod tests {
         assert_eq!(stored.name, "b.jpg");
         assert!(stored.trashed);
         assert_eq!(stored.revision, 3);
-        // একই id তে আলাদা manifest মানেই আলাদা file, conflict।
         let mut other = file.clone();
         other.manifest.plaintext_blake3 = [42u8; 32];
         let report = index.replay_journal(vec![envelope(
@@ -5099,8 +4324,6 @@ mod tests {
         ]);
         assert_eq!(report.applied, 3, "{:?}", report.conflicts);
         assert!(index.purging.contains(&file.id));
-        // Purge চলমান file এর নতুন live version: বাতিল, entry
-        // trashed ই থাকে, purging চিহ্নও থাকে।
         let mut updated = file.clone();
         updated.revision = 3;
         let report = index.replay_journal(vec![envelope(
@@ -5119,9 +4342,6 @@ mod tests {
     #[test]
     fn rebuild_trashed_file_gets_trash_time_and_recovered_names_do_not_collide() {
         let dmk = MasterKey::generate();
-        // দুটো folder id র প্রথম 4 byte এক, recovered নামের
-        // short_hex একই হবে; তবু দুটো live folder এক নামে
-        // দাঁড়াবে না।
         let folder_a: FolderId = [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let folder_b: FolderId = [1, 2, 3, 4, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut trashed = test_file(1, folder_a, "old.jpg", 1);
@@ -5147,8 +4367,6 @@ mod tests {
             },
         ];
         let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
-        // Caption এর পুরনো trash সময় backdate হতে পারে বলে
-        // grace rebuild থেকে আবার গোনা হয়।
         let rebuilt = &report.index.files[&trashed.id];
         assert!(rebuilt.trashed);
         assert_eq!(
@@ -5163,7 +4381,6 @@ mod tests {
         let name_a = &report.index.folders[&folder_a].name;
         let name_b = &report.index.folders[&folder_b].name;
         assert_ne!(name_a, name_b);
-        // Snapshot এ লিখে পড়া যায়, নাম সংঘর্ষে নষ্ট নয়।
         let (_meta, blob) =
             make_snapshot(&report.index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
         assert_eq!(
@@ -5171,9 +4388,6 @@ mod tests {
             report.index
         );
 
-        // পুরনো caption (trashed_unix অংশ নেই) হাতে বানালে
-        // rebuild এর সময় থেকে grace ধরা হয়, সময়হীন trashed
-        // entry হয় না।
         let mut caption = PartCaption::from_entry([8u8; 16], &trashed, &trashed.manifest.parts[0]);
         caption.trashed_unix = None;
         let scanned = vec![ScannedCaption {
@@ -5190,7 +4404,6 @@ mod tests {
         let big = vec![7u8; MAX_DESCRIPTOR_BYTES + 1];
         let (_meta, blob) =
             make_snapshot(&DriveIndex::new(), [8u8; 16], &dmk, 1, [0u8; 32], 0, &big).unwrap();
-        // বড় descriptor বাদ পড়ে, snapshot তবু পড়া যায়।
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
         assert!(extract_snapshot_descriptor(&blob).is_none());
         let ok = vec![7u8; MAX_DESCRIPTOR_BYTES];
@@ -5201,10 +4414,6 @@ mod tests {
 
     #[test]
     fn snapshot_chain_link_counts_across_versions() {
-        // হাতে বানানো version 3 snapshot, তার hash ধরে version
-        // 4 এর আসলটা, একই sequence এ অজানা previous_hash এর
-        // fork। Chain link আগের version এ থাকলেও আসলটাই
-        // জিতবে।
         let dmk = MasterKey::generate();
         let index = DriveIndex::new();
         let mut plain = Writer::new();
@@ -5246,8 +4455,6 @@ mod tests {
 
     #[test]
     fn part_geometry_at_huge_part_count_is_constant_work() {
-        // দশ লাখ part এর শেষ part এর হিসাব সরাসরি অঙ্কে,
-        // পুরো তালিকা allocation ছাড়া।
         let geometry = expected_part_geometry_at(2_000_000_000, 2000, 1000, 1_000_000, 999_999);
         assert_eq!(geometry, Some((1_999_998, 2, 2040)));
         assert_eq!(
@@ -5269,8 +4476,6 @@ mod tests {
     #[test]
     fn snapshot_validation_purging_state_live_in_trashed_and_bad_root() {
         let dmk = MasterKey::generate();
-        // Purging id এর entry নেই: engine এর pending-purge
-        // অবস্থা, roundtrip চলবে। জীবন্ত file purging হলে নষ্ট।
         let mut index = DriveIndex::new();
         index.purging.insert([9u8; 16]);
         let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
@@ -5284,7 +4489,6 @@ mod tests {
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
         ));
-        // জীবন্ত file trashed folder এ।
         let mut index = DriveIndex::new();
         let mut folder = test_folder(2, "Photos");
         folder.trashed = true;
@@ -5297,7 +4501,6 @@ mod tests {
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
         ));
-        // Root revision শূন্য নয়।
         let mut index = DriveIndex::new();
         index.folders.get_mut(&ROOT_FOLDER_ID).unwrap().revision = 1;
         let (_m, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
@@ -5319,7 +4522,6 @@ mod tests {
             make_snapshot(&index, [8u8; 16], &dmk, u64::MAX, [7u8; 32], 0, b"d").unwrap();
         assert_eq!(meta.sequence, MAX_PLAUSIBLE_SEQUENCE);
         assert!(read_snapshot(&blob, &dmk, None).is_ok());
-        // Descriptor anchor drive মিলিয়ে।
         assert_eq!(
             extract_snapshot_descriptor_for(&blob, &[8u8; 16]),
             Some(b"d".to_vec())
@@ -5341,7 +4543,6 @@ mod tests {
         caption.name = Some("bad/name".to_string());
         assert!(make_caption(&dmk, &caption).is_err());
 
-        // Gap সহ প্রয়োগ AppliedWithGap, Rejected নয়।
         let mut index = DriveIndex::new();
         let folder = test_folder(2, "Photos");
         let outcome = index
@@ -5382,9 +4583,6 @@ mod tests {
 
     #[test]
     fn hostile_counter_and_lamport_jump_do_not_poison_index() {
-        // একটা ভুয়া record counter/lamport 2^62 এর কাছে
-        // বসিয়ে পরের local লেখা আটকাতে পারবে না: seen আর
-        // lamport দুটোই অছোঁয়া থাকবে, পরের আসল record চলবে।
         let mut index = DriveIndex::new();
         let mut hostile = envelope(
             MAX_JOURNAL_SEQUENCE,
@@ -5407,7 +4605,6 @@ mod tests {
         assert_eq!(index.next_journal_counter(&[5u8; 16]), 1);
         assert!(!index.folders.contains_key(&[5u8; 16]));
 
-        // শুধু lamport লাফ, counter ঠিক থাকলেও একই।
         let mut hostile = envelope(
             1,
             JournalRecord::FolderCreated {
@@ -5422,7 +4619,6 @@ mod tests {
         assert!(index.journal_seen.is_empty());
         assert_eq!(index.journal_lamport, 0);
 
-        // পরের আসল record স্বাভাবিকভাবে প্রয়োগ হয়।
         let env = envelope(
             1,
             JournalRecord::FolderCreated {
@@ -5435,8 +4631,6 @@ mod tests {
 
     #[test]
     fn legitimate_gap_and_snapshot_base_replay_still_apply() {
-        // হারানো message এর ফাঁক (লাফের সীমার ভিতরে) আগের
-        // মতোই AppliedWithGap।
         let mut index = DriveIndex::new();
         let env = envelope(
             500,
@@ -5449,8 +4643,6 @@ mod tests {
             ApplyOutcome::AppliedWithGap(_)
         ));
 
-        // Snapshot থেকে আসা বড় ভিত্তি: seen/lamport আগেই
-        // অনেক এগিয়ে থাকলে পরের record লাফ নয়, ধাপ।
         let mut index = DriveIndex::new();
         index.journal_mark_seen(&[5u8; 16], 5_000_000);
         index.journal_lamport = 5_000_000;
@@ -5463,8 +4655,6 @@ mod tests {
         env.lamport = 5_000_001;
         assert_eq!(index.apply_journal_outcome(&env), ApplyOutcome::Applied);
 
-        // ধাপে ধাপে বেড়ে মোট লাফ সীমা পেরোলেও চলবে:
-        // পুরো ইতিহাস replay তে মান এভাবেই বাড়ে।
         let mut index = DriveIndex::new();
         let records: Vec<JournalEnvelope> = (1..=3u64)
             .map(|i| {
@@ -5484,9 +4674,6 @@ mod tests {
 
     #[test]
     fn snapshot_with_implausible_counters_is_rejected() {
-        // Snapshot এক লাফে seen/lamport বিষিয়ে দিতে পারবে
-        // না: plausibility সীমার বাইরে হলে snapshot নষ্ট,
-        // caption/journal rebuild পথে ফেরা যাবে।
         let dmk = MasterKey::generate();
         let mut index = DriveIndex::new();
         index.journal_mark_seen(&[5u8; 16], MAX_JOURNAL_SEQUENCE);
@@ -5497,7 +4684,6 @@ mod tests {
             read_snapshot(&blob, &dmk, None),
             Err(Error::SnapshotCorrupt)
         ));
-        // সীমার ভিতরের বড় মান ঠিকঠাক ফেরে।
         let mut index = DriveIndex::new();
         index.journal_mark_seen(&[5u8; 16], MAX_PLAUSIBLE_SEQUENCE);
         index.journal_lamport = MAX_PLAUSIBLE_SEQUENCE;
@@ -5513,10 +4699,8 @@ mod tests {
         let entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
         let caption = PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
         let text = make_caption(&dmk, &caption).unwrap();
-        // সীমার বাইরের লেখা decode এর আগেই বাতিল।
         let oversized = format!("{text}{}", "A".repeat(CAPTION_LIMIT));
         assert!(parse_caption(&dmk, &oversized).is_err());
-        // Part count সীমার বাইরে writer ই লিখবে না।
         let mut caption = caption;
         caption.part_count = MAX_MANIFEST_PARTS as u32 + 1;
         assert!(make_caption(&dmk, &caption).is_err());
@@ -5524,11 +4708,6 @@ mod tests {
 
     #[test]
     fn rebuild_missing_budget_bounds_forged_captions() {
-        // প্রতিটা caption part_count সীমা পর্যন্ত দাবি করে,
-        // অথচ একটা part ই আছে আর geometry ও মেলে না: আগে
-        // প্রতিটা file এর জন্য সীমা মাপের missing তালিকা
-        // জমত। এখন মোট বাজেটের বাইরের file entry বসে না,
-        // incomplete চিহ্ন থাকে।
         let dmk = MasterKey::generate();
         let mut scanned = Vec::new();
         for id in 1..=5u8 {
@@ -5578,15 +4757,12 @@ mod tests {
 
     #[test]
     fn rebuild_many_revisions_picks_newest_complete() {
-        // একই file এর অনেক revision: সবচেয়ে নতুন সম্পূর্ণটাই
-        // জিতবে, অসম্পূর্ণ নতুন revision পুরনোটা ফেলবে না।
         let dmk = MasterKey::generate();
         let mut scanned = Vec::new();
         for revision in 1..=50u64 {
             let mut entry = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
             entry.revision = revision;
             if revision == 50 {
-                // নতুন revision অসম্পূর্ণ: part_count 2, part একটা।
                 let mut caption =
                     PartCaption::from_entry([8u8; 16], &entry, &entry.manifest.parts[0]);
                 caption.part_count = 2;
