@@ -189,13 +189,17 @@ mod registry {
             if status != 0 || key.is_null() {
                 return false;
             }
+            // Existence-only query তেও data_len pointer লাগে:
+            // দুটোই NULL হলে ERROR_INVALID_PARAMETER ফেরে,
+            // present-but-invalid pin ও "নেই" হয়ে যেত।
+            let mut data_len: u32 = 0;
             let status = RegQueryValueExW(
                 key,
                 value.as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut data_len,
             );
             RegCloseKey(key);
             status == 0
