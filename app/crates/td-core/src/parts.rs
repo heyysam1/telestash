@@ -132,9 +132,12 @@ impl Manifest {
             }
             // শেষ part ছাড়া প্রতিটা part part_size পেরিয়েই থামে,
             // আর এক chunk এর বেশি পেরোতে পারে না।
-            if position + 1 < self.parts.len()
-                && (part_plain < self.part_size
-                    || part_plain >= self.part_size.saturating_add(chunk))
+            // শেষ part ও part_size + এক chunk এর বেশি নয়:
+            // writer part_size পেরোলেই part বন্ধ করে, তাই
+            // বড় final part মানে ভুয়া geometry, download এ
+            // এক part এই অস্বাভাবিক বড় document নামত।
+            if part_plain >= self.part_size.saturating_add(chunk)
+                || (position + 1 < self.parts.len() && part_plain < self.part_size)
             {
                 return bad("part plaintext size does not match part size");
             }
@@ -684,6 +687,17 @@ mod tests {
                 chunk_count: u32::MAX,
             }],
         };
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_oversized_final_part() {
+        // একটাই part, অথচ part_size এর চেয়ে অনেক বড়:
+        // writer এমন manifest বানায় না।
+        let (mut manifest, _parts, _fk) = roundtrip(&vec![7u8; 5000], 8192, 256);
+        assert_eq!(manifest.parts.len(), 1);
+        manifest.validate().unwrap();
+        manifest.part_size = 1024;
         assert!(manifest.validate().is_err());
     }
 
