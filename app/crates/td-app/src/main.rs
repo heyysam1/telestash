@@ -2076,6 +2076,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let mount_backend_action = mount_backend.clone();
     let folder_mount_action = folder_mount.clone();
     let sync_running_action = sync_running.clone();
+    let net_action_running = Arc::new(AtomicBool::new(false));
     window.on_action(move |action| {
         activity.store(now_unix(), Ordering::SeqCst);
         let Some(window) = weak.upgrade() else { return };
@@ -2141,6 +2142,76 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     "Sync চলছে..."
                 } else {
                     "Sync আগেই চলছে"
+                },
+            );
+            return;
+        }
+        // Health check আর admin refresh network কাজ: GUI
+        // thread বা engine lock ধরে নয়, পেছনের thread এ।
+        // Shared রূপ network এর সময় engine lock ছেড়ে থাকে,
+        // ফলাফল event loop এ ফিরে পর্দায় বসে।
+        if matches!(action.as_str(), "health-check" | "refresh-admins") {
+            if net_action_running.swap(true, Ordering::SeqCst) {
+                let engine = eng.lock().unwrap();
+                refresh(&window, &engine, "আগের যাচাই এখনো চলছে");
+                return;
+            }
+            let health = action.as_str() == "health-check";
+            let eng2 = eng.clone();
+            let dir3 = dir2.clone();
+            let weak2 = window.as_weak();
+            let gate = net_action_running.clone();
+            std::thread::spawn(move || {
+                // Panic হলেও gate ছাড়বে, নইলে health/refresh
+                // restart ছাড়া চিরকাল আটকে থাকত।
+                struct GateGuard(Arc<AtomicBool>);
+                impl Drop for GateGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _gate_guard = GateGuard(gate.clone());
+                let (status, health_text) = if health {
+                    let (summary, rows) =
+                        td_app::engine::Engine::health_check_shared(&eng2, now_unix());
+                    (
+                        summary,
+                        Some(
+                            rows.iter()
+                                .map(|(label, value)| format!("{label}: {value}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                    )
+                } else {
+                    match td_app::engine::Engine::refresh_admins_shared(&eng2) {
+                        Ok(admins) => (format!("{} admin", admins.len()), None),
+                        Err(e) => (e.to_string(), None),
+                    }
+                };
+                {
+                    let mut engine = eng2.lock().unwrap();
+                    let _ = engine.save_local_state(&dir3);
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak2.upgrade() {
+                        if let Some(text) = health_text {
+                            window.set_health_text(text.into());
+                        }
+                        if let Ok(engine) = eng2.try_lock() {
+                            refresh(&window, &engine, &status);
+                        }
+                    }
+                });
+            });
+            let engine = eng.lock().unwrap();
+            refresh(
+                &window,
+                &engine,
+                if health {
+                    "Health check চলছে..."
+                } else {
+                    "Admin তালিকা আনা হচ্ছে..."
                 },
             );
             return;
@@ -2211,10 +2282,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     engine.device_control(a.trim_start_matches("device-"))?;
                     status = "Device নিয়ন্ত্রণ বসানো হয়েছে".into();
                 }
-                "refresh-admins" => {
-                    let admins = engine.refresh_admins()?;
-                    status = format!("{} admin", admins.len());
-                }
                 "heat-prev" => engine.activity_month_offset = (engine.activity_month_offset - 1).max(-1200),
                 "heat-next" => engine.activity_month_offset = (engine.activity_month_offset + 1).min(0),
                 "heat-filter-0" => engine.activity_filter = ActivityFilter::All,
@@ -2282,17 +2349,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         .ok_or_else(|| EngineError::State("version নেই".into()))?;
                     engine.restore_version(*file_id, *revision, now_unix())?;
                     status = "আগের version ফিরিয়ে আনা হয়েছে".into();
-                }
-                "health-check" => {
-                    let (summary, rows) = engine.health_check(now_unix());
-                    window.set_health_text(
-                        rows.iter()
-                            .map(|(label, value)| format!("{label}: {value}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                            .into(),
-                    );
-                    status = summary;
                 }
                 "cycle-lock-timeout" => {
                     engine.settings.lock_timeout_min = match engine.settings.lock_timeout_min {

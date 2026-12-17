@@ -2591,6 +2591,20 @@ struct KnownHead {
     descriptor_generation: u64,
 }
 
+/// Health check এর snapshot: network চলার সময় engine
+/// lock ধরা থাকে না, দরকারি অবস্থা এখানে কপি থাকে।
+struct HealthSnapshot<T> {
+    transport: Arc<Mutex<T>>,
+    channel: Option<ChannelRef>,
+    lock_generation: u64,
+    part_addresses: Vec<i64>,
+    file_count: usize,
+    snapshot_created_unix: Option<i64>,
+    snapshot_sequence: u64,
+    recovery_used: Vec<bool>,
+    failed_jobs: usize,
+}
+
 pub struct Engine<T: ChannelTransport> {
     pub transport: Arc<Mutex<T>>,
     pub state: SetupState,
@@ -3513,6 +3527,9 @@ impl<T: ChannelTransport> Engine<T> {
     /// নইলে পুরনো index/queue/device নতুন drive এ গুলিয়ে যেত,
     /// snapshot এর sequence/hash ও আগের drive এর থেকে যেত।
     fn reset_drive_state(&mut self) {
+        // Lock ছাড়া চলা কাজের (health/refresh) পুরনো
+        // ফলাফল reset এর পর বসবে না।
+        self.lock_generation = self.lock_generation.wrapping_add(1);
         self.remember_known_head();
         self.index = DriveIndex::new();
         self.queue = UploadQueue::new();
@@ -4838,7 +4855,7 @@ impl<T: ChannelTransport> Engine<T> {
         d.upload_limit_bytes_per_sec = upload_limit_bytes_per_sec;
         d.download_limit_bytes_per_sec = download_limit_bytes_per_sec;
         d.monthly_limit_bytes = monthly_limit_bytes;
-        let d = self.devices.devices.get(&id).unwrap().clone();
+        let d = d.clone();
         let record = JournalRecord::DeviceChanged {
             id,
             state_code: d.state.code(),
@@ -9464,10 +9481,13 @@ impl<T: ChannelTransport> Engine<T> {
     /// Disk এর file queue তে, পুরোটা RAM এ না তুলে। নাম file
     /// এর নিজের নামটাই।
     pub fn enqueue_upload_file(&mut self, folder: FolderId, path: &Path, now: i64) -> Result<u64> {
+        // Non-UTF8 নাম lossy রূপে নয়: আলাদা নাম একই
+        // replacement-চিহ্নওয়ালা নামে মিশে যেত।
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or_else(|| state_err("file এর নাম পাওয়া যায়নি"))?;
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| state_err("file এর নাম UTF-8 নয়, upload হয়নি"))?;
         self.enqueue_upload_file_as(folder, path, &name, now)
     }
 
@@ -9567,10 +9587,13 @@ impl<T: ChannelTransport> Engine<T> {
         path: &Path,
         now: i64,
     ) -> Result<u64> {
+        // Non-UTF8 নাম lossy রূপে নয়: আলাদা নাম একই
+        // replacement-চিহ্নওয়ালা নামে মিশে যেত।
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or_else(|| state_err("file এর নাম পাওয়া যায়নি"))?;
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| state_err("file এর নাম UTF-8 নয়, upload হয়নি"))?;
         let prepared = self.prepare_enqueue_upload_file_as_nofollow(folder, path, &name, now)?;
         let known = prepared.hash_source()?;
         self.check_prepared_enqueue(&prepared, known, now)?;
@@ -10680,8 +10703,136 @@ impl<T: ChannelTransport> Engine<T> {
     /// admin কয়জন আর owner কে, তালিকার part গুলো channel এ
     /// আছে কিনা, snapshot কত পুরনো, recovery code কয়টা বাকি,
     /// queue তে fail আছে কিনা। ফেরত: (সারসংক্ষেপ, সারি গুলো)।
-    /// কোনো পরীক্ষা fail হলে সেটা লুকানো হয় না।
+    /// কোনো পরীক্ষা fail হলে সেটা লুকানো হয় না। Scan কাটা
+    /// পড়লে (truncated marker) সম্পূর্ণ যাচাই হয়েছে বলা হয়
+    /// না: channel/index/descriptor সারিতে অসম্পূর্ণ বলা হয়।
     pub fn health_check(&mut self, now: i64) -> (String, Vec<(String, String)>) {
+        let Some(snapshot) = self.health_snapshot() else {
+            return (
+                "Locked".to_string(),
+                vec![("Drive".into(), "Locked".into())],
+            );
+        };
+        let (scan, admins) = Self::health_network(&snapshot);
+        if let Ok(admins) = &admins {
+            self.admins = admins.clone();
+        }
+        Self::health_rows(&snapshot, scan, admins, now)
+    }
+
+    /// Health check, engine lock শুধু snapshot আর ফলাফল
+    /// বসানোর সময়: channel scan আর admin তালিকা (network)
+    /// lock ছেড়ে হয়, GUI callback থেকে ডাকলেও UI/mount
+    /// আটকায় না। মাঝে lock/channel বদলালে পুরনো ফলাফল
+    /// বসে না, Locked ফেরত যায়।
+    pub fn health_check_shared(
+        engine: &Arc<Mutex<Self>>,
+        now: i64,
+    ) -> (String, Vec<(String, String)>) {
+        let snapshot = {
+            let engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+            engine.health_snapshot()
+        };
+        let Some(snapshot) = snapshot else {
+            return (
+                "Locked".to_string(),
+                vec![("Drive".into(), "Locked".into())],
+            );
+        };
+        let (scan, admins) = Self::health_network(&snapshot);
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        let same_session = engine.is_unlocked()
+            && engine.lock_generation == snapshot.lock_generation
+            && engine.channel.as_ref().map(|c| c.id) == snapshot.channel.as_ref().map(|c| c.id);
+        if !same_session {
+            return (
+                "Locked".to_string(),
+                vec![("Drive".into(), "Locked".into())],
+            );
+        }
+        if let Ok(admins) = &admins {
+            engine.admins = admins.clone();
+        }
+        Self::health_rows(&snapshot, scan, admins, now)
+    }
+
+    /// Admin তালিকা refresh, network engine lock ছেড়ে।
+    /// মাঝে lock/channel বদলালে ফলাফল বসে না।
+    pub fn refresh_admins_shared(engine: &Arc<Mutex<Self>>) -> Result<Vec<AdminRef>> {
+        let (channel, transport, lock_generation) = {
+            let engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+            if !engine.is_unlocked() {
+                return Err(state_err("আগে unlock করতে হবে"));
+            }
+            let channel = engine
+                .channel
+                .clone()
+                .ok_or_else(|| state_err("channel নেই"))?;
+            (channel, engine.transport.clone(), engine.lock_generation)
+        };
+        let admins = transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_admins(channel.id)?;
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        if !engine.is_unlocked()
+            || engine.lock_generation != lock_generation
+            || engine.channel.as_ref().map(|c| c.id) != Some(channel.id)
+        {
+            return Err(state_err("refresh এর মাঝে session বদলে গেছে"));
+        }
+        engine.admins = admins;
+        Ok(engine.admins.clone())
+    }
+
+    fn health_snapshot(&self) -> Option<HealthSnapshot<T>> {
+        if !self.is_unlocked() {
+            return None;
+        }
+        Some(HealthSnapshot {
+            transport: self.transport.clone(),
+            channel: self.channel.clone(),
+            lock_generation: self.lock_generation,
+            part_addresses: self
+                .index
+                .files
+                .values()
+                .flat_map(|f| f.part_addresses.iter().map(|(_, id)| *id))
+                .collect(),
+            file_count: self.index.files.len(),
+            snapshot_created_unix: self.snapshot_created_unix,
+            snapshot_sequence: self.snapshot_sequence,
+            recovery_used: self.recovery_status(),
+            failed_jobs: self
+                .queue
+                .jobs
+                .iter()
+                .filter(|j| j.state == td_core::queue::JobState::Failed)
+                .count(),
+        })
+    }
+
+    fn health_network(
+        snapshot: &HealthSnapshot<T>,
+    ) -> (Option<Result<Vec<ScannedMessage>>>, Result<Vec<AdminRef>>) {
+        let mut transport = snapshot.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = snapshot
+            .channel
+            .as_ref()
+            .map(|ch| transport.scan_channel(ch.id));
+        let admins = match &snapshot.channel {
+            Some(ch) => transport.list_admins(ch.id),
+            None => Err(state_err("channel নেই")),
+        };
+        (scan, admins)
+    }
+
+    fn health_rows(
+        snapshot: &HealthSnapshot<T>,
+        scan: Option<Result<Vec<ScannedMessage>>>,
+        admins: Result<Vec<AdminRef>>,
+        now: i64,
+    ) -> (String, Vec<(String, String)>) {
         let mut rows: Vec<(String, String)> = Vec::new();
         let mut worst = 0; // 0 সবুজ, 1 হলুদ, 2 লাল
         let mut mark = |level: i32| {
@@ -10689,44 +10840,64 @@ impl<T: ChannelTransport> Engine<T> {
                 worst = level;
             }
         };
-        if !self.is_unlocked() {
-            return (
-                "Locked".to_string(),
-                vec![("Drive".into(), "Locked".into())],
-            );
-        }
-        let channel = self.channel.clone();
-        // Channel আর part উপস্থিতি এক scan এই।
         let mut present: std::collections::BTreeSet<i64> = Default::default();
         let mut descriptor_seen = false;
         let mut scan_ok = false;
-        match &channel {
-            Some(ch) => match self.transport().scan_channel(ch.id) {
-                Ok(messages) => {
-                    scan_ok = true;
-                    for m in &messages {
-                        present.insert(m.message_id);
-                        if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
-                            descriptor_seen = true;
-                        }
+        let mut scan_incomplete = false;
+        match (&snapshot.channel, scan) {
+            (Some(ch), Some(Ok(messages))) => {
+                scan_ok = true;
+                for m in &messages {
+                    present.insert(m.message_id);
+                    if m.caption == format!("{RECORD_CAPTION_PREFIX}descriptor") {
+                        descriptor_seen = true;
                     }
-                    rows.push((
-                        "Channel".into(),
-                        format!("OK · {} · {} messages", ch.title, messages.len()),
-                    ));
+                    // কাটা scan এর marker: ইতিহাসের এক অংশ
+                    // দেখাই হয়নি, সম্পূর্ণ যাচাই দাবি নয়।
+                    if matches!(
+                        m.caption.strip_prefix(RECORD_CAPTION_PREFIX),
+                        Some("truncated-scan" | "truncated-descriptor" | "truncated-snapshot")
+                    ) {
+                        scan_incomplete = true;
+                    }
                 }
-                Err(e) => {
-                    mark(2);
-                    rows.push(("Channel".into(), format!("Problem · {e}")));
+                if scan_incomplete {
+                    mark(1);
                 }
-            },
-            None => {
+                rows.push((
+                    "Channel".into(),
+                    if scan_incomplete {
+                        format!(
+                            "Incomplete scan · {} · {} messages scanned, history not fully checked",
+                            ch.title,
+                            messages.len()
+                        )
+                    } else {
+                        format!("OK · {} · {} messages", ch.title, messages.len())
+                    },
+                ));
+            }
+            (Some(_), Some(Err(e))) => {
+                mark(2);
+                rows.push(("Channel".into(), format!("Problem · {e}")));
+            }
+            _ => {
                 mark(2);
                 rows.push(("Channel".into(), "No channel".into()));
             }
         }
         if descriptor_seen {
             rows.push(("Vault descriptor".into(), "OK · in channel".into()));
+        } else if scan_incomplete || !scan_ok {
+            mark(1);
+            rows.push((
+                "Vault descriptor".into(),
+                if scan_incomplete {
+                    "Could not check · scan incomplete".into()
+                } else {
+                    "Could not check · channel scan failed".into()
+                },
+            ));
         } else {
             mark(1);
             rows.push((
@@ -10734,7 +10905,7 @@ impl<T: ChannelTransport> Engine<T> {
                 "Not found in scan · snapshot header copy may still work".into(),
             ));
         }
-        match self.refresh_admins() {
+        match admins {
             Ok(admins) => {
                 let creator = admins.iter().find(|a| a.creator);
                 let post_only = admins
@@ -10764,33 +10935,44 @@ impl<T: ChannelTransport> Engine<T> {
                 rows.push(("Admins".into(), format!("Could not check · {e}")));
             }
         }
-        let mut missing = 0usize;
-        let mut total_parts = 0usize;
-        for file in self.index.files.values() {
-            for (_, message_id) in &file.part_addresses {
-                total_parts += 1;
-                if scan_ok && !present.contains(message_id) {
-                    missing += 1;
-                }
-            }
-        }
-        if missing > 0 {
+        let total_parts = snapshot.part_addresses.len();
+        let missing = snapshot
+            .part_addresses
+            .iter()
+            .filter(|id| scan_ok && !present.contains(id))
+            .count();
+        if scan_incomplete {
+            // না-দেখা অংশে part থাকতেই পারে: missing বলে
+            // লালও নয়, সব আছে বলে সবুজও নয়।
+            mark(1);
+            rows.push((
+                "Index".into(),
+                format!(
+                    "Could not fully check · scan incomplete · {missing} of {total_parts} parts not in scanned history"
+                ),
+            ));
+        } else if missing > 0 {
             mark(2);
             rows.push((
                 "Index".into(),
                 format!("Problem · {missing} of {total_parts} parts missing from channel"),
+            ));
+        } else if !scan_ok {
+            mark(1);
+            rows.push((
+                "Index".into(),
+                "Could not check · channel scan failed".into(),
             ));
         } else {
             rows.push((
                 "Index".into(),
                 format!(
                     "OK · {} files · {} parts present",
-                    self.index.files.len(),
-                    total_parts
+                    snapshot.file_count, total_parts
                 ),
             ));
         }
-        match self.snapshot_created_unix {
+        match snapshot.snapshot_created_unix {
             Some(created) => {
                 let age_days = (now - created).max(0) / 86_400;
                 if age_days > 7 {
@@ -10800,7 +10982,7 @@ impl<T: ChannelTransport> Engine<T> {
                     "Last backup snapshot".into(),
                     format!(
                         "#{} · {}",
-                        self.snapshot_sequence,
+                        snapshot.snapshot_sequence,
                         if age_days == 0 {
                             "today".to_string()
                         } else {
@@ -10814,7 +10996,7 @@ impl<T: ChannelTransport> Engine<T> {
                 rows.push(("Last backup snapshot".into(), "Never".into()));
             }
         }
-        let codes = self.recovery_status();
+        let codes = &snapshot.recovery_used;
         let left = codes.iter().filter(|u| !**u).count();
         if left == 0 {
             mark(2);
@@ -10825,15 +11007,12 @@ impl<T: ChannelTransport> Engine<T> {
             "Recovery codes".into(),
             format!("{left} of {} left", codes.len()),
         ));
-        let failed = self
-            .queue
-            .jobs
-            .iter()
-            .filter(|j| j.state == td_core::queue::JobState::Failed)
-            .count();
-        if failed > 0 {
+        if snapshot.failed_jobs > 0 {
             mark(1);
-            rows.push(("Upload queue".into(), format!("{failed} failed")));
+            rows.push((
+                "Upload queue".into(),
+                format!("{} failed", snapshot.failed_jobs),
+            ));
         } else {
             rows.push(("Upload queue".into(), "OK".into()));
         }
@@ -11395,8 +11574,19 @@ impl<T: ChannelTransport> Engine<T> {
             };
             let mut subdirs: Vec<(std::ffi::OsString, String)> = Vec::new();
             for (entry_name, is_dir) in entries {
-                let name = entry_name.to_string_lossy().to_string();
-                if name.is_empty() || name.starts_with('.') {
+                // Non-UTF8 নাম lossy রূপে drive এ উঠবে না:
+                // আলাদা আলাদা নাম একই replacement-চিহ্নওয়ালা
+                // নামে মিশে একটা আরেকটাকে ঢেকে দিত। লুকানো
+                // entry আগের মতোই চুপচাপ বাদ, বাকিগুলো error
+                // জানিয়ে বাদ যাতে ব্যবহারকারী নাম ঠিক করেন।
+                if entry_name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let Some(name) = entry_name.to_str().map(str::to_string) else {
+                    errors.push("file এর নাম UTF-8 নয়, sync হয়নি".to_string());
+                    continue;
+                };
+                if name.is_empty() {
                     continue;
                 }
                 if is_dir {
@@ -11603,8 +11793,19 @@ impl<T: ChannelTransport> Engine<T> {
             };
             let mut subdirs: Vec<(std::ffi::OsString, String)> = Vec::new();
             for (entry_name, is_dir) in entries {
-                let name = entry_name.to_string_lossy().to_string();
-                if name.is_empty() || name.starts_with('.') {
+                // Non-UTF8 নাম lossy রূপে drive এ উঠবে না:
+                // আলাদা আলাদা নাম একই replacement-চিহ্নওয়ালা
+                // নামে মিশে একটা আরেকটাকে ঢেকে দিত। লুকানো
+                // entry আগের মতোই চুপচাপ বাদ, বাকিগুলো error
+                // জানিয়ে বাদ যাতে ব্যবহারকারী নাম ঠিক করেন।
+                if entry_name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let Some(name) = entry_name.to_str().map(str::to_string) else {
+                    errors.push("file এর নাম UTF-8 নয়, sync হয়নি".to_string());
+                    continue;
+                };
+                if name.is_empty() {
                     continue;
                 }
                 if is_dir {
@@ -12688,14 +12889,21 @@ impl<T: ChannelTransport> Engine<T> {
                 && lines[0].trim().parse::<u64>().is_ok()
                 && unhex32(lines[1].trim()).is_some();
             if legacy {
-                self.known_heads.insert(
-                    [0u8; 16],
-                    KnownHead {
-                        snapshot_sequence: lines[0].trim().parse().unwrap_or(0),
-                        snapshot_hash: unhex32(lines[1].trim()).unwrap_or([0u8; 32]),
-                        descriptor_generation: 0,
-                    },
-                );
+                // legacy যাচাইয়েই parse সফল প্রমাণিত, তবু
+                // ব্যর্থ হলে 0 বসিয়ে anchor দুর্বল করা নয়।
+                match (lines[0].trim().parse::<u64>(), unhex32(lines[1].trim())) {
+                    (Ok(sequence), Some(hash)) => {
+                        self.known_heads.insert(
+                            [0u8; 16],
+                            KnownHead {
+                                snapshot_sequence: sequence,
+                                snapshot_hash: hash,
+                                descriptor_generation: 0,
+                            },
+                        );
+                    }
+                    _ => self.known_head_unreadable = true,
+                }
             } else {
                 for line in lines {
                     if line.trim().is_empty() {
@@ -12766,8 +12974,23 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
                 let Some(id) = unhex16(f[0]) else { continue };
+                let first_seen: Option<i64> = f[4].parse().ok();
+                let last_active: Option<i64> = f[5].parse().ok();
+                if first_seen.is_none() || last_active.is_none() {
+                    // নষ্ট timestamp চুপচাপ 0 হলে device
+                    // ইতিহাস ভুল দেখাত; জানিয়ে দেওয়া হয়,
+                    // device সারি (revoke সহ) তবু থাকে।
+                    let error = "devices.txt এ একটি device এর সময় পড়া যায়নি";
+                    self.last_error = Some(match self.last_error.take() {
+                        Some(previous) if !previous.contains(error) => {
+                            format!("{previous}; {error}")
+                        }
+                        Some(previous) => previous,
+                        None => error.to_string(),
+                    });
+                }
                 self.devices
-                    .register(id, f[1].to_string(), f[5].parse().unwrap_or(0));
+                    .register(id, f[1].to_string(), last_active.unwrap_or(0));
                 if let Some(d) = self.devices.devices.get_mut(&id) {
                     d.state = match f[2] {
                         "Revoked" => DeviceState::Revoked,
@@ -12776,8 +12999,8 @@ impl<T: ChannelTransport> Engine<T> {
                         _ => DeviceState::Active,
                     };
                     d.read_only = f[3] == "true";
-                    d.first_seen_unix = f[4].parse().unwrap_or(0);
-                    d.last_active_unix = f[5].parse().unwrap_or(0);
+                    d.first_seen_unix = first_seen.unwrap_or(0);
+                    d.last_active_unix = last_active.unwrap_or(0);
                     d.upload_limit_bytes_per_sec = f[6].parse().ok();
                     d.download_limit_bytes_per_sec = f[7].parse().ok();
                     d.monthly_limit_bytes = f[8].parse().ok();
@@ -14347,6 +14570,60 @@ mod tests {
         assert_eq!(queued, 1);
         assert!(engine.pending.values().all(|p| p.entry.name == "real.txt"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_skips_non_utf8_names_instead_of_collapsing_them() {
+        use std::os::unix::ffi::OsStrExt;
+        let (mut engine, _codes) = setup_engine();
+        let base = std::env::temp_dir().join(format!("td-sync-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("real.txt"), b"real").unwrap();
+        // দুটো আলাদা non-UTF8 নাম lossy রূপে একই নাম হতো।
+        for raw in [&b"bad-\xff.txt"[..], &b"bad-\xfe.txt"[..]] {
+            std::fs::write(base.join(std::ffi::OsStr::from_bytes(raw)), b"x").unwrap();
+        }
+        let queued = engine.sync_folder_once(ROOT_FOLDER_ID, &base, 100).unwrap();
+        assert_eq!(queued, 1);
+        assert!(engine.pending.values().all(|p| p.entry.name == "real.txt"));
+        assert!(
+            engine
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("UTF-8")),
+            "{:?}",
+            engine.last_error
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn health_check_reports_truncated_scan_as_incomplete() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.as_ref().unwrap().id;
+        engine.transport().post(
+            channel_id,
+            format!("{RECORD_CAPTION_PREFIX}truncated-scan"),
+            Vec::new(),
+        );
+        let (summary, rows) = engine.health_check(100);
+        assert_eq!(summary, "Needs attention", "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|(l, v)| l == "Channel" && v.contains("Incomplete scan")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(l, v)| l == "Index" && v.contains("Could not fully check")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|(_, v)| v.contains("parts present")),
+            "{rows:?}"
+        );
     }
 
     #[test]
