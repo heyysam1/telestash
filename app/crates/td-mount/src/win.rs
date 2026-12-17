@@ -695,16 +695,28 @@ fn attributes(node: &Node, read_only: bool) -> u32 {
     }
 }
 
+fn unix_to_filetime(unix: i64) -> u64 {
+    if unix <= 0 {
+        return 0;
+    }
+    (unix as u64)
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000)
+}
+
 fn fill_info(info: &mut FileInfo, node: &Node, read_only: bool) {
     info.file_attributes = attributes(node, read_only);
     info.file_size = node.size;
     info.allocation_size = node.size.div_ceil(4096) * 4096;
-    // সময় এখনো index এ নেই, শূন্য মানে অজানা। আসল সময় index
-    // এ যোগ হলে এখানে বসবে, বানানো সময় বসানো হবে না।
-    info.creation_time = 0;
-    info.last_access_time = 0;
-    info.last_write_time = 0;
-    info.change_time = 0;
+    // জানা থাকলে আসল বদলের সময় (FILETIME: 1601 থেকে
+    // 100ns একক), অজানা হলে শূন্য। বানানো সময় বসানো হয়
+    // না: ভুল সময় backup/sync tool কে ভুল বোঝাত। একটাই
+    // সময় জানা বলে চারটাতেই সেটাই।
+    let filetime = unix_to_filetime(node.modified_unix);
+    info.creation_time = filetime;
+    info.last_access_time = filetime;
+    info.last_write_time = filetime;
+    info.change_time = filetime;
     info.index_number = node.ino;
 }
 

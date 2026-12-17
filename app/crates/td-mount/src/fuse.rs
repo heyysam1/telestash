@@ -51,6 +51,24 @@ fn owner_ids() -> (u32, u32) {
 /// FUSE এ 0 চলবে না, তাই adapter নিজে এই স্থির ino দেয়।
 const NOTICE_INO: u64 = u64::MAX - 1;
 
+/// setxattr এ কোন error ফিরবে, None মানে ফেলে দিয়ে সফল।
+/// শুধু Finder এর com.apple.* জঞ্জালই ফেলা হয়।
+fn xattr_set_errno(name: &OsStr) -> Option<Errno> {
+    if name.to_string_lossy().starts_with("com.apple.") {
+        None
+    } else {
+        Some(Errno::ENOTSUP)
+    }
+}
+
+fn modified_time(node: &Node) -> SystemTime {
+    if node.modified_unix > 0 {
+        UNIX_EPOCH + Duration::from_secs(node.modified_unix as u64)
+    } else {
+        UNIX_EPOCH
+    }
+}
+
 fn attr(node: &Node) -> FileAttr {
     let (kind, perm, nlink) = match node.kind {
         NodeKind::Directory => (FileType::Directory, 0o755, 2),
@@ -61,10 +79,13 @@ fn attr(node: &Node) -> FileAttr {
         ino: INodeNo(node.ino),
         size: node.size,
         blocks: node.size.div_ceil(512),
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
-        crtime: UNIX_EPOCH,
+        // জানা থাকলে আসল বদলের সময়, অজানা (0) হলে epoch:
+        // বানানো "এখন" বসালে প্রতি getattr এ file নতুন দেখাত,
+        // backup/sync tool অকারণে আবার copy করত।
+        atime: modified_time(node),
+        mtime: modified_time(node),
+        ctime: modified_time(node),
+        crtime: modified_time(node),
         kind,
         perm,
         nlink,
@@ -761,20 +782,26 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
         }
     }
 
-    // xattr সংরক্ষণ হয় না: Finder এর quarantine/resource fork
-    // channel এ যাবে না। Set সফল বলে দেওয়া হয় যাতে copy
-    // আটকে না যায়, get এ নেই বলা হয়। আসল file byte ঠিক থাকে।
+    // xattr সংরক্ষণ হয় না। Finder এর নিজের com.apple.*
+    // জঞ্জাল (quarantine/resource fork) ফেলে দেওয়া হয় যাতে
+    // copy আটকে না যায়, ওগুলো channel এ যাওয়ারও নয়। কিন্তু
+    // user.* জাতীয় আসল metadata চুপচাপ ফেলে সফল বলা নয়:
+    // ENOTSUP পেলে copy tool নিজে সিদ্ধান্ত নেবে, নীরব
+    // metadata হারানো হবে না।
     fn setxattr(
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _name: &OsStr,
+        name: &OsStr,
         _value: &[u8],
         _flags: i32,
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match xattr_set_errno(name) {
+            None => reply.ok(),
+            Some(errno) => reply.error(errno),
+        }
     }
 
     fn getxattr(
@@ -797,7 +824,9 @@ impl<B: DriveBackend + Send + 'static> Filesystem for BackendFs<B> {
     }
 
     fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
-        reply.ok();
+        // কোনো xattr ই সংরক্ষিত থাকে না, মোছার মতো কিছু নেই
+        // বলাটাই সত্যি; সফল বললে ছিল বলে ভুল বোঝা যেত।
+        reply.error(Errno::NO_XATTR);
     }
 }
 
@@ -822,6 +851,7 @@ mod backend_tests {
                     kind: NodeKind::Directory,
                     size: 0,
                     name: path.rsplit('/').next().unwrap_or("").to_string(),
+                    modified_unix: 0,
                 });
             }
             let data = self.files.get(path).ok_or(VfsError::NotFound)?;
@@ -830,6 +860,7 @@ mod backend_tests {
                 kind: NodeKind::RegularFile,
                 size: data.len() as u64,
                 name: path.rsplit('/').next().unwrap_or("").to_string(),
+                modified_unix: 0,
             })
         }
     }
@@ -1002,6 +1033,38 @@ mod backend_tests {
         // Root forget এ সরে না।
         fs.forget_ino(ROOT_INO, 99);
         assert!(fs.readdir_ino(ROOT_INO).is_ok());
+    }
+
+    #[test]
+    fn xattr_only_apple_junk_is_dropped() {
+        // Finder জঞ্জাল ফেলে সফল, আসল metadata তে ENOTSUP:
+        // চুপচাপ হারানো নয়।
+        assert_eq!(xattr_set_errno(OsStr::new("com.apple.quarantine")), None);
+        assert_eq!(
+            xattr_set_errno(OsStr::new("user.myattr")),
+            Some(Errno::ENOTSUP)
+        );
+        assert_eq!(
+            xattr_set_errno(OsStr::new("security.selinux")),
+            Some(Errno::ENOTSUP)
+        );
+    }
+
+    #[test]
+    fn modified_time_known_and_unknown() {
+        let mut node = Node {
+            ino: 2,
+            kind: NodeKind::RegularFile,
+            size: 0,
+            name: "a.txt".into(),
+            modified_unix: 1_700_000_000,
+        };
+        assert_eq!(
+            modified_time(&node),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        );
+        node.modified_unix = 0;
+        assert_eq!(modified_time(&node), UNIX_EPOCH);
     }
 
     #[test]
