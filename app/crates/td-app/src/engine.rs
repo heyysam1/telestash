@@ -2268,6 +2268,18 @@ pub struct Engine<T: ChannelTransport> {
     /// অনুমতি বন্ধ (fail-closed), অনিয়ন্ত্রিত ধরে এগোনো
     /// নয়। বৈধ checkpoint সহ নতুন snapshot এলে কাটবে।
     restrictions_unknown: bool,
+    /// snapshot-head.txt ছিল অথচ পড়া/parse হয়নি, বা
+    /// state-commit অনুযায়ী থাকার কথা অথচ নেই: rollback
+    /// anchor হারিয়েছে। চুপচাপ খালি anchor ধরে এগোলে
+    /// পুরনো snapshot/descriptor replay ধরা পড়ত না, তাই
+    /// unlock/লেখা fail-closed আর save এ file টা overwrite
+    /// নয়, যাতে হাতে সারানোর সুযোগ থাকে।
+    known_head_unreadable: bool,
+    /// Load এর সময় commit এ থাকা snapshot-head hash।
+    /// Anchor missing অবস্থায় save হলে commit এ এটাই
+    /// ফেরত যাবে, নইলে "-" বসে পরের restart এ missing
+    /// টা স্বাভাবিক হয়ে fail-closed উঠে যেত।
+    expected_snapshot_head_hash: Option<String>,
     /// শেষ load এ পড়া না যাওয়া journal message (নষ্ট বা
     /// download ব্যর্থ)। Owner repair মেনে নিলে এগুলো মোছা
     /// হয়, নইলে প্রতিবার load এই একই কারণে লেখা বন্ধ
@@ -2854,6 +2866,8 @@ impl<T: ChannelTransport> Engine<T> {
             descriptor_scan_truncated: false,
             scan_journal_incomplete: false,
             restrictions_unknown: false,
+            known_head_unreadable: false,
+            expected_snapshot_head_hash: None,
             journal_repair_delete_ids: Vec::new(),
             purged_file_ids: Default::default(),
             cache_dir: None,
@@ -3317,6 +3331,9 @@ impl<T: ChannelTransport> Engine<T> {
 
     /// এই drive এ আগে এর চেয়ে নতুন descriptor দেখা গেছে কিনা।
     fn descriptor_rolled_back(&self, descriptor: &VaultDescriptor) -> bool {
+        if self.known_head_unreadable {
+            return true;
+        }
         let known = self
             .known_heads
             .get(&descriptor.drive_id)
@@ -6369,7 +6386,8 @@ impl<T: ChannelTransport> Engine<T> {
         self.restrictions_unknown = checkpoint_undecodable
             || snapshot_descriptor_stale
             || snapshot_rollback
-            || snapshot_truncated_unknown;
+            || snapshot_truncated_unknown
+            || self.known_head_unreadable;
         if snapshot_descriptor_stale {
             warnings.push(
                 "snapshot পুরনো vault descriptor এর সময়ের, device সীমা যাচাই না হওয়া পর্যন্ত লেখা বন্ধ রাখা হয়েছে".into(),
@@ -6389,6 +6407,7 @@ impl<T: ChannelTransport> Engine<T> {
             || snapshot_descriptor_stale
             || snapshot_rollback
             || snapshot_truncated_unknown
+            || self.known_head_unreadable
             || backdated_journals > 0;
         let seed = snapshot.as_ref().and_then(|snap| {
             decode_checkpoint(&snap.checkpoint)
@@ -6419,7 +6438,8 @@ impl<T: ChannelTransport> Engine<T> {
         let mut repair_blocked = checkpoint_undecodable
             || backdated_journals > 0
             || snapshot_rollback
-            || snapshot_truncated_unknown;
+            || snapshot_truncated_unknown
+            || self.known_head_unreadable;
         if backdated_journals > 0 {
             self.index_incomplete = true;
         }
@@ -8096,6 +8116,13 @@ impl<T: ChannelTransport> Engine<T> {
             if dest_file.trashed {
                 return Err(state_err("গন্তব্য আগেই trash এ আছে"));
             }
+            // Trash শুধু সত্যিকারের গন্তব্যই হতে পারে: একই
+            // folder এ, নতুন নামের সাথে মেলা নাম। Caller ভুল
+            // id দিলে সম্পর্কহীন file একই batch এ trash হয়ে
+            // যেত, তাই engine নিজেই যাচাই করে।
+            if dest_file.folder != to_folder || !names_collide(&dest_file.name, to_name) {
+                return Err(state_err("গন্তব্য file এই rename এর গন্তব্য নয়"));
+            }
             let (dest_base, dest_folder) = (dest_file.revision, dest_file.folder);
             self.authorize_self(DeviceAction::Modify, Some(&dest_folder), now)?;
             records.push(JournalRecord::FileTrashed {
@@ -8224,6 +8251,11 @@ impl<T: ChannelTransport> Engine<T> {
                 .ok_or_else(|| EngineError::NotFound("গন্তব্য folder নেই".into()))?;
             if dest_folder.trashed {
                 return Err(state_err("গন্তব্য আগেই trash এ আছে"));
+            }
+            // File এর মতোই: trash শুধু সত্যিকারের গন্তব্য
+            // folder, গন্তব্য parent এর ভিতরে মেলা নাম।
+            if dest_folder.parent != Some(to_parent) || !names_collide(&dest_folder.name, to_name) {
+                return Err(state_err("গন্তব্য folder এই rename এর গন্তব্য নয়"));
             }
             let (dest_base, dest_parent) = (dest_folder.revision, dest_folder.parent);
             self.authorize_folder_own_and_parent(&dest, dest_parent.as_ref(), now)?;
@@ -11635,7 +11667,9 @@ impl<T: ChannelTransport> Engine<T> {
                 hex(&[0u8; 32])
             ));
         }
-        write_atomic(&dir.join("snapshot-head.txt"), head_text.as_bytes())?;
+        if !self.known_head_unreadable {
+            write_atomic(&dir.join("snapshot-head.txt"), head_text.as_bytes())?;
+        }
         // Device তালিকা: নাম, অবস্থা, read-only, সীমা। গোপন কিছু নয়।
         let mut devices_text = String::new();
         for d in self.devices.devices.values() {
@@ -11716,6 +11750,12 @@ impl<T: ChannelTransport> Engine<T> {
             "devices.txt",
             "pending.bin",
         ] {
+            if name == "snapshot-head.txt" && self.known_head_unreadable {
+                if let Some(expected) = &self.expected_snapshot_head_hash {
+                    commit.push_str(&format!("{name}={expected}\n"));
+                    continue;
+                }
+            }
             match hash_file_hex(&dir.join(name)) {
                 Some(hash) => commit.push_str(&format!("{name}={hash}\n")),
                 None => commit.push_str(&format!("{name}=-\n")),
@@ -11730,6 +11770,7 @@ impl<T: ChannelTransport> Engine<T> {
         // Generation commit যাচাই: hash না মিললে আগের save
         // মাঝপথে থেমেছিল। Tolerant load চলবে, কিন্তু
         // সতর্কতা থাকবে, queue/pending গুলিয়ে থাকতে পারে।
+        let mut expected_snapshot_head: Option<String> = None;
         if let Some(commit) =
             read_capped_text(&dir.join("state-commit.txt"), MAX_STATE_COMMIT_BYTES)
         {
@@ -11740,6 +11781,9 @@ impl<T: ChannelTransport> Engine<T> {
                 };
                 if name.contains('/') || name.contains('\\') {
                     continue;
+                }
+                if name == "snapshot-head.txt" {
+                    expected_snapshot_head = Some(expected.to_string());
                 }
                 let actual = hash_file_hex(&dir.join(name)).unwrap_or_else(|| "-".to_string());
                 if actual != expected {
@@ -11873,9 +11917,49 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
         }
-        if let Some(text) =
-            read_capped_text(&dir.join("snapshot-head.txt"), MAX_SNAPSHOT_HEAD_BYTES)
-        {
+        // Rollback anchor: না থাকা আর নষ্ট থাকা আলাদা।
+        // Commit অনুযায়ী file থাকার কথা অথচ নেই, পড়া
+        // যায়নি, UTF-8 নয়, বা কোনো সারি parse হয়নি:
+        // anchor হারিয়েছে ধরে fail-closed। শুধু সত্যিকারের
+        // প্রথম run (commit এও চিহ্ন নেই, file ও নেই) খালি
+        // anchor নিয়ে এগোবে।
+        let head_expected = expected_snapshot_head
+            .as_deref()
+            .is_some_and(|hash| hash != "-");
+        if head_expected {
+            self.expected_snapshot_head_hash = expected_snapshot_head.clone();
+        }
+        let head_text = match read_capped(&dir.join("snapshot-head.txt"), MAX_SNAPSHOT_HEAD_BYTES) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => {
+                    self.known_head_unreadable = true;
+                    None
+                }
+            },
+            Ok(None) => {
+                if head_expected {
+                    self.known_head_unreadable = true;
+                }
+                None
+            }
+            Err(_) => {
+                self.known_head_unreadable = true;
+                None
+            }
+        };
+        if let Some(text) = head_text {
+            // Commit অনুযায়ী সারি থাকার কথা অথচ file খালি:
+            // atomic লেখায় এমন হয় না, truncate করা হয়েছে।
+            // তবে vault বানানোর আগের বৈধ খালি anchor এর
+            // hash commit এই থাকে, সেটা flag নয়।
+            if head_expected
+                && text.trim().is_empty()
+                && self.expected_snapshot_head_hash.as_deref()
+                    != Some(hex(blake3::hash(text.as_bytes()).as_bytes()).as_str())
+            {
+                self.known_head_unreadable = true;
+            }
             let lines: Vec<&str> = text.lines().collect();
             // পুরনো format: দুই সারিতে sequence আর hash, drive
             // পরিচয় ছিল না। শূন্য পরিচয়ে রাখা হয়, প্রথম
@@ -11894,27 +11978,40 @@ impl<T: ChannelTransport> Engine<T> {
                 );
             } else {
                 for line in lines {
-                    let f: Vec<&str> = line.split_whitespace().collect();
-                    // পঞ্চম ঘর থাকলে সেটা legacy-claim অযোগ্য
-                    // চিহ্ন, অন্য কিছু হলে সারিটা বিশ্বাস নয়।
-                    if f.len() != 4 && !(f.len() == 5 && f[4] == "no-legacy-claim") {
+                    if line.trim().is_empty() {
                         continue;
                     }
-                    if let (Some(drive_id), Ok(sequence), Some(hash), Ok(generation)) = (
-                        unhex16(f[0]),
-                        f[1].parse::<u64>(),
-                        unhex32(f[2]),
-                        f[3].parse::<u64>(),
-                    ) {
-                        let head = self.known_heads.entry(drive_id).or_default();
-                        if sequence > head.snapshot_sequence {
-                            head.snapshot_sequence = sequence;
-                            head.snapshot_hash = hash;
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    // পঞ্চম ঘর থাকলে সেটা legacy-claim অযোগ্য
+                    // চিহ্ন, অন্য কিছু হলে সারিটা নষ্ট: পুরো
+                    // anchor ই অবিশ্বাস, আংশিক পড়ে এগোনো নয়।
+                    let parsed = if f.len() == 4 || (f.len() == 5 && f[4] == "no-legacy-claim") {
+                        match (
+                            unhex16(f[0]),
+                            f[1].parse::<u64>(),
+                            unhex32(f[2]),
+                            f[3].parse::<u64>(),
+                        ) {
+                            (Some(drive_id), Ok(sequence), Some(hash), Ok(generation)) => {
+                                Some((drive_id, sequence, hash, generation))
+                            }
+                            _ => None,
                         }
-                        head.descriptor_generation = head.descriptor_generation.max(generation);
-                        if f.len() == 5 {
-                            self.legacy_claim_ineligible.insert(drive_id);
-                        }
+                    } else {
+                        None
+                    };
+                    let Some((drive_id, sequence, hash, generation)) = parsed else {
+                        self.known_head_unreadable = true;
+                        continue;
+                    };
+                    let head = self.known_heads.entry(drive_id).or_default();
+                    if sequence > head.snapshot_sequence {
+                        head.snapshot_sequence = sequence;
+                        head.snapshot_hash = hash;
+                    }
+                    head.descriptor_generation = head.descriptor_generation.max(generation);
+                    if f.len() == 5 {
+                        self.legacy_claim_ineligible.insert(drive_id);
                     }
                 }
             }
@@ -11923,6 +12020,15 @@ impl<T: ChannelTransport> Engine<T> {
             if let Some(descriptor) = self.descriptor.clone() {
                 self.apply_known_head(descriptor.drive_id);
             }
+        }
+        if self.known_head_unreadable {
+            self.restrictions_unknown = true;
+            self.index_incomplete = true;
+            let error = "snapshot rollback anchor (snapshot-head.txt) পড়া যায়নি, নিরাপত্তার জন্য unlock ও লেখা বন্ধ রাখা হয়েছে";
+            self.last_error = Some(match self.last_error.take() {
+                Some(previous) => format!("{previous}; {error}"),
+                None => error.to_string(),
+            });
         }
         if let Some(text) = read_capped_text(&dir.join("devices.txt"), MAX_DEVICES_FILE_BYTES) {
             for line in text.lines() {
@@ -14315,6 +14421,60 @@ mod tests {
         fresh.reset_drive_state();
         assert!(fresh.known_heads.contains_key(&drive_id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_missing_snapshot_head_fails_closed() {
+        let (mut engine, _codes) = setup_engine();
+        let dir = std::env::temp_dir().join(format!("td-head-corrupt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.post_snapshot_best_effort(1_700_000_000);
+        engine.save_local_state(&dir).unwrap();
+        let channel = engine.channel.clone().unwrap();
+        let transport = engine.transport_handle();
+
+        // নষ্ট anchor: unlock বন্ধ, save এ overwrite ও নয়।
+        std::fs::write(dir.join("snapshot-head.txt"), "garbage row\n").unwrap();
+        let mut fresh = Engine::with_transport_handle(transport.clone(), Settings::default())
+            .with_test_params();
+        fresh.load_local_state(&dir);
+        assert!(fresh.known_head_unreadable);
+        assert!(fresh.restrictions_unknown);
+        fresh.save_local_state(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("snapshot-head.txt")).unwrap(),
+            "garbage row\n"
+        );
+        login_test_engine(&mut fresh);
+        fresh.choose_existing_channel(channel.clone()).unwrap();
+        assert!(fresh.unlock("river lantern mango bridge cloud").is_err());
+
+        // Commit অনুযায়ী থাকার কথা অথচ file নেই: তাও বন্ধ।
+        engine.save_local_state(&dir).unwrap();
+        std::fs::remove_file(dir.join("snapshot-head.txt")).unwrap();
+        let mut missing = Engine::with_transport_handle(transport.clone(), Settings::default())
+            .with_test_params();
+        missing.load_local_state(&dir);
+        assert!(missing.known_head_unreadable);
+        // Save হলেও commit থেকে প্রমাণ মুছবে না: পরের
+        // load এও fail-closed থাকবে।
+        missing.save_local_state(&dir).unwrap();
+        let mut again =
+            Engine::with_transport_handle(transport, Settings::default()).with_test_params();
+        again.load_local_state(&dir);
+        assert!(again.known_head_unreadable);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Vault বানানোর আগের বৈধ খালি anchor flag নয়।
+        let fresh_dir =
+            std::env::temp_dir().join(format!("td-head-fresh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+        let mut blank = Engine::new(FakeTransport::default(), Settings::default());
+        blank.save_local_state(&fresh_dir).unwrap();
+        let mut reloaded = Engine::new(FakeTransport::default(), Settings::default());
+        reloaded.load_local_state(&fresh_dir);
+        assert!(!reloaded.known_head_unreadable);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 
     #[test]
