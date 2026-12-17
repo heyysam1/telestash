@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use slint::ComponentHandle;
 use td_app::engine::{
@@ -278,7 +278,7 @@ fn set_autostart(enabled: bool) {
 }
 
 type AppEngine = Engine<AppTransport>;
-type MountBackendShared = Arc<Mutex<td_app::mount_backend::MountBackend<AppTransport>>>;
+type MountBackendShared = Arc<RwLock<td_app::mount_backend::MountBackend<AppTransport>>>;
 #[cfg(unix)]
 enum FolderMountState {
     Live(td_mount::fuse::FolderMount, std::path::PathBuf),
@@ -1815,7 +1815,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     let mount_backend: MountBackendShared =
         td_app::mount_backend::spawn_pipe_server(engine.clone(), dir.join("mount-staging"));
     #[cfg(unix)]
-    let mount_backend: MountBackendShared = Arc::new(Mutex::new(
+    let mount_backend: MountBackendShared = Arc::new(RwLock::new(
         td_app::mount_backend::MountBackend::new(engine.clone(), dir.join("mount-staging")),
     ));
     let folder_mount: FolderMountSlot = Arc::new(Mutex::new(None));
@@ -1863,7 +1863,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         let worker = worker_running.clone();
         mount_backend
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .set_flush_wake(Arc::new(move || {
                 spawn_upload_worker(&engine, &dir, weak.clone(), &worker);
@@ -2017,7 +2017,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     // Engine lock ছাড়া অবস্থায় staged plaintext
                     // মোছা, backend এর map সহ।
                     let staged = mount_backend
-                        .lock()
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_staged();
                     if let Some(message) = cleanup_failure(&dir, staged, clear_plaintext(&dir)) {
@@ -2394,7 +2394,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         drop(engine);
         if cleanup_now {
             let staged = mount_backend_action
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
@@ -2649,7 +2649,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 }
             }
             let staged = mount_backend
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
@@ -2681,7 +2681,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let _ = engine.transport().shutdown();
             drop(engine);
             let staged = mount_backend
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_staged();
             // বন্ধ হওয়ার পথে পর্দা নেই: ব্যর্থতা diagnostic

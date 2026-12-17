@@ -376,6 +376,25 @@ fn read_capped(path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// State text file এর মাপের সীমা: settings/commit ছোট,
+/// snapshot-head/devices এ অনেক সারি থাকতে পারে তবু
+/// সীমিত। সীমা ছাড়া পড়লে বসানো বিশাল file পুরোটা
+/// memory তে উঠে startup আটকে দিত, symlink হলে অন্য
+/// জায়গার file state হিসেবে বিশ্বাস হতো।
+const MAX_SETTINGS_FILE_BYTES: u64 = 64 * 1024;
+const MAX_STATE_COMMIT_BYTES: u64 = 64 * 1024;
+const MAX_SNAPSHOT_HEAD_BYTES: u64 = 1024 * 1024;
+const MAX_DEVICES_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Pending sealed blob queue এর মতোই বড় হতে পারে
+/// (অনেক job, প্রতিটার part তালিকা), queue এর সীমাই
+/// এখানেও: তার বেশি মানে নষ্ট/বসানো file।
+const MAX_PENDING_FILE_BYTES: u64 = td_core::queue::MAX_QUEUE_FILE_BYTES;
+
+fn read_capped_text(path: &Path, cap: u64) -> Option<String> {
+    let bytes = read_capped(path, cap).ok()??;
+    String::from_utf8(bytes).ok()
+}
+
 /// লেখা নির্দিষ্ট মাপে আটকানো: সীমা পেরোনো chunk পুরোটাই
 /// বাতিল, আংশিক লিখে disk ভরানো নয়। Download এ part এর
 /// প্রত্যাশিত মাপই সীমা: বদলানো/ভুয়া বড় document এলে
@@ -406,13 +425,26 @@ impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
 /// File এর BLAKE3 hash টুকরো করে পড়ে: state commit যাচাইয়ে
 /// pending.bin/queue.bin যত বড়ই হোক পুরোটা memory তে নয়।
 fn hash_file_hex(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // Symlink অনুসরণ নয়: commit hash অন্য জায়গার file
+    // এর হলে অর্ধেক-লেখা যাচাইই অর্থহীন হয়ে যেত। সবচেয়ে
+    // বড় বৈধ state file এর সীমার বেশি হলে hash ই নয়:
+    // বসানো বিশাল file পড়তে পড়তে startup আটকাবে না,
+    // commit যাচাইয়ে mismatch হিসেবেই ধরা পড়বে।
+    let mut file = open_regular_nofollow(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_PENDING_FILE_BYTES {
+        return None;
+    }
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
+        }
+        total = total.checked_add(n as u64)?;
+        if total > MAX_PENDING_FILE_BYTES {
+            return None;
         }
         hasher.update(&buf[..n]);
     }
@@ -1284,7 +1316,7 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        read_capped_text(path, MAX_SETTINGS_FILE_BYTES)
             .map(|t| Self::decode(&t))
             .unwrap_or_default()
     }
@@ -11305,8 +11337,7 @@ impl<T: ChannelTransport> Engine<T> {
         // মাঝপথে power গেলে পরের load এ hash মিলবে না,
         // অর্ধেক লেখা state চুপচাপ বিশ্বাস করা হবে না (H3)।
         // Channel ই আসল হিসাব, local state শুধু cache/queue।
-        let generation = std::fs::read_to_string(dir.join("state-commit.txt"))
-            .ok()
+        let generation = read_capped_text(&dir.join("state-commit.txt"), MAX_STATE_COMMIT_BYTES)
             .and_then(|text| {
                 text.lines()
                     .next()?
@@ -11341,7 +11372,9 @@ impl<T: ChannelTransport> Engine<T> {
         // Generation commit যাচাই: hash না মিললে আগের save
         // মাঝপথে থেমেছিল। Tolerant load চলবে, কিন্তু
         // সতর্কতা থাকবে, queue/pending গুলিয়ে থাকতে পারে।
-        if let Ok(commit) = std::fs::read_to_string(dir.join("state-commit.txt")) {
+        if let Some(commit) =
+            read_capped_text(&dir.join("state-commit.txt"), MAX_STATE_COMMIT_BYTES)
+        {
             let mut mismatched = Vec::new();
             for line in commit.lines().skip(1) {
                 let Some((name, expected)) = line.split_once('=') else {
@@ -11443,8 +11476,9 @@ impl<T: ChannelTransport> Engine<T> {
         let loaded = if is_symlink {
             None
         } else {
-            std::fs::read(&wrap_path)
+            read_capped(&wrap_path, 64)
                 .ok()
+                .flatten()
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
         };
         match loaded {
@@ -11472,7 +11506,9 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("snapshot-head.txt")) {
+        if let Some(text) =
+            read_capped_text(&dir.join("snapshot-head.txt"), MAX_SNAPSHOT_HEAD_BYTES)
+        {
             let lines: Vec<&str> = text.lines().collect();
             // পুরনো format: দুই সারিতে sequence আর hash, drive
             // পরিচয় ছিল না। শূন্য পরিচয়ে রাখা হয়, প্রথম
@@ -11521,7 +11557,7 @@ impl<T: ChannelTransport> Engine<T> {
                 self.apply_known_head(descriptor.drive_id);
             }
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("devices.txt")) {
+        if let Some(text) = read_capped_text(&dir.join("devices.txt"), MAX_DEVICES_FILE_BYTES) {
             for line in text.lines() {
                 if let Some(hex_id) = line.strip_prefix("#removed:") {
                     if let Some(id) = unhex16(hex_id.trim()) {
@@ -11566,8 +11602,15 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
         }
-        if let Ok(bytes) = std::fs::read(dir.join("pending.bin")) {
-            self.pending_sealed = Some(bytes);
+        match read_capped(&dir.join("pending.bin"), MAX_PENDING_FILE_BYTES) {
+            Ok(Some(bytes)) => self.pending_sealed = Some(bytes),
+            Ok(None) => {}
+            Err(e) => {
+                // বিশাল/symlink pending পড়া হয়নি: spool
+                // folder এর encrypted part থেকে হিসাব
+                // ফেরার পথ থাকে, চুপচাপ নয়।
+                self.last_error = Some(format!("pending upload এর হিসাব পড়া যায়নি: {e}"));
+            }
         }
     }
 }
@@ -12245,6 +12288,51 @@ mod tests {
         std::fs::write(&big, vec![7u8; 100]).unwrap();
         assert!(read_capped(&big, 10).is_err());
         assert_eq!(read_capped(&big, 100).unwrap().unwrap().len(), 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_and_symlinked_state_files_are_not_loaded() {
+        let dir = std::env::temp_dir().join(format!("td-state-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // সীমার বেশি settings: পুরোটা memory তে নয়,
+        // default settings ই থাকে।
+        std::fs::write(
+            dir.join("settings.txt"),
+            vec![b'x'; (MAX_SETTINGS_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(&dir.join("settings.txt")).drive_letter,
+            Settings::default().drive_letter
+        );
+        assert!(read_capped_text(&dir.join("settings.txt"), MAX_SETTINGS_FILE_BYTES).is_none());
+        // Commit hash ও সীমার বেশি file পড়ে না।
+        let big = std::fs::File::create(dir.join("big-state.bin")).unwrap();
+        big.set_len(MAX_PENDING_FILE_BYTES + 1).unwrap();
+        drop(big);
+        assert!(hash_file_hex(&dir.join("big-state.bin")).is_none());
+        // Symlink pending: অন্য জায়গার file sealed pending
+        // হিসেবে বিশ্বাস নয়, error ও ওঠে।
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.bin");
+            std::fs::write(&outside, vec![1u8; 64]).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("pending.bin")).unwrap();
+            let mut engine =
+                Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+            engine.load_local_state(&dir);
+            assert!(engine.pending_sealed.is_none());
+            assert!(
+                engine
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("pending")),
+                "{:?}",
+                engine.last_error
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
