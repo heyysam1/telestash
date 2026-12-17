@@ -1101,9 +1101,12 @@ pub fn normalize_path(path: &str) -> String {
     for part in path.split(['/', '\\']) {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
+            // `..` ভাঁজ করে ওপরের folder এ যাওয়া হয় না:
+            // backend এর components() এর মতোই আক্ষরিক নাম
+            // হিসেবে থাকে, আর ওই নামের file/folder বানানোই
+            // যায় না বলে lookup NotFound পাবে। দুই স্তরে দুই
+            // রকম মানে থাকলে এক স্তরে দেখা path অন্য স্তরে
+            // অন্য file হয়ে যেতে পারত।
             other => parts.push(other),
         }
     }
@@ -1186,7 +1189,9 @@ mod tests {
         assert_eq!(normalize_path("\\"), "/");
         assert_eq!(normalize_path("\\Docs\\a.txt"), "/Docs/a.txt");
         assert_eq!(normalize_path("/Docs//./a.txt"), "/Docs/a.txt");
-        assert_eq!(normalize_path("/Docs/../a.txt"), "/a.txt");
+        // `..` আক্ষরিক থাকে, ওপরের folder এ ভাঁজ হয় না।
+        assert_eq!(normalize_path("/Docs/../a.txt"), "/Docs/../a.txt");
+        assert_eq!(normalize_path("/../a.txt"), "/../a.txt");
     }
 
     #[test]
