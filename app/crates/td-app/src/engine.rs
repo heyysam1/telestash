@@ -1241,7 +1241,21 @@ impl Settings {
     }
 
     pub fn decode(text: &str) -> Self {
+        Self::decode_reported(text).0
+    }
+
+    /// Decode, সাথে কোন known key এর মান নষ্ট ছিল তার
+    /// তালিকা। নষ্ট মান চুপচাপ default হয়ে গেলে user
+    /// বুঝতেই পারত না তার সেটিং কেন বদলে গেছে (যেমন
+    /// lock timeout বা speed limit হারানো)।
+    pub fn decode_reported(text: &str) -> (Self, Vec<&'static str>) {
         let mut s = Self::default();
+        let mut invalid: Vec<&'static str> = Vec::new();
+        let parse_bool = |value: &str| match value.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
         // নতুন key থাকলে সেটাই, না থাকলে legacy kbps key:
         // পুরনো file এর মান পর্দায় KB/s হিসেবেই দেখানো হতো,
         // তাই মানটা KiB/s হিসেবেই পড়া হয়, bits হিসেবে নয়।
@@ -1254,9 +1268,18 @@ impl Settings {
                 continue;
             };
             match k.trim() {
-                "dark" => s.dark = v.trim() == "true",
-                "drive_enabled" => s.drive_enabled = v.trim() == "true",
-                "autostart" => s.autostart = v.trim() == "true",
+                "dark" => match parse_bool(v) {
+                    Some(value) => s.dark = value,
+                    None => invalid.push("dark"),
+                },
+                "drive_enabled" => match parse_bool(v) {
+                    Some(value) => s.drive_enabled = value,
+                    None => invalid.push("drive_enabled"),
+                },
+                "autostart" => match parse_bool(v) {
+                    Some(value) => s.autostart = value,
+                    None => invalid.push("autostart"),
+                },
                 "drive_letter" => {
                     // "XYZ" জাতীয় নষ্ট মান থেকে প্রথম অক্ষর ধরে
                     // নিলে app/service/installer আলাদা letter
@@ -1270,18 +1293,30 @@ impl Settings {
                         && value[0].to_ascii_uppercase() >= b'D';
                     if valid {
                         s.drive_letter = (value[0] as char).to_ascii_uppercase();
+                    } else {
+                        invalid.push("drive_letter");
                     }
                 }
-                "cache_limit_mb" => s.cache_limit_mb = v.trim().parse().unwrap_or(s.cache_limit_mb),
-                "lock_timeout_min" => {
-                    s.lock_timeout_min = v.trim().parse().unwrap_or(s.lock_timeout_min)
-                }
+                "cache_limit_mb" => match v.trim().parse() {
+                    Ok(value) => s.cache_limit_mb = value,
+                    Err(_) => invalid.push("cache_limit_mb"),
+                },
+                "lock_timeout_min" => match v.trim().parse() {
+                    Ok(value) => s.lock_timeout_min = value,
+                    Err(_) => invalid.push("lock_timeout_min"),
+                },
                 "upload_limit_kib_per_sec" => {
                     let v = v.trim();
                     upload_new = if v.is_empty() {
                         Some(None)
                     } else {
-                        v.parse().ok().map(Some)
+                        match v.parse() {
+                            Ok(value) => Some(Some(value)),
+                            Err(_) => {
+                                invalid.push("upload_limit_kib_per_sec");
+                                None
+                            }
+                        }
                     };
                 }
                 "download_limit_kib_per_sec" => {
@@ -1289,11 +1324,43 @@ impl Settings {
                     download_new = if v.is_empty() {
                         Some(None)
                     } else {
-                        v.parse().ok().map(Some)
+                        match v.parse() {
+                            Ok(value) => Some(Some(value)),
+                            Err(_) => {
+                                invalid.push("download_limit_kib_per_sec");
+                                None
+                            }
+                        }
                     };
                 }
-                "upload_limit_kbps" => upload_legacy = v.trim().parse().ok(),
-                "download_limit_kbps" => download_legacy = v.trim().parse().ok(),
+                "upload_limit_kbps" => {
+                    let v = v.trim();
+                    upload_legacy = if v.is_empty() {
+                        None
+                    } else {
+                        match v.parse() {
+                            Ok(value) => Some(value),
+                            Err(_) => {
+                                invalid.push("upload_limit_kbps");
+                                None
+                            }
+                        }
+                    };
+                }
+                "download_limit_kbps" => {
+                    let v = v.trim();
+                    download_legacy = if v.is_empty() {
+                        None
+                    } else {
+                        match v.parse() {
+                            Ok(value) => Some(value),
+                            Err(_) => {
+                                invalid.push("download_limit_kbps");
+                                None
+                            }
+                        }
+                    };
+                }
                 "sync_folder" => {
                     let v = v.trim();
                     s.sync_folder = if v.is_empty() {
@@ -1302,13 +1369,16 @@ impl Settings {
                         Some(v.to_string())
                     };
                 }
-                "sync_enabled" => s.sync_enabled = v.trim() == "true",
+                "sync_enabled" => match parse_bool(v) {
+                    Some(value) => s.sync_enabled = value,
+                    None => invalid.push("sync_enabled"),
+                },
                 _ => {}
             }
         }
         s.upload_limit_kib_per_sec = upload_new.unwrap_or(upload_legacy);
         s.download_limit_kib_per_sec = download_new.unwrap_or(download_legacy);
-        s
+        (s, invalid)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1316,9 +1386,37 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        read_capped_text(path, MAX_SETTINGS_FILE_BYTES)
-            .map(|t| Self::decode(&t))
-            .unwrap_or_default()
+        Self::load_reported(path).0
+    }
+
+    /// Settings পড়া, ব্যর্থতা জানিয়ে: file না থাকা স্বাভাবিক
+    /// (প্রথম চালু, default), কিন্তু পড়া না গেলে/বড় হলে/
+    /// UTF-8 নষ্ট হলে/মান নষ্ট থাকলে default বসার পাশাপাশি
+    /// কারণটা ফেরে, চুপচাপ সেটিং হারানো নয়।
+    pub fn load_reported(path: &Path) -> (Self, Option<String>) {
+        match read_capped(path, MAX_SETTINGS_FILE_BYTES) {
+            Ok(None) => (Self::default(), None),
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let (settings, invalid) = Self::decode_reported(&text);
+                    let error = (!invalid.is_empty()).then(|| {
+                        format!(
+                            "settings এর কিছু মান পড়া যায়নি ({}), সেগুলো default ধরা হয়েছে",
+                            invalid.join(", ")
+                        )
+                    });
+                    (settings, error)
+                }
+                Err(_) => (
+                    Self::default(),
+                    Some("settings file নষ্ট (UTF-8 নয়), default settings ধরা হয়েছে".into()),
+                ),
+            },
+            Err(e) => (
+                Self::default(),
+                Some(format!("settings পড়া যায়নি ({e}), default settings ধরা হয়েছে")),
+            ),
+        }
     }
 }
 
@@ -7937,6 +8035,266 @@ impl<T: ChannelTransport> Engine<T> {
         )
     }
 
+    /// Mount rename এর পুরো কাজ এক journal batch এ: গন্তব্য
+    /// trash (replace হলে), move, rename একটাই message এ
+    /// যায়, হয় সব, নয় একটাও নয়। আলাদা ধাপে করলে মাঝপথে
+    /// ব্যর্থতায় গন্তব্য trash অথচ উৎস সরেনি, বা উৎস সরে
+    /// গেছে অথচ নাম বদলায়নি জাতীয় অর্ধেক অবস্থা থাকত, আর
+    /// rollback নিজেও ব্যর্থ হতে পারত। Move+rename দুটোই
+    /// হলে মাঝে অস্থায়ী নাম: সরাসরি move এ পুরনো নাম
+    /// গন্তব্যে আটকাতে পারে, সরাসরি rename এ নতুন নাম
+    /// উৎসে আটকাতে পারে, অস্থায়ী নাম দুটোতেই ফাঁকা।
+    pub fn rename_move_file(
+        &mut self,
+        id: FileId,
+        to_folder: FolderId,
+        to_name: &str,
+        trash_dest: Option<FileId>,
+        now: i64,
+    ) -> Result<()> {
+        self.require_unlocked()?;
+        self.check_folder_usable(&to_folder)?;
+        validate_name(to_name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
+        let file = self
+            .index
+            .files
+            .get(&id)
+            .ok_or_else(|| EngineError::NotFound("file নেই".into()))?;
+        if file.trashed {
+            return Err(state_err("trash এ থাকা file সরানো যাবে না"));
+        }
+        let (base, from_folder, from_name) = (file.revision, file.folder, file.name.clone());
+        // গন্তব্যের নাম ফাঁকা কিনা, উৎস আর trash হতে যাওয়া
+        // গন্তব্য বাদে।
+        let taken =
+            self.index.files.values().any(|f| {
+                !f.trashed
+                    && f.folder == to_folder
+                    && f.id != id
+                    && Some(f.id) != trash_dest
+                    && names_collide(&f.name, to_name)
+            }) || self.index.folders.values().any(|f| {
+                !f.trashed && f.parent == Some(to_folder) && names_collide(&f.name, to_name)
+            });
+        if taken {
+            return Err(EngineError::AlreadyExists(
+                "একই নামে আগেই আছে, নাম বদলে আবার চেষ্টা করুন".into(),
+            ));
+        }
+        self.authorize_self(DeviceAction::Modify, Some(&from_folder), now)?;
+        self.authorize_self(DeviceAction::Modify, Some(&to_folder), now)?;
+        let mut records = Vec::new();
+        if let Some(dest) = trash_dest {
+            if dest == id {
+                return Err(state_err("নিজেকেই replace করা যাবে না"));
+            }
+            let dest_file = self
+                .index
+                .files
+                .get(&dest)
+                .ok_or_else(|| EngineError::NotFound("গন্তব্য file নেই".into()))?;
+            if dest_file.trashed {
+                return Err(state_err("গন্তব্য আগেই trash এ আছে"));
+            }
+            let (dest_base, dest_folder) = (dest_file.revision, dest_file.folder);
+            self.authorize_self(DeviceAction::Modify, Some(&dest_folder), now)?;
+            records.push(JournalRecord::FileTrashed {
+                id: dest,
+                at_unix: now,
+                base_revision: dest_base,
+            });
+        }
+        let moved = from_folder != to_folder;
+        let renamed = from_name != to_name;
+        let mut revision = base;
+        if moved && renamed {
+            let temp = self.temp_move_name(&from_folder, &to_folder);
+            records.push(JournalRecord::FileRenamed {
+                id,
+                name: temp,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("revision সীমায় পৌঁছেছে"))?;
+        }
+        if moved {
+            records.push(JournalRecord::FileMoved {
+                id,
+                folder: to_folder,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("revision সীমায় পৌঁছেছে"))?;
+        }
+        if renamed {
+            records.push(JournalRecord::FileRenamed {
+                id,
+                name: to_name.to_string(),
+                base_revision: revision,
+            });
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.journal_batch(records, now)?;
+        self.log.push(LogEntry {
+            at_unix: now,
+            device_id: self.device_id,
+            kind: if renamed {
+                LogKind::Rename
+            } else {
+                LogKind::Move
+            },
+            file_id: Some(id),
+            name: renamed.then(|| to_name.to_string()),
+            bytes: 0,
+            success: true,
+        });
+        Ok(())
+    }
+
+    /// Folder এর একই atomic rename/move, গন্তব্য folder
+    /// trash সহ এক batch এ।
+    pub fn rename_move_folder(
+        &mut self,
+        id: FolderId,
+        to_parent: FolderId,
+        to_name: &str,
+        trash_dest: Option<FolderId>,
+        now: i64,
+    ) -> Result<()> {
+        self.require_unlocked()?;
+        if id == ROOT_FOLDER_ID {
+            return Err(state_err("root folder সরানো যাবে না"));
+        }
+        self.check_folder_usable(&to_parent)?;
+        validate_name(to_name).map_err(|_| EngineError::InvalidName("এই নাম চলবে না".into()))?;
+        // নিজের ভিতরে নিজেকে ঢোকানো যাবে না।
+        let mut cursor = Some(to_parent);
+        let mut hops = 0;
+        while let Some(current) = cursor {
+            if current == id {
+                return Err(state_err("folder নিজের ভিতরে সরানো যাবে না"));
+            }
+            hops += 1;
+            if hops > self.index.folders.len() + 1 {
+                return Err(state_err("folder কাঠামো নষ্ট"));
+            }
+            cursor = self.index.folders.get(&current).and_then(|f| f.parent);
+        }
+        let folder = self
+            .index
+            .folders
+            .get(&id)
+            .ok_or_else(|| EngineError::NotFound("folder নেই".into()))?;
+        if folder.trashed {
+            return Err(state_err("trash এ থাকা folder সরানো যাবে না"));
+        }
+        let (base, from_parent, from_name) = (folder.revision, folder.parent, folder.name.clone());
+        let taken = self
+            .index
+            .files
+            .values()
+            .any(|f| !f.trashed && f.folder == to_parent && names_collide(&f.name, to_name))
+            || self.index.folders.values().any(|f| {
+                !f.trashed
+                    && f.parent == Some(to_parent)
+                    && f.id != id
+                    && Some(f.id) != trash_dest
+                    && names_collide(&f.name, to_name)
+            });
+        if taken {
+            return Err(EngineError::AlreadyExists(
+                "একই নামে আগেই আছে, নাম বদলে আবার চেষ্টা করুন".into(),
+            ));
+        }
+        self.authorize_folder_own_and_parent(&id, from_parent.as_ref(), now)?;
+        self.authorize_self(DeviceAction::Modify, Some(&to_parent), now)?;
+        let mut records = Vec::new();
+        if let Some(dest) = trash_dest {
+            if dest == id {
+                return Err(state_err("নিজেকেই replace করা যাবে না"));
+            }
+            let dest_folder = self
+                .index
+                .folders
+                .get(&dest)
+                .ok_or_else(|| EngineError::NotFound("গন্তব্য folder নেই".into()))?;
+            if dest_folder.trashed {
+                return Err(state_err("গন্তব্য আগেই trash এ আছে"));
+            }
+            let (dest_base, dest_parent) = (dest_folder.revision, dest_folder.parent);
+            self.authorize_folder_own_and_parent(&dest, dest_parent.as_ref(), now)?;
+            records.push(JournalRecord::FolderTrashed {
+                id: dest,
+                at_unix: now,
+                base_revision: dest_base,
+            });
+        }
+        let moved = from_parent != Some(to_parent);
+        let renamed = from_name != to_name;
+        let mut revision = base;
+        if moved && renamed {
+            let temp = match from_parent {
+                Some(parent) => self.temp_move_name(&parent, &to_parent),
+                None => self.temp_move_name(&to_parent, &to_parent),
+            };
+            records.push(JournalRecord::FolderRenamed {
+                id,
+                name: temp,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("revision সীমায় পৌঁছেছে"))?;
+        }
+        if moved {
+            records.push(JournalRecord::FolderMoved {
+                id,
+                parent: to_parent,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("revision সীমায় পৌঁছেছে"))?;
+        }
+        if renamed {
+            records.push(JournalRecord::FolderRenamed {
+                id,
+                name: to_name.to_string(),
+                base_revision: revision,
+            });
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.journal_batch(records, now)
+    }
+
+    /// Move+rename এর মাঝের অস্থায়ী নাম, উৎস আর গন্তব্য
+    /// দুই folder এই ফাঁকা।
+    fn temp_move_name(&self, from_folder: &FolderId, to_folder: &FolderId) -> String {
+        loop {
+            let name = format!(".telestash-move-{}", hex(&random_id()[..8]));
+            let taken = [*from_folder, *to_folder].iter().any(|folder| {
+                self.index
+                    .files
+                    .values()
+                    .any(|f| !f.trashed && &f.folder == folder && names_collide(&f.name, &name))
+                    || self.index.folders.values().any(|f| {
+                        !f.trashed
+                            && f.parent.as_ref() == Some(folder)
+                            && names_collide(&f.name, &name)
+                    })
+            });
+            if !taken {
+                return name;
+            }
+        }
+    }
+
     // ---- Upload queue চালানো ----
 
     /// File পড়ে encrypt করে queue তে যোগ। আসল ওঠা run_queue এ।
@@ -11395,7 +11753,16 @@ impl<T: ChannelTransport> Engine<T> {
                 ));
             }
         }
-        self.settings = Settings::load(&dir.join("settings.txt"));
+        let (settings, settings_error) = Settings::load_reported(&dir.join("settings.txt"));
+        self.settings = settings;
+        if let Some(error) = settings_error {
+            // আগের সতর্কতা (অর্ধেক লেখা state) মুছে নয়,
+            // দুটোই থাকবে।
+            self.last_error = Some(match self.last_error.take() {
+                Some(previous) => format!("{previous}; {error}"),
+                None => error,
+            });
+        }
         // সীমার বেশি queue.bin পড়াই হবে না: নষ্ট/বসানো বিশাল
         // file memory তে তুলে startup আটকানো যাবে না, queue
         // খালি থেকে pending/channel দিয়ে হিসাব ফিরবে।
@@ -12308,6 +12675,19 @@ mod tests {
             Settings::default().drive_letter
         );
         assert!(read_capped_text(&dir.join("settings.txt"), MAX_SETTINGS_FILE_BYTES).is_none());
+        // বড় settings চুপচাপ default নয়, কারণ জানা যায়।
+        let (_, error) = Settings::load_reported(&dir.join("settings.txt"));
+        assert!(error.is_some(), "oversized settings error জানায়নি");
+        // File না থাকা স্বাভাবিক, error নয়।
+        let (_, error) = Settings::load_reported(&dir.join("no-settings.txt"));
+        assert!(error.is_none());
+        // নষ্ট মান কোন key তে, জানা যায়, বাকি মান ঠিক থাকে।
+        let (settings, invalid) = Settings::decode_reported(
+            "dark=banana\ncache_limit_mb=abc\ndrive_letter=1\nautostart=false\n",
+        );
+        assert_eq!(invalid, vec!["dark", "cache_limit_mb", "drive_letter"]);
+        assert!(!settings.autostart);
+        assert_eq!(settings.cache_limit_mb, Settings::default().cache_limit_mb);
         // Commit hash ও সীমার বেশি file পড়ে না।
         let big = std::fs::File::create(dir.join("big-state.bin")).unwrap();
         big.set_len(MAX_PENDING_FILE_BYTES + 1).unwrap();

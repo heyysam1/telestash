@@ -1703,10 +1703,14 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // autostart বন্ধ থাকলে চুপচাপ বন্ধ হয়ে যাওয়া। Installer
     // এর HKLM entry admin ছাড়া সরানো যায় না, এই পথেই toggle
     // টা তবু কাজ করে। হাতে খুললে flag থাকে না, সবসময় খুলবে।
-    if std::env::args().any(|a| a == "--autostart")
-        && !Settings::load(&dir.join("settings.txt")).autostart
-    {
-        return Ok(());
+    if std::env::args().any(|a| a == "--autostart") {
+        let (settings, settings_error) = Settings::load_reported(&dir.join("settings.txt"));
+        if let Some(error) = settings_error {
+            td_app::diag::log_event(&dir, now_unix(), "settings-load", &error);
+        }
+        if !settings.autostart {
+            return Ok(());
+        }
     }
     let transport = load_transport(&dir);
     let mut engine = Engine::new(transport, Settings::default())
@@ -1717,11 +1721,15 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // Crash/kill এর পর plaintext cache আর mount staging পড়ে
     // থাকলে শুরুতেই মোছা: lock/quit এর পরিষ্কার crash এ
     // চলেনি। Staging সম্পাদনা তখন এমনিতেই queue তে যায়নি।
+    let mut startup_errors: Vec<String> = engine.last_error.take().into_iter().collect();
     if let Err(e) = engine.clear_cache() {
-        engine.last_error = Some(format!("আগের cache মোছা যায়নি: {e}"));
+        startup_errors.push(format!("আগের cache মোছা যায়নি: {e}"));
     }
     if let Some(message) = cleanup_failure(&dir, Ok(()), clear_plaintext(&dir)) {
-        engine.last_error = Some(message);
+        startup_errors.push(message);
+    }
+    if !startup_errors.is_empty() {
+        engine.last_error = Some(startup_errors.join("; "));
     }
     // Drive letter/enabled এর আসল জায়গা registry, service
     // ওখান থেকেই mount করে। Settings তার সাথে মিলিয়ে নেওয়া,
