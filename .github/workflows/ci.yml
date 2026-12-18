@@ -85,13 +85,14 @@ jobs:
       # shape without printing the values: numeric id, 32-hex
       # hash. Skipped on fork PRs, which have no secrets.
       - name: Telegram identity secrets present
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
           TD_TELEGRAM_API_HASH: ${{ secrets.TD_TELEGRAM_API_HASH }}
         run: |
           case "$TD_TELEGRAM_API_ID" in ''|*[!0-9]*|0) echo "TD_TELEGRAM_API_ID secret missing or not a positive number"; exit 1;; esac
           [ "${#TD_TELEGRAM_API_ID}" -le 10 ] || { echo "TD_TELEGRAM_API_ID secret is too long"; exit 1; }
+          [ "$TD_TELEGRAM_API_ID" -le 2147483647 ] 2>/dev/null || { echo "TD_TELEGRAM_API_ID secret does not fit the app id type"; exit 1; }
           case "$TD_TELEGRAM_API_HASH" in ''|*[!0-9a-fA-F]*) echo "TD_TELEGRAM_API_HASH secret missing or not hex"; exit 1;; esac
           [ "${#TD_TELEGRAM_API_HASH}" -eq 32 ] || { echo "TD_TELEGRAM_API_HASH secret is not 32 hex chars"; exit 1; }
       - name: Build app
@@ -107,7 +108,16 @@ jobs:
         env:
           TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
           TD_TELEGRAM_API_HASH: ${{ secrets.TD_TELEGRAM_API_HASH }}
-        run: cargo build --release --locked -p td-app
+        run: |
+          cargo clean --release -p td-app
+          cargo build --release --locked -p td-app
+          python3 - <<'PYEOF'
+          import os, sys
+          data = open("target/release/td-app", "rb").read()
+          ok = os.environ["TD_TELEGRAM_API_ID"].encode() in data and \
+              os.environ["TD_TELEGRAM_API_HASH"].lower().encode() in data.lower()
+          sys.exit(0 if ok else "Telegram identity is not baked into the macOS binary")
+          PYEOF
       - name: Upload macOS binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -136,7 +146,7 @@ jobs:
         working-directory: app
         run: cargo test --workspace --locked
       - name: Telegram identity secrets present
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         shell: pwsh
         env:
           TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
@@ -144,6 +154,7 @@ jobs:
         run: |
           if ($env:TD_TELEGRAM_API_ID -notmatch '^[1-9]\d{0,9}$') { throw "TD_TELEGRAM_API_ID secret missing or not a positive number" }
           if ($env:TD_TELEGRAM_API_HASH -notmatch '^[0-9a-fA-F]{32}$') { throw "TD_TELEGRAM_API_HASH secret missing or not 32 hex chars" }
+          if ([int64]$env:TD_TELEGRAM_API_ID -gt 2147483647) { throw "TD_TELEGRAM_API_ID secret does not fit the app id type" }
       - name: Build release binaries
         working-directory: app
         # Same compile-time identity injection as the macOS job:
@@ -152,7 +163,16 @@ jobs:
         env:
           TD_TELEGRAM_API_ID: ${{ secrets.TD_TELEGRAM_API_ID }}
           TD_TELEGRAM_API_HASH: ${{ secrets.TD_TELEGRAM_API_HASH }}
-        run: cargo build --release --locked -p td-app -p td-service
+        shell: pwsh
+        run: |
+          cargo clean --release -p td-app
+          cargo build --release --locked -p td-app -p td-service
+          $bytes = [IO.File]::ReadAllBytes("target\release\td-app.exe")
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains($env:TD_TELEGRAM_API_ID) -or
+              -not $text.ToLower().Contains($env:TD_TELEGRAM_API_HASH.ToLower())) {
+            throw "Telegram identity is not baked into td-app.exe"
+          }
       - name: Fetch WinFsp (driver installer and DLL)
         shell: pwsh
         run: |
@@ -240,8 +260,8 @@ jobs:
           # DriveLetter/DriveEnabled defaults are written by
           # EnsureDriveStateDefaults only when missing or
           # invalid: a fresh install gets the first free letter
-          # (T: unless taken) with the drive disabled until
-          # setup adds it, and an upgrade preserves the user's
+          # (T: unless taken) with the drive enabled, empty
+          # while locked, and an upgrade preserves the user's
           # letter/on-off choice;
           # there is no [Registry] flag for that in CI's Inno
           # Setup, and a plain value entry would overwrite.
@@ -253,7 +273,7 @@ jobs:
             "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter',",
             "FirstFreeDriveLetter);",
             "RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', S) then",
-            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '0')",
+            "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1')",
             "Permissions: users-modify",
             "{app}\TeleStash.ico",
             "RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash')",
