@@ -247,8 +247,8 @@ function GetLogicalDrives: Cardinal;
 { First free letter, preferring T: then outward (U:-Z:, then
   S: down to D:), mirroring first_free_drive_letter in the
   app. Falls back to T: when every letter is taken; the
-  drive stays disabled then and Settings can move it once a
-  letter frees up. }
+  mount then fails and Setup says so instead of looking
+  done. }
 function FirstFreeDriveLetter: String;
 var
   Mask: Cardinal;
@@ -268,12 +268,12 @@ end;
 
 { Write the drive-state defaults only when the values are
   missing: a fresh install gets the first free letter
-  (T: unless taken) and DriveEnabled 0, so no drive appears
-  before the user has signed in and set up; the app adds the
-  drive from its main page / Settings after setup. An
-  upgrade keeps whatever letter and on/off choice the user
-  already made in Settings. A value of the wrong type also
-  fails the query and is repaired to the default. }
+  (T: unless taken) and DriveEnabled 1, so the drive is
+  visible in File Explorer from install on, empty while
+  locked or not set up yet. An upgrade keeps whatever
+  letter and on/off choice the user already made in
+  Settings. A value of the wrong type also fails the
+  query and is repaired to the default. }
 procedure EnsureDriveStateDefaults;
 var
   S: String;
@@ -298,7 +298,7 @@ begin
       (LowerCase(S) = 'false');
   end;
   if not Valid then
-    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '0');
+    RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1');
 end;
 
 { A SID string the service will trust, exactly its shape:
@@ -637,9 +637,9 @@ begin
     Log('Service sdset failed.');
     RaiseException('Drive controls in Settings could not be set up.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
-  { Respect a disabled drive: a fresh install (not set up
-    yet) and a drive the user removed in Settings both stay
-    off; do not start it and do not warn about it either. }
+  { Respect a disabled drive: a drive the user removed in
+    Settings stays off; do not start it and do not warn
+    about it either. A fresh install defaults to enabled. }
   if not ReadDriveEnabled then
     Exit;
   ExecSc('start {#ServiceName}');
