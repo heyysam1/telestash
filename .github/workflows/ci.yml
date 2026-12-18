@@ -216,6 +216,7 @@ jobs:
             "installer\windows\winfsp-x64.dll",
             "installer\windows\winfsp-installer.msi",
             "assets\logo.ico",
+            "assets\drive.ico",
             "app\target\release\td-app.exe",
             "app\target\release\td-service.exe"
           )
@@ -276,6 +277,7 @@ jobs:
             "RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveEnabled', '1')",
             "Permissions: users-modify",
             "{app}\TeleStash.ico",
+            "TeleStashDrive.ico",
             "RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash')",
             "sdset {#ServiceName}",
             "(A;;CCLCSWRPWPLORC;;;IU)",
