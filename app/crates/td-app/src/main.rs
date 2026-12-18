@@ -987,6 +987,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_setup_button(button.into());
     window.set_setup_hint(hint.into());
     window.set_setup_secret(secret);
+    window.set_setup_login_actions(engine.state == SetupState::NeedsCode);
     if !engine.is_unlocked() && engine.state != SetupState::ShowingRecoveryCodes {
         blank_sensitive(window);
     }
@@ -2317,6 +2318,15 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
             match action.as_str() {
+                "resend-code" => {
+                    engine.resend_login_code()?;
+                    status = "A new code was sent to Telegram".into();
+                }
+                "back-to-phone" => {
+                    engine.back_to_phone_login();
+                    window.set_setup_input("".into());
+                    window.set_page("setup-login".into());
+                }
                 "create-channel" => {
                     engine.create_channel(td_app::engine::DEFAULT_CHANNEL_NAME)?;
                     window.set_page("setup-login".into());

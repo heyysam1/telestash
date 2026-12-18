@@ -2323,6 +2323,7 @@ pub struct Engine<T: ChannelTransport> {
     pub state: SetupState,
     pub settings: Settings,
     pub account_name: Option<String>,
+    pending_login_phone: Option<zeroize::Zeroizing<String>>,
     pub channel: Option<ChannelRef>,
     pub available_channels: Vec<ChannelRef>,
     pub channel_photo_error: Option<String>,
@@ -2819,6 +2820,7 @@ impl<T: ChannelTransport> Engine<T> {
             state: SetupState::NeedsLogin,
             settings,
             account_name: None,
+            pending_login_phone: None,
             channel: None,
             available_channels: Vec::new(),
             channel_photo_error: None,
@@ -2946,6 +2948,7 @@ impl<T: ChannelTransport> Engine<T> {
     pub fn check_authorized(&mut self) -> Result<bool> {
         let ok = self.transport().is_authorized()?;
         if ok && self.state == SetupState::NeedsLogin {
+            self.pending_login_phone = None;
             self.state = SetupState::NeedsChannel;
         }
         Ok(ok)
@@ -2968,6 +2971,7 @@ impl<T: ChannelTransport> Engine<T> {
             return Err(state_err("A phone number is required"));
         }
         let step = self.transport().request_code(phone.trim())?;
+        self.pending_login_phone = Some(zeroize::Zeroizing::new(phone.trim().to_string()));
         self.apply_login_step(&step);
         Ok(step)
     }
@@ -2979,6 +2983,28 @@ impl<T: ChannelTransport> Engine<T> {
         let step = self.transport().submit_code(code.trim())?;
         self.apply_login_step(&step);
         Ok(step)
+    }
+
+    pub fn resend_login_code(&mut self) -> Result<LoginStep> {
+        if self.state != SetupState::NeedsCode {
+            return Err(state_err("Not at the code entry step"));
+        }
+        let phone = self
+            .pending_login_phone
+            .as_ref()
+            .map(|p| p.to_string())
+            .ok_or_else(|| state_err("Enter your phone number again"))?;
+        self.login_phone(&phone)
+    }
+
+    pub fn back_to_phone_login(&mut self) {
+        if matches!(
+            self.state,
+            SetupState::NeedsCode | SetupState::NeedsPassword
+        ) {
+            self.pending_login_phone = None;
+            self.state = SetupState::NeedsLogin;
+        }
     }
 
     pub fn login_password(&mut self, password: &str) -> Result<LoginStep> {
@@ -3013,6 +3039,7 @@ impl<T: ChannelTransport> Engine<T> {
         }
         match step {
             LoginStep::Authorized { name } => {
+                self.pending_login_phone = None;
                 self.account_name = Some(name.clone());
                 self.state = SetupState::NeedsChannel;
             }
@@ -3023,6 +3050,7 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     fn reset_drive_state(&mut self) {
+        self.pending_login_phone = None;
         self.lock_generation = self.lock_generation.wrapping_add(1);
         self.remember_known_head();
         self.index = DriveIndex::new();
@@ -5314,8 +5342,18 @@ impl<T: ChannelTransport> Engine<T> {
                                 .is_some_and(|d| {
                                     d.drive_id == descriptor.drive_id
                                         && d.verify_metadata(&dmk)
-                                        && d.recovery.entries.get(index).is_some_and(|e| e.used)
-                                        && !used_before.get(index).copied().unwrap_or(true)
+                                        && ((d.recovery.entries.get(index).is_some_and(|e| e.used)
+                                            && !used_before.get(index).copied().unwrap_or(true))
+                                            // A concurrent descriptor change
+                                            // (add/delete/redeem on another
+                                            // device) forks at the same
+                                            // generation; index-based check
+                                            // alone misses it when entries
+                                            // shifted. Earlier authentic
+                                            // descriptor that is neither the
+                                            // base nor ours means we lost.
+                                            || (d.generation >= descriptor.generation
+                                                && d.encode_body() != descriptor.encode_body()))
                                 })
                     });
                     if lost_race || unknown_earlier {
@@ -5331,7 +5369,7 @@ impl<T: ChannelTransport> Engine<T> {
                             self.dmk = None;
                             self.state = SetupState::NeedsPassphrase { existing: true };
                             return Err(state_err(if lost_race {
-                                "This recovery code has already been used on another device"
+                                "The vault changed on another device; try again with the same code"
                             } else {
                                 "Recovery code verification did not complete; please try again"
                             }));
@@ -5547,6 +5585,7 @@ impl<T: ChannelTransport> Engine<T> {
     pub fn log_out(&mut self) -> Result<()> {
         let result = self.transport().sign_out();
         self.lock();
+        self.pending_login_phone = None;
         self.account_name = None;
         self.state = SetupState::NeedsLogin;
         result
@@ -8670,7 +8709,7 @@ impl<T: ChannelTransport> Engine<T> {
             .iter()
             .filter(|j| j.state == td_core::queue::JobState::Done)
             .count();
-        Ok(after - before)
+        Ok(after.saturating_sub(before))
     }
 
     pub fn pause_queue(&mut self) {
@@ -11803,6 +11842,19 @@ mod tests {
             })
             .unwrap();
         assert!(engine.descriptor_scan_truncated);
+    }
+
+    #[test]
+    fn login_resend_and_back_to_phone() {
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.login_phone("+8801000000000").unwrap();
+        assert_eq!(engine.state, SetupState::NeedsCode);
+        engine.resend_login_code().unwrap();
+        assert_eq!(engine.state, SetupState::NeedsCode);
+        engine.back_to_phone_login();
+        assert_eq!(engine.state, SetupState::NeedsLogin);
+        assert!(engine.resend_login_code().is_err());
     }
 
     #[test]

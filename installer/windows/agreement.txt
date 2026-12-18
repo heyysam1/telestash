@@ -7,7 +7,7 @@ this software. Installation will not continue unless you accept.
 
 1. WHAT THIS SOFTWARE DOES
 
-Tele Stash adds a drive named "Tele Stash (T:)" to File Explorer
+Tele Stash adds a drive named "Tele Stash" (usually drive T:) to File Explorer
 on this PC, together with a small background service that keeps
 the drive visible. Files you copy into the drive are encrypted on
 this PC first, then uploaded to a private Telegram channel that
@@ -99,10 +99,10 @@ possibility of such loss.
 
 7. YOUR ACCEPTANCE
 
-By selecting "I accept the agreement" and continuing, you confirm
+By ticking "I agree to this agreement" and continuing, you confirm
 that you have read and understood this agreement, that you are
 using Tele Stash voluntarily and at your own risk, and that you
 accept everything stated above.
 
-If you do not accept, select "I do not accept the agreement" and
-the installation will stop. Nothing will be installed.
+If you do not accept, leave the box unticked and click Cancel.
+The installation will stop. Nothing will be installed.

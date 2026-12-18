@@ -884,16 +884,18 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             }
         }
         let mut moved_aside: Option<String> = None;
+        let mut moved_inos: Vec<u64> = Vec::new();
         if let Some(ino) = dest_open_ino {
             let hidden = self.detached_path(&to_parent_path, ino);
             match self.with(|b| b.rename(&to, &hidden, false)) {
                 Ok(()) => {
                     let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-                    for entry in paths.values_mut() {
+                    for (ino, entry) in paths.iter_mut() {
                         if entry.opens > 0 {
                             if let Some(moved) = replace_folded_prefix(&entry.path, &to, &hidden) {
                                 entry.path = moved;
                                 entry.detached_name = Some(new_name.to_string());
+                                moved_inos.push(*ino);
                             }
                         }
                     }
@@ -905,13 +907,20 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         }
         if let Err(e) = self.with(|b| b.rename(&from, &to, replace)) {
             if let Some(hidden) = moved_aside {
-                let _ = self.with(|b| b.rename(&hidden, &to, false));
-                let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-                for entry in paths.values_mut() {
-                    if entry.detached_name.is_some() {
-                        if let Some(restored) = replace_folded_prefix(&entry.path, &hidden, &to) {
-                            entry.path = restored;
-                            entry.detached_name = None;
+                // Only point the tracked paths back if the backend
+                // rollback actually happened; otherwise they must
+                // keep naming the hidden location where the file
+                // really is. Only entries moved by this rename are
+                // restored, never pre-existing detached entries.
+                if self.with(|b| b.rename(&hidden, &to, false)).is_ok() {
+                    let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+                    for ino in &moved_inos {
+                        if let Some(entry) = paths.get_mut(ino) {
+                            if let Some(restored) = replace_folded_prefix(&entry.path, &hidden, &to)
+                            {
+                                entry.path = restored;
+                                entry.detached_name = None;
+                            }
                         }
                     }
                 }
