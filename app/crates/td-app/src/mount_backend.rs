@@ -437,10 +437,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                 .map_err(|e| map_engine_error(&e))?
         };
         match step {
-            CacheDownloadStep::Ready(path) => {
-                Self::lock_engine(&self.engine).pin_cache_file(&path);
-                Ok(path)
-            }
+            CacheDownloadStep::Ready(path) => Ok(path),
             CacheDownloadStep::Work(work) => {
                 let (work, outcome) = work.execute();
                 let step = {
@@ -450,10 +447,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                         .map_err(|e| map_engine_error(&e))?
                 };
                 match step {
-                    CacheDownloadStep::Ready(path) => {
-                        Self::lock_engine(&self.engine).pin_cache_file(&path);
-                        Ok(path)
-                    }
+                    CacheDownloadStep::Ready(path) => Ok(path),
                     CacheDownloadStep::Work(work) => {
                         let (work, outcome) = work.execute();
                         let mut engine = Self::lock_engine(&self.engine);
@@ -461,10 +455,7 @@ impl<T: ChannelTransport> MountBackend<T> {
                             .finish_cache_download(work, outcome, now_unix())
                             .map_err(|e| map_engine_error(&e))?
                         {
-                            CacheDownloadStep::Ready(path) => {
-                                engine.pin_cache_file(&path);
-                                Ok(path)
-                            }
+                            CacheDownloadStep::Ready(path) => Ok(path),
                             CacheDownloadStep::Work(_) => Err(VfsError::Io),
                         }
                     }

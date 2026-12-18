@@ -139,28 +139,32 @@ fn resolve_api_config(
     env_hash: Option<String>,
     built_in: (Option<&str>, Option<&str>),
     read_config: impl FnOnce() -> Option<String>,
-) -> (Option<i32>, Option<String>) {
+) -> (Option<i32>, Option<String>, &'static str) {
     if let Some((id, hash)) = valid_api_pair(env_id.as_deref(), env_hash.as_deref()) {
-        return (Some(id), Some(hash));
+        return (Some(id), Some(hash), "env");
     }
     if let Some((id, hash)) = valid_api_pair(built_in.0, built_in.1) {
-        return (Some(id), Some(hash));
+        return (Some(id), Some(hash), "built-in");
     }
     if let Some(text) = read_config() {
         if let Some((id, hash)) = config_api_pair(&text) {
-            return (Some(id), Some(hash));
+            return (Some(id), Some(hash), "config");
         }
     }
-    (None, None)
+    (None, None, "none")
 }
 
 fn load_transport(dir: &std::path::Path) -> AppTransport {
-    let (api_id, api_hash) = resolve_api_config(
+    let (api_id, api_hash, identity_source) = resolve_api_config(
         std::env::var("TD_API_ID").ok(),
         std::env::var("TD_API_HASH").ok(),
         (BUILT_IN_API_ID, BUILT_IN_API_HASH),
         || std::fs::read_to_string(dir.join("config.txt")).ok(),
     );
+    // Source only, never the values: a login rejected with
+    // API_ID_INVALID can then be traced to the env, the
+    // built-in identity, or a stale config.txt.
+    td_app::diag::log_event(dir, now_unix(), "api-identity-source", identity_source);
     let (Some(api_id), Some(api_hash)) = (api_id, api_hash) else {
         return AppTransport::Unavailable(UnavailableTransport {
             reason: "The Telegram app identity is not built into this build. Download and install it again."
@@ -3528,34 +3532,34 @@ mod tests {
         let file_hash = "c".repeat(32);
         let built_in = (Some("123"), Some(built_hash.as_str()));
         let config = || Some(format!("api_id=9\napi_hash={file_hash}\n"));
-        let (id, hash) =
+        let (id, hash, _) =
             resolve_api_config(None, None, built_in, || panic!("config must not be read"));
         assert_eq!(id, Some(123));
         assert_eq!(hash.as_deref(), Some(built_hash.as_str()));
-        let (id, hash) =
+        let (id, hash, _) =
             resolve_api_config(Some("42".into()), Some(env_hash.clone()), built_in, config);
         assert_eq!(id, Some(42));
         assert_eq!(hash.as_deref(), Some(env_hash.as_str()));
-        let (id, hash) = resolve_api_config(Some("42".into()), None, built_in, config);
+        let (id, hash, _) = resolve_api_config(Some("42".into()), None, built_in, config);
         assert_eq!(id, Some(123));
         assert_eq!(hash.as_deref(), Some(built_hash.as_str()));
-        let (id, hash) = resolve_api_config(None, None, built_in, config);
+        let (id, hash, _) = resolve_api_config(None, None, built_in, config);
         assert_eq!(id, Some(123));
         assert_eq!(hash.as_deref(), Some(built_hash.as_str()));
-        let (id, hash) = resolve_api_config(None, None, (None, None), config);
+        let (id, hash, _) = resolve_api_config(None, None, (None, None), config);
         assert_eq!(id, Some(9));
         assert_eq!(hash.as_deref(), Some(file_hash.as_str()));
-        let (id, hash) =
+        let (id, hash, _) =
             resolve_api_config(None, None, (None, None), || Some("api_id=9\n".to_string()));
         assert_eq!((id, hash), (None, None));
-        let (id, hash) = resolve_api_config(
+        let (id, hash, _) = resolve_api_config(
             Some("42".into()),
             Some("not-a-real-hash".into()),
             (Some(""), Some("  ")),
             || None,
         );
         assert_eq!((id, hash), (None, None));
-        let (id, hash) = resolve_api_config(
+        let (id, hash, _) = resolve_api_config(
             Some(" 42 ".into()),
             Some(format!(" {env_hash} ")),
             (None, None),

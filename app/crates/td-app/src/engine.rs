@@ -9597,7 +9597,10 @@ impl<T: ChannelTransport> Engine<T> {
         let mut step = self.prepare_cache_download(id, now)?;
         for _ in 0..2 {
             match step {
-                CacheDownloadStep::Ready(path) => return Ok(path),
+                CacheDownloadStep::Ready(path) => {
+                    self.release_cache_file(&path);
+                    return Ok(path);
+                }
                 CacheDownloadStep::Work(work) => {
                     let (work, outcome) = work.execute();
                     step = self.finish_cache_download(work, outcome, now)?;
@@ -9605,7 +9608,10 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         match step {
-            CacheDownloadStep::Ready(path) => Ok(path),
+            CacheDownloadStep::Ready(path) => {
+                self.release_cache_file(&path);
+                Ok(path)
+            }
             CacheDownloadStep::Work(_) => Err(state_err("The cache download has not finished")),
         }
     }
@@ -9654,6 +9660,7 @@ impl<T: ChannelTransport> Engine<T> {
                             self.last_cache_prune_unix = now;
                             let _ = self.prune_cache_except(Some(&path));
                         }
+                        self.pin_cache_file(&path);
                         return Ok(CacheDownloadStep::Ready(path));
                     }
                 }
@@ -9777,6 +9784,7 @@ impl<T: ChannelTransport> Engine<T> {
                 }
                 self.last_cache_prune_unix = now;
                 let _ = self.prune_cache_except(Some(&path));
+                self.pin_cache_file(&path);
                 Ok(CacheDownloadStep::Ready(path))
             }
             CacheDownloadOutcome::Downloaded(result) => {
@@ -9816,6 +9824,7 @@ impl<T: ChannelTransport> Engine<T> {
                     bytes: written,
                     success: true,
                 });
+                self.pin_cache_file(&path);
                 Ok(CacheDownloadStep::Ready(path))
             }
         }
@@ -9870,8 +9879,7 @@ impl<T: ChannelTransport> Engine<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(path);
-        let limit = self.settings.cache_limit_mb.saturating_mul(1024 * 1024);
-        if pending || std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        if pending {
             let _ = std::fs::remove_file(path);
             self.verified_cache
                 .lock()
@@ -14075,10 +14083,10 @@ mod tests {
         );
         engine.release_cache_file(&path);
         assert!(
-            !path.exists(),
-            "A large cache file will be deleted on release"
+            path.exists(),
+            "An over-limit cache file must be kept so it is not downloaded again on every read"
         );
-        let path = engine.download_to_cache(file_id, 200).unwrap();
+        assert_eq!(engine.download_to_cache(file_id, 200).unwrap(), path);
         engine.clear_cache().unwrap();
         assert!(!path.exists());
         assert!(dir.join("keep-me.txt").exists());
