@@ -148,7 +148,20 @@ pub const DRIVE_ICONS_KEY: &str = r"HKCU\Software\Classes\Applications\Explorer.
 const OLD_DRIVE_ICONS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons";
 
-pub const DRIVE_ICON_FILE: &str = "TeleStash.ico";
+/// The Explorer drive icon: a disk with the Tele Stash logo
+/// small in the corner, like the Windows logo on the C: drive.
+/// Separate from TeleStash.ico, the full logo the app,
+/// shortcuts and uninstaller use.
+pub const DRIVE_ICON_FILE: &str = "TeleStashDrive.ico";
+
+/// Older builds pointed the drive icon at the full logo.
+/// Entries naming it are still ours to clean up or replace.
+const OLD_DRIVE_ICON_FILE: &str = "TeleStash.ico";
+
+fn icon_path_is_ours(expanded: &str) -> bool {
+    expanded.contains(&format!("\\{DRIVE_ICON_FILE}"))
+        || expanded.contains(&format!("\\{OLD_DRIVE_ICON_FILE}"))
+}
 
 pub fn drive_icon_key(letter: char) -> String {
     format!("{DRIVE_ICONS_KEY}\\{}", letter.to_ascii_uppercase())
@@ -267,7 +280,7 @@ fn clear_drive_icon_at(key: &str) -> bool {
     let current_label = reg_value_typed(&format!("{key}\\DefaultLabel"), None);
     let icon_ours = current_icon
         .as_ref()
-        .is_some_and(|v| v.expanded().contains(&format!("\\{DRIVE_ICON_FILE}")));
+        .is_some_and(|v| icon_path_is_ours(&v.expanded()));
     let label_ours = current_label
         .as_ref()
         .is_some_and(|v| v.expanded() == "Tele Stash");
@@ -324,10 +337,13 @@ fn cleanup_orphan_old_drive_icon(letter: char) -> bool {
 impl DriveIconControl for SystemDriveIconControl {
     fn set_drive_icon(&mut self, letter: char) -> Result<(), String> {
         let letter = valid_letter(letter)?;
-        let icon = std::env::current_exe()
+        let installed = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join(DRIVE_ICON_FILE)))
             .ok_or("App folder not found")?;
+        // Prefer the composite built from Windows' own disk
+        // icon; the installed .ico is the fallback.
+        let icon = composite_drive_icon_path().unwrap_or(installed);
         if !icon.exists() {
             return Err(format!("{} not found", icon.display()));
         }
@@ -364,7 +380,7 @@ impl DriveIconControl for SystemDriveIconControl {
             if let Some(existing) = reg_value_typed(&format!("{key}\\{sub}"), None) {
                 let expanded = existing.expanded();
                 let is_ours = if sub == "DefaultIcon" {
-                    expanded.contains(ours)
+                    icon_path_is_ours(&expanded)
                 } else {
                     expanded == ours
                 };
@@ -1076,6 +1092,258 @@ fn remove_tree_no_follow(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_dir(path)
 }
 
+/// Build the drive icon from Windows' own disk icon
+/// (imageres.dll, resource 35, the plain local-disk icon)
+/// with the Tele Stash logo small at the top-left, above the disk,
+/// the way the C: drive carries the Windows logo. The disk
+/// stays exactly the one Windows shows; nothing of
+/// Microsoft's is shipped in the installer. Returns None on
+/// any failure, and the caller falls back to the installed
+/// TeleStashDrive.ico.
+#[cfg(windows)]
+fn composite_drive_icon_path() -> Option<std::path::PathBuf> {
+    let logo_ico = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join(OLD_DRIVE_ICON_FILE);
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    if !local.is_absolute() {
+        return None;
+    }
+    let dir = local.join("TeleStash");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut entries = Vec::new();
+    for size in [256, 128, 64, 48, 32, 24, 16] {
+        let bgra = render_composite_bgra(size, &logo_ico)?;
+        if bgra.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
+            return None;
+        }
+        entries.push((size, bgra));
+    }
+    let path = dir.join(DRIVE_ICON_FILE);
+    std::fs::write(&path, ico_bytes(&entries)).ok()?;
+    Some(path)
+}
+
+#[cfg(not(windows))]
+fn composite_drive_icon_path() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Recover BGRA pixels with real alpha from the same drawing
+/// made on black and on white backgrounds: where the drawing
+/// is transparent the two differ by 255, where opaque they
+/// agree. DrawIconEx onto a DIB section does not preserve
+/// alpha by itself, so this is how the corners stay clear.
+#[cfg(any(windows, test))]
+fn recover_alpha(black: &[u8], white: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; black.len()];
+    for i in (0..black.len()).step_by(4) {
+        let diff = (0..3)
+            .map(|c| white[i + c].saturating_sub(black[i + c]) as u32)
+            .sum::<u32>()
+            / 3;
+        let alpha = 255u32.saturating_sub(diff);
+        if alpha == 0 {
+            continue;
+        }
+        for c in 0..3 {
+            out[i + c] = ((black[i + c] as u32 * 255) / alpha).min(255) as u8;
+        }
+        out[i + 3] = alpha as u8;
+    }
+    out
+}
+
+/// Pack square BGRA images into an .ico with BMP entries.
+#[cfg(any(windows, test))]
+fn ico_bytes(entries: &[(i32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // icon
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * entries.len();
+    let mut bodies = Vec::new();
+    for (size, bgra) in entries {
+        let size = *size as usize;
+        let mask_row = size.div_ceil(32) * 4;
+        let body_len = 40 + size * size * 4 + mask_row * size;
+        out.push(if size >= 256 { 0 } else { size as u8 });
+        out.push(if size >= 256 { 0 } else { size as u8 });
+        out.push(0); // palette
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits
+        out.extend_from_slice(&(body_len as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += body_len;
+
+        let mut body = Vec::with_capacity(body_len);
+        body.extend_from_slice(&40u32.to_le_bytes());
+        body.extend_from_slice(&(size as i32).to_le_bytes());
+        body.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&32u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 24]); // compression..important colours
+        for y in (0..size).rev() {
+            body.extend_from_slice(&bgra[y * size * 4..(y + 1) * size * 4]);
+        }
+        for y in (0..size).rev() {
+            let mut row = vec![0u8; mask_row];
+            for x in 0..size {
+                if bgra[(y * size + x) * 4 + 3] == 0 {
+                    row[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            body.extend_from_slice(&row);
+        }
+        bodies.push(body);
+    }
+    for body in bodies {
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn render_composite_bgra(size: i32, logo_ico: &std::path::Path) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, DrawIconEx, PrivateExtractIconsW, DI_NORMAL, HICON,
+    };
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.to_string_lossy().encode_utf16().chain([0]).collect()
+    }
+    unsafe fn extract(path: &std::path::Path, index: i32, size: i32) -> Option<HICON> {
+        let mut icon: HICON = std::ptr::null_mut();
+        let got = PrivateExtractIconsW(
+            wide(path).as_ptr(),
+            index,
+            size,
+            size,
+            &mut icon,
+            std::ptr::null_mut(),
+            1,
+            0,
+        );
+        (got == 1 && !icon.is_null()).then_some(icon)
+    }
+
+    let badge = (size * 36 / 100).max(6);
+    // Resource 35 in imageres.dll is the plain local-disk
+    // icon; a negative index names the resource id.
+    // Windows 11 keeps the pictures in SystemResources as a
+    // .mun file; System32 usually redirects, but try the
+    // .mun directly if the first extract comes back empty.
+    let disk = unsafe {
+        match extract(&system32_exe("imageres.dll"), -35, size) {
+            Some(icon) => icon,
+            None => extract(
+                &system32_exe("..\\SystemResources\\imageres.dll.mun"),
+                -35,
+                size,
+            )?,
+        }
+    };
+    let logo = unsafe { extract(logo_ico, 0, badge) };
+    let logo = match logo {
+        Some(logo) => logo,
+        None => {
+            unsafe { DestroyIcon(disk) };
+            return None;
+        }
+    };
+
+    let draw = |bg: u8| -> Option<Vec<u8>> {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bitmap);
+            if old.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            let len = (size * size * 4) as usize;
+            std::ptr::write_bytes(bits as *mut u8, bg, len);
+            let drew_disk = DrawIconEx(
+                dc,
+                0,
+                0,
+                disk,
+                size,
+                size,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            );
+            // Top-left, above the disk with a slight overlap,
+            // where the Windows logo sits on the C: drive.
+            let drew_logo = DrawIconEx(
+                dc,
+                size * 6 / 100,
+                size * 4 / 100,
+                logo,
+                badge,
+                badge,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            );
+            if drew_disk == 0 || drew_logo == 0 {
+                SelectObject(dc, old);
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            Some(pixels)
+        }
+    };
+
+    let result = match (draw(0), draw(255)) {
+        (Some(black), Some(white)) => Some(recover_alpha(&black, &white)),
+        _ => None,
+    };
+    unsafe {
+        DestroyIcon(disk);
+        DestroyIcon(logo);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,6 +1498,50 @@ mod tests {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\T"
         );
         assert_eq!(drive_icon_key('t'), drive_icon_key('T'));
+    }
+
+    #[test]
+    fn recover_alpha_restores_transparency_and_colour() {
+        // Opaque red pixel: same on black and white.
+        // Transparent pixel: black on black, white on white.
+        // Half-transparent black: 0 on black, 128 on white.
+        let black = [0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let white = [0, 0, 255, 0, 255, 255, 255, 0, 128, 128, 128, 0];
+        let out = recover_alpha(&black, &white);
+        assert_eq!(&out[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 0]);
+        assert_eq!(out[11], 127);
+    }
+
+    #[test]
+    fn ico_bytes_packs_bmp_entries_with_mask() {
+        let mut bgra = vec![0u8; 16 * 16 * 4];
+        bgra[3] = 255; // top-left opaque
+        let ico = ico_bytes(&[(16, bgra), (256, vec![0u8; 256 * 256 * 4])]);
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 2, 0]);
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[6 + 16], 0); // 256 wraps to 0
+        let body_len = u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize;
+        assert_eq!(body_len, 40 + 16 * 16 * 4 + 4 * 16);
+        let offset = u32::from_le_bytes(ico[18..22].try_into().unwrap()) as usize;
+        assert_eq!(offset, 6 + 32);
+        // Last mask row (bottom-up last = top row) marks the
+        // transparent pixels, not the opaque top-left one.
+        let mask = &ico[offset + 40 + 16 * 16 * 4 + 4 * 15..offset + body_len];
+        assert_eq!(mask[0], 0b0111_1111);
+    }
+
+    #[test]
+    fn drive_icon_path_recognizes_new_and_old_icon_files() {
+        assert!(icon_path_is_ours(
+            r"C:\Program Files\Tele Stash\TeleStashDrive.ico"
+        ));
+        // Older builds used the full logo as the drive icon.
+        assert!(icon_path_is_ours(
+            r"C:\Program Files\Tele Stash\TeleStash.ico"
+        ));
+        assert!(!icon_path_is_ours(r"C:\Windows\System32\imageres.dll,-30"));
+        assert!(!icon_path_is_ours(r"C:\Icons\MyTeleStashDrive.ico"));
     }
 
     #[test]
