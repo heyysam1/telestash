@@ -1777,6 +1777,8 @@ component SetupLoginPage inherits VerticalLayout {
     in property <string> button-label: "Continue";
     in property <string> hint: "We will send a code to Telegram.";
     in property <bool> secret: false;
+    in property <bool> show-login-actions: false;
+    callback action(string);
     in property <string> status-text: "";
     in-out property <string> input-text;
     callback navigate(string);
@@ -1807,6 +1809,14 @@ component SetupLoginPage inherits VerticalLayout {
             PrimaryButton {
                 label: root.button-label;
                 clicked => { root.submit("setup", root.input-text); }
+            }
+            if root.show-login-actions: SecondaryButton {
+                label: "Resend code";
+                clicked => { root.action("resend-code"); }
+            }
+            if root.show-login-actions: SecondaryButton {
+                label: "Use a different number";
+                clicked => { root.action("back-to-phone"); }
             }
         }
     }
@@ -2040,6 +2050,7 @@ export component MainWindow inherits Window {
     in property <string> setup-button: "Continue";
     in property <string> setup-hint: "We will send a code to Telegram.";
     in property <bool> setup-secret: false;
+    in property <bool> setup-login-actions: false;
     in property <string> drive-letter-text: "T:";
     in property <bool> autostart: true;
     in property <string> cache-text: "512 MB";
@@ -2234,6 +2245,8 @@ export component MainWindow inherits Window {
         hint: root.setup-hint;
         status-text: root.status-text;
         secret: root.setup-secret;
+        show-login-actions: root.setup-login-actions;
+        action(a) => { root.action(a); }
         input-text <=> root.setup-input;
         navigate(p) => { root.page = p; }
         submit(kind, value) => { root.submit(kind, value); }

@@ -1598,6 +1598,7 @@ impl DriveIndex {
         records.sort_by(journal_order);
         let mut report = ReplayReport::default();
         let mut seen_in_batch: BTreeMap<(DeviceId, u64), usize> = BTreeMap::new();
+        let mut pending: Vec<&JournalEnvelope> = Vec::new();
         for (position, env) in records.iter().enumerate() {
             let identity = (env.device_id, env.sequence);
             match seen_in_batch.get(&identity) {
@@ -1615,13 +1616,31 @@ impl DriveIndex {
                     seen_in_batch.insert(identity, position);
                 }
             }
-            match self.apply_journal_outcome(env) {
-                ApplyOutcome::Applied => report.applied += 1,
-                ApplyOutcome::AppliedWithGap(c) => {
-                    report.applied += 1;
-                    report.gaps.push(c);
+            pending.push(env);
+        }
+        // A record can sort before its prerequisite (same-device
+        // clock step backwards, v1 lamport 0). Retry rejected
+        // records while a pass still applies something, so one
+        // replay converges instead of dropping the update.
+        loop {
+            let mut deferred: Vec<(&JournalEnvelope, Conflict)> = Vec::new();
+            let mut progressed = false;
+            for env in pending {
+                match self.apply_journal_outcome(env) {
+                    ApplyOutcome::Applied => {
+                        report.applied += 1;
+                        progressed = true;
+                    }
+                    ApplyOutcome::AppliedWithGap(c) => {
+                        report.applied += 1;
+                        progressed = true;
+                        report.gaps.push(c);
+                    }
+                    ApplyOutcome::Rejected(c) => deferred.push((env, c)),
                 }
-                ApplyOutcome::Rejected(c) => {
+            }
+            if !progressed || deferred.is_empty() {
+                for (env, c) in deferred {
                     if let Some((expected, got)) = c.also_gap {
                         report.gaps.push(Conflict {
                             sequence: env.sequence,
@@ -1632,7 +1651,9 @@ impl DriveIndex {
                     }
                     report.conflicts.push(c);
                 }
+                break;
             }
+            pending = deferred.into_iter().map(|(env, _)| env).collect();
         }
         report
     }
@@ -3292,6 +3313,39 @@ mod tests {
         make_snapshot(&DriveIndex::new(), [8u8; 16], dmk, 1, [0u8; 32], 0, b"")
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn journal_replay_retries_record_sorted_before_its_create() {
+        // v1 batch: lamport 0 for both, clock stepped backwards,
+        // so the update sorts before the create in one pass.
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let mut updated = file.clone();
+        updated.revision = 2;
+        updated.name = "b.jpg".to_string();
+        let mut create = envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(file.clone()),
+            },
+        );
+        create.lamport = 0;
+        create.timestamp_unix = 200;
+        let mut update = envelope(
+            2,
+            JournalRecord::FileUpdated {
+                entry: Box::new(updated),
+                base_revision: 1,
+            },
+        );
+        update.lamport = 0;
+        update.timestamp_unix = 100;
+        let report = index.replay_journal(vec![create, update]);
+        assert_eq!(report.applied, 2);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(index.files[&file.id].revision, 2);
+        assert_eq!(index.files[&file.id].name, "b.jpg");
     }
 
     #[test]

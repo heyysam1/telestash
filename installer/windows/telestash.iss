@@ -58,6 +58,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 DisableDirPage=yes
+UsePreviousAppDir=no
 ; Service runs as LocalSystem: install folder must not be
 ; user-writable, so the folder page is fixed to Program Files.
 DisableReadyPage=no
@@ -779,7 +780,7 @@ begin
         Channel data in Telegram is never touched. }
       if MsgBox('Delete your local Tele Stash cache?' + #13#10 +
                 'Your files in Telegram are not touched.',
-                mbConfirmation, MB_YESNO) = IDYES then
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         if not DeleteAsOriginalUser('--uninstall-delete-cache') then
           MsgBox('The local cache could not be fully deleted. ' +
             'It stays in your .telegram-drive folder.',
@@ -787,7 +788,7 @@ begin
       if MsgBox('Also delete your local sign-in, settings and unfinished uploads?' + #13#10 +
                 'You will need your passphrase or a recovery code ' +
                 'to open the drive again. Files in Telegram are not touched.',
-                mbConfirmation, MB_YESNO) = IDYES then
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         if not DeleteAsOriginalUser('--uninstall-delete-state') then
           MsgBox('Local sign-in and settings could not be fully deleted. ' +
             'They stay in your .telegram-drive folder.',
