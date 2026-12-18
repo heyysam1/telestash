@@ -102,6 +102,7 @@ english.FinishedLabel=Open Tele Stash to sign in and set up your drive.
 Source: "..\..\app\target\release\td-app.exe"; DestDir: "{app}"; DestName: "TeleStash.exe"; Flags: ignoreversion
 Source: "..\..\app\target\release\td-service.exe"; DestDir: "{app}"; DestName: "TeleStashService.exe"; Flags: ignoreversion
 Source: "..\..\assets\logo.ico"; DestDir: "{app}"; DestName: "TeleStash.ico"; Flags: ignoreversion
+Source: "..\..\assets\drive.ico"; DestDir: "{app}"; DestName: "TeleStashDrive.ico"; Flags: ignoreversion
 Source: "winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
