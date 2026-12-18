@@ -20,7 +20,7 @@ fn parse_drive_letter(text: &str) -> Option<String> {
 /// the app and the installer ("0"/"1"/"true"/"false",
 /// case-insensitive), so a hand-edited "FALSE" is off here
 /// too. Missing or unrecognized keeps the historical default
-/// of enabled; the installer repairs such values to "0" on
+/// of enabled; the installer repairs such values to "1" on
 /// install, and the app treats them as unknown.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_drive_enabled(value: Option<&str>) -> bool {
