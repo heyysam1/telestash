@@ -890,7 +890,14 @@ impl TelegramAdapter {
                 let hint = token.hint().map(str::to_string);
                 Ok(LoginState::NeedsPassword { token, hint })
             }
-            Err(SignInError::InvalidCode) => Err(TelegramError::SignIn("Wrong code".into())),
+            // grammers folds PHONE_CODE_INVALID, _EXPIRED and
+            // _EMPTY into InvalidCode, so the message must
+            // cover expiry too: "Wrong code" alone sends the
+            // user retyping an expired code forever instead
+            // of resending a fresh one.
+            Err(SignInError::InvalidCode) => Err(TelegramError::SignIn(
+                "Wrong or expired code; check it, or resend a new code".into(),
+            )),
             Err(SignInError::SignUpRequired) => Err(TelegramError::SignIn(
                 "There is no Telegram account for this number; create an account first".into(),
             )),

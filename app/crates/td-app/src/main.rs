@@ -1044,6 +1044,16 @@ fn action_requires_unlock(action: &str) -> bool {
         || action.starts_with("version-")
 }
 
+/// A setup submit is dispatched by the step it was typed
+/// into, captured at click time. If the engine has moved to
+/// another step by the time the worker runs (or reports
+/// back), the typed value is stale for the new step: a phone
+/// number must never be submitted as a code or password,
+/// and a late response must not speak for the new step.
+fn setup_submit_stale(submitted: &SetupState, current: &SetupState) -> bool {
+    submitted != current
+}
+
 fn submit_requires_unlock(kind: &str) -> bool {
     matches!(
         kind,
@@ -2306,6 +2316,101 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             );
             return;
         }
+        if action.as_str() == "resend-code" {
+            // Resending is a network round trip like the setup
+            // submit, so it runs on a worker under the same
+            // gate: running it here froze the window for the
+            // whole request, and clicks queued during the
+            // freeze then acted on the new state afterwards.
+            // The gate drops those stale clicks instead, and
+            // the completion only reports while the code step
+            // it was asked from is still current.
+            if submit_running_action.swap(true, Ordering::SeqCst) {
+                window.set_status_text("Still working...".into());
+                return;
+            }
+            if let Some(engine) = try_lock_engine(eng.as_ref()) {
+                refresh(&window, &engine, "Sending a new code...");
+            } else {
+                window.set_status_text("Sending a new code...".into());
+            }
+            let eng2 = eng.clone();
+            let dir3 = dir2.clone();
+            let weak2 = window.as_weak();
+            let gate = submit_running_action.clone();
+            let lock_requested2 = lock_requested_action.clone();
+            let mount_backend2 = mount_backend_action.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut engine = lock_engine(eng2.as_ref());
+                    let result = if setup_submit_stale(
+                        &SetupState::NeedsCode,
+                        &engine.state,
+                    ) {
+                        Err(EngineError::State(
+                            "The sign-in step changed; start again".into(),
+                        ))
+                    } else {
+                        engine.resend_login_code().map(|_| ())
+                    };
+                    if let Err(e) = &result {
+                        td_app::diag::log_event(
+                            &dir3,
+                            now_unix(),
+                            "submit-error",
+                            &format!("resend-code: {e}"),
+                        );
+                    }
+                    let _ = engine.save_local_state(&dir3);
+                    result.map_err(|e| e.to_string())
+                }));
+                let result = outcome.unwrap_or_else(|_| {
+                    Err(
+                        "That step stopped partway through. Check the state and try again"
+                            .to_string(),
+                    )
+                });
+                let gate2 = gate.clone();
+                let invoked = slint::invoke_from_event_loop(move || {
+                    gate2.store(false, Ordering::SeqCst);
+                    if let Some(window) = weak2.upgrade() {
+                        let lock_applied = lock_requested2.swap(false, Ordering::SeqCst)
+                            && apply_requested_lock(&eng2, &dir3, &mount_backend2);
+                        let engine = lock_engine(eng2.as_ref());
+                        // A response for a step the user has
+                        // already left must not claim a code was
+                        // sent to the number now on screen.
+                        let status = if setup_submit_stale(
+                            &SetupState::NeedsCode,
+                            &engine.state,
+                        ) {
+                            String::new()
+                        } else {
+                            match &result {
+                                Ok(()) => "A new code was sent to Telegram".to_string(),
+                                Err(e) => e.clone(),
+                            }
+                        };
+                        // Resending can itself move the step
+                        // (an already-authorized session goes
+                        // straight to channel choice); without
+                        // moving the page the user is stranded
+                        // on a login page with no actions.
+                        if setup_submit_stale(&SetupState::NeedsCode, &engine.state) {
+                            window.set_page(page_for_state(&engine.state).into());
+                        }
+                        if lock_applied {
+                            window.set_page("lock".into());
+                        }
+                        refresh(&window, &engine, &status);
+                    }
+                });
+                if invoked.is_err() {
+                    gate.store(false, Ordering::SeqCst);
+                }
+            });
+            return;
+        }
         if matches!(action.as_str(), "lock" | "log-out" | "switch-account") {
             if let Err(message) = flush_staged_before_lock(&dir2, &mount_backend_action) {
                 let engine = lock_engine(eng.as_ref());
@@ -2318,10 +2423,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let mut status = String::new();
         let result: std::result::Result<(), EngineError> = (|| {
             match action.as_str() {
-                "resend-code" => {
-                    engine.resend_login_code()?;
-                    status = "A new code was sent to Telegram".into();
-                }
                 "back-to-phone" => {
                     engine.back_to_phone_login();
                     window.set_setup_input("".into());
@@ -2598,7 +2699,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // are actions, so nothing queues on the engine lock
         // and then acts on the new state with stale input.
         if kind.as_str() == "setup" {
-            let (busy_label, was_password_step) = {
+            let (busy_label, was_password_step, submitted_state) = {
                 let Some(engine) = try_lock_engine(eng.as_ref()) else {
                     window.set_status_text("Still working...".into());
                     return;
@@ -2611,7 +2712,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     SetupState::NeedsPassphrase { existing: false } => "Creating your drive...",
                     _ => "",
                 };
-                (label, engine.state == SetupState::NeedsPassword)
+                (
+                    label,
+                    engine.state == SetupState::NeedsPassword,
+                    engine.state.clone(),
+                )
             };
             if !busy_label.is_empty() {
                 if submit_running_submit.swap(true, Ordering::SeqCst) {
@@ -2636,7 +2741,12 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut engine = lock_engine(eng3.as_ref());
                         let result: std::result::Result<(), EngineError> =
-                            match engine.state.clone() {
+                            if setup_submit_stale(&submitted_state, &engine.state) {
+                                Err(EngineError::State(
+                                    "The sign-in step changed; start again".into(),
+                                ))
+                            } else {
+                                match submitted_state.clone() {
                                 SetupState::NeedsLogin => {
                                     if value.trim().is_empty() {
                                         Err(EngineError::State(
@@ -2659,6 +2769,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                                     engine.set_passphrase(value.as_str()).map(|_| ())
                                 }
                                 _ => Ok(()),
+                                }
                             };
                         if let Err(e) = &result {
                             td_app::diag::log_event(
@@ -3305,9 +3416,9 @@ mod tests {
     use super::{
         action_requires_unlock, cleanup_failure, clear_channel_sync_error, clear_plaintext,
         compose_status, flush_force_gate, last_sync_text, lock_recover, note_channel_sync_error,
-        resolve_api_config, save_recovery_codes_to, startup_final_status, submit_requires_unlock,
-        tray_settings_page, AppTransport, ChannelTransport, Engine, SetupState,
-        SyncRunningPanicGuard, UploadWorkerGate,
+        resolve_api_config, save_recovery_codes_to, setup_submit_stale, startup_final_status,
+        submit_requires_unlock, tray_settings_page, AppTransport, ChannelTransport, Engine,
+        SetupState, SyncRunningPanicGuard, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
 
@@ -3449,6 +3560,25 @@ mod tests {
         assert!(submit_requires_unlock("change-passphrase"));
         assert!(!submit_requires_unlock("unlock"));
         assert!(!submit_requires_unlock("setup"));
+    }
+
+    #[test]
+    fn stale_setup_submit_is_not_dispatched_to_new_step() {
+        // Typed as a phone number, by the time the worker
+        // runs the engine is at the code step: stale, so the
+        // number is never submitted as a code.
+        assert!(setup_submit_stale(
+            &SetupState::NeedsLogin,
+            &SetupState::NeedsCode
+        ));
+        assert!(setup_submit_stale(
+            &SetupState::NeedsCode,
+            &SetupState::NeedsLogin
+        ));
+        assert!(!setup_submit_stale(
+            &SetupState::NeedsCode,
+            &SetupState::NeedsCode
+        ));
     }
 
     #[test]
