@@ -940,6 +940,51 @@ impl DriveIndex {
         })
     }
 
+    fn unique_restored_name(
+        &self,
+        folder: &FolderId,
+        base: &str,
+        exclude_file: Option<&FileId>,
+        exclude_folder: Option<&FolderId>,
+    ) -> String {
+        if !self.name_taken(folder, base, exclude_file, exclude_folder) {
+            return base.to_string();
+        }
+        for attempt in 1..=1000 {
+            let suffix = if attempt == 1 {
+                " (restored)".to_string()
+            } else {
+                format!(" (restored {attempt})")
+            };
+            let (stem, ext) = match base.rfind('.') {
+                Some(dot) if dot > 0 => (&base[..dot], &base[dot..]),
+                _ => (base, ""),
+            };
+            let mut stem = stem.to_string();
+            while stem.encode_utf16().count()
+                + suffix.encode_utf16().count()
+                + ext.encode_utf16().count()
+                > 255
+                && !stem.is_empty()
+            {
+                stem.pop();
+            }
+            let candidate = format!("{stem}{suffix}{ext}");
+            if validate_name(&candidate).is_ok()
+                && !self.name_taken(folder, &candidate, exclude_file, exclude_folder)
+            {
+                return candidate;
+            }
+        }
+        for attempt in 1.. {
+            let candidate = format!("restored-{attempt}");
+            if !self.name_taken(folder, &candidate, exclude_file, exclude_folder) {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
     fn recovered_folder_name(&self, id: &FolderId) -> String {
         let base = format!("Recovered folder {}", short_hex(id));
         if !self.name_taken(&ROOT_FOLDER_ID, &base, None, None) {
@@ -1129,10 +1174,14 @@ impl DriveIndex {
                     .get(id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFolder))?
                     .parent;
-                if let Some(parent) = parent {
-                    if self.name_taken(&parent, name, None, Some(id)) {
-                        return Err(conflict(ConflictKind::InvalidRecord));
-                    }
+                let Some(parent) = parent else {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                };
+                if self.is_descendant(&parent, id) {
+                    return Err(conflict(ConflictKind::InvalidMove));
+                }
+                if self.name_taken(&parent, name, None, Some(id)) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let folder = self
                     .folders
@@ -1268,10 +1317,9 @@ impl DriveIndex {
                         }
                         Some(_) => {}
                     }
-                    if self.name_taken(&parent, &name, None, Some(id)) {
-                        return Err(conflict(ConflictKind::InvalidRecord));
-                    }
                 }
+                let restored_name =
+                    parent.map(|parent| self.unique_restored_name(&parent, &name, None, Some(id)));
                 let folder = self
                     .folders
                     .get_mut(id)
@@ -1281,6 +1329,9 @@ impl DriveIndex {
                         expected: *base_revision,
                         got: folder.revision,
                     }));
+                }
+                if let Some(restored_name) = restored_name {
+                    folder.name = restored_name;
                 }
                 folder.trashed = false;
                 folder.trashed_unix = None;
@@ -1489,9 +1540,7 @@ impl DriveIndex {
                     }
                     Some(_) => {}
                 }
-                if self.name_taken(&folder, &name, Some(id), None) {
-                    return Err(conflict(ConflictKind::InvalidRecord));
-                }
+                let restored_name = self.unique_restored_name(&folder, &name, Some(id), None);
                 let file = self
                     .files
                     .get_mut(id)
@@ -1502,6 +1551,7 @@ impl DriveIndex {
                         got: file.revision,
                     }));
                 }
+                file.name = restored_name;
                 file.trashed = false;
                 file.trashed_unix = None;
                 file.revision = file.revision.saturating_add(1);
@@ -4063,13 +4113,11 @@ mod tests {
                 base_revision: 2,
             },
         );
-        assert_eq!(
-            index.apply_journal(&env).unwrap_err().kind,
-            ConflictKind::InvalidRecord
-        );
-        assert!(index.files[&old.id].trashed);
+        index.apply_journal(&env).unwrap();
+        assert!(!index.files[&old.id].trashed);
+        assert_eq!(index.files[&old.id].name, "note (restored).txt");
         let env = envelope(
-            6,
+            7,
             JournalRecord::FileMoved {
                 id: [3; 16],
                 folder: folder.id,
@@ -4078,7 +4126,7 @@ mod tests {
         );
         assert!(index.apply_journal(&env).is_err());
         let env = envelope(
-            6,
+            7,
             JournalRecord::FilePurged {
                 id: [3; 16],
                 base_revision: 1,
@@ -4090,7 +4138,7 @@ mod tests {
         );
         assert!(index.files.contains_key(&[3; 16]));
         let env = envelope(
-            6,
+            7,
             JournalRecord::FileTrashed {
                 id: old.id,
                 at_unix: 1_700_000_000,
@@ -4098,7 +4146,7 @@ mod tests {
             },
         );
         assert!(index.apply_journal(&env).is_err());
-        assert_eq!(index.files[&old.id].trashed_unix, Some(1_700_000_000));
+        assert_eq!(index.files[&old.id].trashed_unix, None);
     }
 
     #[test]

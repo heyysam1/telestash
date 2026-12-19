@@ -156,7 +156,8 @@ impl VersionStore {
             let mut keep: Vec<bool> = vec![false; total];
             for (i, version) in list.iter().enumerate() {
                 let rank_from_newest = total - 1 - i;
-                keep[i] = version.superseded_unix >= cutoff || rank_from_newest < keep_at_least;
+                keep[i] = version.superseded_unix <= now_unix.saturating_add(300)
+                    && (version.superseded_unix >= cutoff || rank_from_newest < keep_at_least);
             }
             let before = list.len();
             let mut index = 0;
@@ -234,7 +235,53 @@ pub fn conflict_copy_name(name: &str, device_name: &str) -> String {
     while stem.encode_utf16().count() + suffix.encode_utf16().count() > 255 && !stem.is_empty() {
         stem.pop();
     }
-    format!("{stem}{suffix}")
+    let candidate = format!("{stem}{suffix}");
+    if candidate.encode_utf16().count() > 255 || stem.is_empty() {
+        let mut fallback = format!("conflict copy (from {device})");
+        while fallback.encode_utf16().count() > 255 {
+            fallback.pop();
+        }
+        return fallback;
+    }
+    candidate
+}
+
+pub fn unique_conflict_copy_name(
+    index: &DriveIndex,
+    folder: &FolderId,
+    name: &str,
+    device_name: &str,
+) -> String {
+    let base = conflict_copy_name(name, device_name);
+    let taken = |candidate: &str| {
+        index.files.values().any(|f| {
+            !f.trashed && &f.folder == folder && crate::index::names_collide(&f.name, candidate)
+        }) || index.folders.values().any(|f| {
+            !f.trashed
+                && f.parent.as_ref() == Some(folder)
+                && crate::index::names_collide(&f.name, candidate)
+        })
+    };
+    if !taken(&base) {
+        return base;
+    }
+    let (stem, ext) = match base.rfind('.') {
+        Some(dot) if dot > 0 => (&base[..dot], &base[dot..]),
+        _ => (&base[..], ""),
+    };
+    for attempt in 2.. {
+        let suffix = format!(" ({attempt}){ext}");
+        let mut stem = stem.to_string();
+        while stem.encode_utf16().count() + suffix.encode_utf16().count() > 255 && !stem.is_empty()
+        {
+            stem.pop();
+        }
+        let candidate = format!("{stem}{suffix}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -365,6 +412,14 @@ mod tests {
         assert_eq!(
             conflict_copy_name(".hidden", "Phone"),
             ".hidden (from Phone)"
+        );
+        let mut index = DriveIndex::new();
+        index
+            .files
+            .insert([1; 16], entry(1, "report (from Phone).docx", 1, 7));
+        assert_eq!(
+            unique_conflict_copy_name(&index, &ROOT_FOLDER_ID, "report.docx", "Phone"),
+            "report (from Phone) (2).docx"
         );
     }
 }
