@@ -759,6 +759,9 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         if is_mac_junk(name) {
             return Err(VfsError::ReadOnly);
         }
+        if self.lookup_ino_counted(parent, name, false).is_ok() {
+            return Err(VfsError::AlreadyExists);
+        }
         let path = join_path(&self.path_of(parent)?, name);
         if self.is_tracked_detached(&path) {
             return Err(VfsError::AlreadyExists);
@@ -798,6 +801,9 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 }
                 if flags & libc::O_EXCL != 0 {
                     return Err(VfsError::AlreadyExists);
+                }
+                if flags & libc::O_NOFOLLOW != 0 {
+                    return Err(VfsError::Io);
                 }
                 self.check_open(node.ino, OpenFlags(flags))
                     .map_err(|e| match e {
@@ -1701,6 +1707,15 @@ mod backend_tests {
         assert_eq!(
             fs.create_file_ino(ROOT_INO, "note.txt", 0o644, libc::O_CREAT | libc::O_EXCL),
             Err(VfsError::AlreadyExists)
+        );
+        assert_eq!(
+            fs.create_file_ino(
+                ROOT_INO,
+                "note.txt",
+                0o644,
+                libc::O_CREAT | libc::O_NOFOLLOW
+            ),
+            Err(VfsError::Io)
         );
         let opened = fs
             .create_file_ino(ROOT_INO, "note.txt", 0o644, libc::O_CREAT)

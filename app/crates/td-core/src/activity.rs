@@ -515,8 +515,13 @@ pub fn storage_stats(
         .filter(|f| f.parent.is_some() && !f.trashed)
         .count();
     let today = date_of(now_unix, tz_offset(now_unix));
+    let recent: Vec<LogEntry> = entries
+        .iter()
+        .filter(|e| e.at_unix <= now_unix.saturating_add(300))
+        .cloned()
+        .collect();
     let month = month_activity(
-        entries,
+        &recent,
         today.year,
         today.month,
         tz_offset,
@@ -525,7 +530,7 @@ pub fn storage_stats(
     );
     stats.uploaded_this_month = month.uploaded;
     stats.downloaded_this_month = month.downloaded;
-    stats.last_sync_unix = entries
+    stats.last_sync_unix = recent
         .iter()
         .filter(|e| e.success && e.kind == LogKind::Sync)
         .map(|e| e.at_unix)

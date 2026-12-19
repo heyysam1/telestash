@@ -118,10 +118,7 @@ impl UploadQueue {
         }
         self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
-        let mut job = UploadJob::new(id, file_id, name, total_bytes, parts_total, now_unix);
-        if parts_total == 0 {
-            job.state = JobState::Done;
-        }
+        let job = UploadJob::new(id, file_id, name, total_bytes, parts_total, now_unix);
         self.jobs.push(job);
         id
     }
@@ -490,7 +487,9 @@ impl UploadQueue {
                 job.state = JobState::Done;
                 job.next_retry_unix = None;
             }
-            if job.state == JobState::Done && (job.parts_done.len() as u32) < job.parts_total {
+            if job.state == JobState::Done
+                && (job.parts_total == 0 || (job.parts_done.len() as u32) < job.parts_total)
+            {
                 job.state = JobState::Queued;
                 job.next_retry_unix = None;
             }
@@ -655,6 +654,14 @@ mod tests {
         assert_eq!(restored.job(a).unwrap().next_part(), Some(2));
         assert_eq!(restored.job(b).unwrap().state, JobState::Paused);
         assert_eq!(restored.next_ready(500), Some(a));
+        let mut empty = UploadQueue::new();
+        let empty_id = empty.enqueue([9; 16], "empty".into(), 0, 0, 100);
+        empty.jobs[0].state = JobState::Done;
+        let restored_empty = UploadQueue::decode(&empty.encode()).unwrap();
+        assert_eq!(
+            restored_empty.job(empty_id).unwrap().state,
+            JobState::Queued
+        );
         assert_eq!(UploadQueue::decode(&[1, 2, 3]), None);
         assert_eq!(UploadQueue::decode(&[]), None);
     }

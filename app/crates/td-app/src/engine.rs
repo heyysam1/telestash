@@ -7107,9 +7107,8 @@ impl<T: ChannelTransport> Engine<T> {
         if !file.trashed {
             return Err(state_err("The file is not in the trash"));
         }
-        let (base, folder, name) = (file.revision, file.folder, file.name.clone());
+        let (base, folder) = (file.revision, file.folder);
         self.check_folder_usable(&folder)?;
-        self.check_name_available(&folder, &name, Some(&id), None)?;
         self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
         self.journal(
             JournalRecord::FileRestored {
@@ -7245,10 +7244,9 @@ impl<T: ChannelTransport> Engine<T> {
         if !folder.trashed {
             return Err(state_err("The folder is not in the trash"));
         }
-        let (base, parent, name) = (folder.revision, folder.parent, folder.name.clone());
+        let (base, parent) = (folder.revision, folder.parent);
         if let Some(parent) = parent {
             self.check_folder_usable(&parent)?;
-            self.check_name_available(&parent, &name, None, Some(&id))?;
         }
         self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
         self.journal(

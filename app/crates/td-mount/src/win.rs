@@ -1125,7 +1125,7 @@ impl FileSystemContext for WinFs {
             .delete_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if pending && FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+        if pending || FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             let Ok(path) = context.path() else {
                 return;
             };
