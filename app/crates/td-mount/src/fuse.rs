@@ -784,6 +784,46 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         Ok(node)
     }
 
+    fn create_file_ino(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        flags: i32,
+    ) -> Result<Node, VfsError> {
+        match self.lookup_ino_counted(parent, name, false) {
+            Ok(node) => {
+                if node.kind == NodeKind::Directory {
+                    return Err(VfsError::IsDirectory);
+                }
+                if flags & libc::O_EXCL != 0 {
+                    return Err(VfsError::AlreadyExists);
+                }
+                self.check_open(node.ino, OpenFlags(flags))
+                    .map_err(|e| match e {
+                        Errno::EACCES => VfsError::PermissionDenied,
+                        Errno::EROFS => VfsError::ReadOnly,
+                        Errno::EISDIR => VfsError::IsDirectory,
+                        _ => VfsError::Io,
+                    })?;
+                if flags & libc::O_TRUNC != 0 {
+                    if self.perm_of(&node) & 0o200 == 0 {
+                        return Err(VfsError::PermissionDenied);
+                    }
+                    self.truncate_ino(node.ino, 0)?;
+                }
+                self.open_ino(node.ino);
+                let mut node = node;
+                if flags & libc::O_TRUNC != 0 {
+                    node.size = 0;
+                }
+                Ok(node)
+            }
+            Err(VfsError::NotFound) => self.create_ino(parent, name, false, mode),
+            Err(e) => Err(e),
+        }
+    }
+
     fn remove_ino(&self, parent: u64, name: &str, directory: bool) -> Result<(), VfsError> {
         if self.locked() {
             return Err(VfsError::ReadOnly);
@@ -1353,14 +1393,14 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         name: &OsStr,
         mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         let Some(name) = name.to_str() else {
             reply.error(Errno::EINVAL);
             return;
         };
-        match self.create_ino(u64::from(parent), name, false, mode) {
+        match self.create_file_ino(u64::from(parent), name, mode, flags) {
             Ok(node) => reply.created(
                 &TTL,
                 &self.attr_for(&node),
@@ -1650,6 +1690,27 @@ mod backend_tests {
         let listed = fs.readdir_ino(ROOT_INO).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "renamed.txt");
+    }
+
+    #[test]
+    fn create_existing_file_honours_trunc_and_excl() {
+        let backend = Arc::new(Mutex::new(FakeBackend::default()));
+        let fs = BackendFs::new(backend);
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
+        fs.write_ino(file.ino, 0, b"old content").unwrap();
+        assert_eq!(
+            fs.create_file_ino(ROOT_INO, "note.txt", 0o644, libc::O_CREAT | libc::O_EXCL),
+            Err(VfsError::AlreadyExists)
+        );
+        let opened = fs
+            .create_file_ino(ROOT_INO, "note.txt", 0o644, libc::O_CREAT)
+            .unwrap();
+        assert_eq!(opened.size, 11);
+        let truncated = fs
+            .create_file_ino(ROOT_INO, "note.txt", 0o644, libc::O_CREAT | libc::O_TRUNC)
+            .unwrap();
+        assert_eq!(truncated.size, 0);
+        assert!(fs.read_ino(file.ino, 0, 11).unwrap().is_empty());
     }
 
     #[test]
