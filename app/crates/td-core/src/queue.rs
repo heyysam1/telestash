@@ -455,7 +455,9 @@ impl UploadQueue {
             if job.id == 0 || !seen_ids.insert(job.id) {
                 return None;
             }
-            if !job.is_finished() && !seen_unfinished_files.insert(job.file_id) {
+            if (!job.is_finished() || job.next_retry_unix.is_some())
+                && !seen_unfinished_files.insert(job.file_id)
+            {
                 return None;
             }
             max_id = max_id.max(job.id);
@@ -490,11 +492,14 @@ impl UploadQueue {
             }
             if job.state == JobState::Done && (job.parts_done.len() as u32) < job.parts_total {
                 job.state = JobState::Queued;
+                job.next_retry_unix = None;
             }
         }
         let mut unfinished = BTreeSet::new();
         for job in &jobs {
-            if !job.is_finished() && !unfinished.insert(job.file_id) {
+            if (!job.is_finished() || job.next_retry_unix.is_some())
+                && !unfinished.insert(job.file_id)
+            {
                 return None;
             }
         }
@@ -684,6 +689,19 @@ mod tests {
         queue.mark_failed(id, 0, "x".repeat(100_000));
         assert!(queue.job(id).unwrap().last_error.as_ref().unwrap().len() <= MAX_QUEUE_ERROR_BYTES);
         assert!(UploadQueue::decode(&queue.encode()).is_some());
+    }
+
+    #[test]
+    fn decode_rejects_finalize_pending_duplicate_for_same_file() {
+        let mut queue = UploadQueue::new();
+        let done = queue.enqueue([1; 16], "a.bin".into(), 10, 1, 0);
+        assert!(queue.mark_active(done));
+        assert!(queue.mark_part_done(done, 0));
+        assert!(queue.mark_finalize_failed(done, 0, "finalize".into()));
+        let mut other = UploadJob::new(99, [1; 16], "a.bin".into(), 10, 1, 0);
+        other.state = JobState::Queued;
+        queue.jobs.push(other);
+        assert_eq!(UploadQueue::decode(&queue.encode()), None);
     }
 
     #[test]

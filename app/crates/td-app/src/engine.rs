@@ -9107,6 +9107,11 @@ impl<T: ChannelTransport> Engine<T> {
             .versions
             .restore_entry(&current, revision)
             .ok_or_else(|| state_err("That version does not exist"))?;
+        if !restored.missing_parts.is_empty() || restored.manifest.validate().is_err() {
+            return Err(state_err(
+                "That version is incomplete and cannot be restored",
+            ));
+        }
         self.journal(
             JournalRecord::FileUpdated {
                 entry: Box::new(restored),
