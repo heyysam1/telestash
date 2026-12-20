@@ -656,6 +656,14 @@ mod tests {
         assert_eq!(restored.next_ready(500), Some(a));
         let mut empty = UploadQueue::new();
         let empty_id = empty.enqueue([9; 16], "empty".into(), 0, 0, 100);
+        // A queued zero-part job is not auto-completed on
+        // decode: its manifest still has to be published.
+        let restored_queued = UploadQueue::decode(&empty.encode()).unwrap();
+        assert_eq!(
+            restored_queued.job(empty_id).unwrap().state,
+            JobState::Queued
+        );
+        assert_eq!(restored_queued.next_ready(500), Some(empty_id));
         empty.jobs[0].state = JobState::Done;
         let restored_empty = UploadQueue::decode(&empty.encode()).unwrap();
         assert_eq!(
