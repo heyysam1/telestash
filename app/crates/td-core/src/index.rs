@@ -224,20 +224,32 @@ impl DriveIndex {
     }
 
     pub fn restore_file(&mut self, id: &FileId) -> bool {
-        match self.files.get_mut(id) {
-            Some(file)
-                if file.trashed
+        let Some((folder, name)) = self
+            .files
+            .get(id)
+            .filter(|file| {
+                file.trashed
                     && file.revision < MAX_REVISION
                     && !self.purging.contains(id)
-                    && !self.purged.contains(id) =>
-            {
-                file.trashed = false;
-                file.trashed_unix = None;
-                file.revision = file.revision.saturating_add(1);
-                true
-            }
-            _ => false,
-        }
+                    && !self.purged.contains(id)
+            })
+            .map(|file| (file.folder, file.name.clone()))
+        else {
+            return false;
+        };
+        // Same rule as the journal FileRestored arm: a live
+        // same-name entry in the destination folder means the
+        // restored file comes back under a unique name, never
+        // as a duplicate live name.
+        let restored_name = self.unique_restored_name(&folder, &name, Some(id), None);
+        let Some(file) = self.files.get_mut(id) else {
+            return false;
+        };
+        file.name = restored_name;
+        file.trashed = false;
+        file.trashed_unix = None;
+        file.revision = file.revision.saturating_add(1);
+        true
     }
 
     pub fn purge_candidates(&self, now_unix: i64) -> Vec<FileId> {
@@ -1177,6 +1189,9 @@ impl DriveIndex {
                 let Some(parent) = parent else {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 };
+                if !self.folders.contains_key(&parent) {
+                    return Err(conflict(ConflictKind::MissingFolder));
+                }
                 if self.is_descendant(&parent, id) {
                     return Err(conflict(ConflictKind::InvalidMove));
                 }
@@ -1425,6 +1440,9 @@ impl DriveIndex {
                     .get(id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?
                     .folder;
+                if !self.folders.contains_key(&folder) {
+                    return Err(conflict(ConflictKind::MissingFolder));
+                }
                 if self.name_taken(&folder, name, Some(id), None) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
@@ -4147,6 +4165,57 @@ mod tests {
         );
         assert!(index.apply_journal(&env).is_err());
         assert_eq!(index.files[&old.id].trashed_unix, None);
+    }
+
+    #[test]
+    fn journal_rename_with_missing_parent_folder_is_rejected() {
+        let mut index = DriveIndex::new();
+        let mut orphan_folder = test_folder(2, "Orphan");
+        orphan_folder.parent = Some([9; 16]);
+        index.folders.insert(orphan_folder.id, orphan_folder);
+        let env = envelope(
+            1,
+            JournalRecord::FolderRenamed {
+                id: [2; 16],
+                name: "Renamed".into(),
+                base_revision: 1,
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::MissingFolder
+        );
+        assert_eq!(index.folders[&[2; 16]].name, "Orphan");
+
+        let orphan_file = test_file(3, [9; 16], "lost.txt", 1);
+        index.files.insert(orphan_file.id, orphan_file);
+        let env = envelope(
+            2,
+            JournalRecord::FileRenamed {
+                id: [3; 16],
+                name: "found.txt".into(),
+                base_revision: 1,
+            },
+        );
+        assert_eq!(
+            index.apply_journal(&env).unwrap_err().kind,
+            ConflictKind::MissingFolder
+        );
+        assert_eq!(index.files[&[3; 16]].name, "lost.txt");
+    }
+
+    #[test]
+    fn restore_file_renames_on_live_name_collision() {
+        let mut index = DriveIndex::new();
+        let mut old = test_file(1, ROOT_FOLDER_ID, "note.txt", 1);
+        old.trashed = true;
+        old.trashed_unix = Some(1_700_000_000);
+        index.files.insert(old.id, old);
+        let live = test_file(3, ROOT_FOLDER_ID, "NOTE.txt", 1);
+        index.files.insert(live.id, live);
+        assert!(index.restore_file(&[1; 16]));
+        assert!(!index.files[&[1; 16]].trashed);
+        assert_eq!(index.files[&[1; 16]].name, "note (restored).txt");
     }
 
     #[test]
