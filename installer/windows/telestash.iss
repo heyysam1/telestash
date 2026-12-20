@@ -24,11 +24,15 @@
 ; local Users modify rights so the app can change the
 ; letter from Settings without admin, and grants interactive
 ; users start/stop rights on the service itself (sc sdset).
-; The key holds only DriveLetter/DriveEnabled and the service
+; The key holds DriveLetter/DriveEnabled (and, briefly
+; after Setup, the AutostartChoice the app consumes on
+; first launch) and the service
 ; validates the letter strictly (D:-Z: only; enabled
 ; treats only 0/false as off), so
 ; the worst another signed-in user can do is disable the
-; drive or move its letter within D:-Z: - a local denial of
+; drive, move its letter within D:-Z:, or plant an
+; autostart choice that turns Start with Windows off at
+; the owner's next launch - a local denial of
 ; service, no code execution and no access to the owner's
 ; files. Interactive users can already start/stop the
 ; service (sdset below), so this grant only adds persistence
@@ -214,6 +218,11 @@ begin
   AgreeCheckBox.Top := WizardForm.LicenseNotAcceptedRadio.Top;
   AgreeCheckBox.Width := WizardForm.LicenseMemo.Width;
   AgreeCheckBox.Height := ScaleY(17);
+  { The wizard is resizable and the license memo grows
+    with it; without anchors the checkbox kept its
+    first size and place, ending up over the memo text
+    or stranded short of the page edge. }
+  AgreeCheckBox.Anchors := [akLeft, akRight, akBottom];
   AgreeCheckBox.Caption := 'I agree to this agreement';
   AgreeCheckBox.Checked := False;
   AgreeCheckBox.OnClick := @AgreeCheckBoxClick;
@@ -630,13 +639,20 @@ begin
     both. The dll alone is not drive support either: the
     kernel driver must be present too, or a half-removed
     WinFsp (dll left behind, driver gone) passed this
-    check and the service could never mount. (No brace
+    check and the service could never mount. The driver
+    sits beside the dll in WinFsp\bin (in 2.x that folder
+    is a junction to the SxS instance folder); it is not
+    in System32\drivers. Checking there reported WinFsp
+    missing on every PC, re-ran the MSI, still reported
+    missing, and aborted every install. (No brace
     constants inside brace comments: the first closing
     brace ends the comment and the rest of the line is
     parsed as code.) }
-  Result := not ((FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
-    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll'))) and
-    FileExists(ExpandConstant('{sys}\drivers\winfsp-x64.sys')));
+  Result := not (
+    (FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) and
+     FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.sys'))) or
+    (FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')) and
+     FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.sys'))));
 end;
 
 procedure InstallWinFsp;
@@ -763,15 +779,11 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    { Before InstallService reads DriveEnabled and the icon
-      code reads DriveLetter: fill in defaults on a fresh
-      install, preserve the user's values on upgrade. }
-    EnsureDriveStateDefaults;
-    PinDriveOwner;
-    InstallWinFsp;
-    InstallService;
-    { Icon/label: the app sets them in the user's HKCU when
-      it first opens (postinstall, original user). }
+    { The task choices are applied first, before anything
+      that can raise: InstallWinFsp and InstallService
+      abort Setup on failure, and when they did, an
+      unticked "Start with Windows" or shortcut was never
+      applied and the old entry stayed behind. }
     { Reinstall with "Start with Windows" unticked must turn the
       old Run entry off, not leave it behind. }
     if not WizardIsTaskSelected('startup') then
@@ -785,6 +797,28 @@ begin
       DeleteFile(ExpandConstant('{autodesktop}\{#AppName}.lnk'));
     if WasUpgrade and not WizardIsTaskSelected('startmenuicon') then
       DeleteFile(ExpandConstant('{group}\{#AppName}.lnk'));
+    { Before InstallService reads DriveEnabled and the icon
+      code reads DriveLetter: fill in defaults on a fresh
+      install, preserve the user's values on upgrade. }
+    EnsureDriveStateDefaults;
+    { Leave the Start with Windows choice for the app's
+      first launch: the task only adds or removes the
+      machine Run entry, while the app's own setting
+      (default on, and its --autostart gate) and any
+      per-user Run entry from an earlier Settings toggle
+      would otherwise disagree with the box the user just
+      ticked or unticked. The app consumes the value. }
+    if WizardIsTaskSelected('startup') then
+      RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
+        'AutostartChoice', '1')
+    else
+      RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
+        'AutostartChoice', '0');
+    PinDriveOwner;
+    InstallWinFsp;
+    InstallService;
+    { Icon/label: the app sets them in the user's HKCU when
+      it first opens (postinstall, original user). }
   end;
   if CurStep = ssDone then
     InstallFinished := True;

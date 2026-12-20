@@ -1663,6 +1663,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // takes them; make them durable before hashing and
         // enqueueing so a crash cannot queue a torn file.
         staging_file.sync_all().map_err(|_| VfsError::Io)?;
+        let mut cancelled_queued = false;
         let result = (|| -> Result<u64, EngineError> {
             let prepared = {
                 let mut engine = Self::lock_ready_engine(&self.engine)
@@ -1670,12 +1671,12 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 Self::authorize(&engine, DeviceAction::Upload, &folder)
                     .map_err(|_| EngineError::Locked("locked".into()))?;
                 if let Some((job_id, file_id)) = queued {
-                    if !engine.cancel_upload(job_id) {
-                        if engine.index.files.contains_key(&file_id) {
-                            existing = Some(file_id);
-                        } else {
-                            return Err(EngineError::State("finalize is pending".into()));
-                        }
+                    if engine.cancel_upload(job_id) {
+                        cancelled_queued = true;
+                    } else if engine.index.files.contains_key(&file_id) {
+                        existing = Some(file_id);
+                    } else {
+                        return Err(EngineError::State("finalize is pending".into()));
                     }
                 }
                 match existing {
@@ -1717,6 +1718,26 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 staged_map.remove(&key)
             } else {
                 None
+            }
+        };
+        // If this flush cancelled the previously queued job
+        // but the re-enqueue then failed, the staged file
+        // must not keep pointing at the cancelled job: the
+        // next flush would try to cancel it again, fail,
+        // find no finalized file for a new upload, and wedge
+        // on "finalize is pending" forever. Clear it (the
+        // staged file stays dirty) so a retry enqueues
+        // afresh. Matched by staging path, not key, so a
+        // rename during the enqueue is covered too.
+        let clear_cancelled_queued = |backend: &Self| {
+            if cancelled_queued {
+                if let Some(old_queued) = queued {
+                    for staged in backend.staged_lock().values_mut() {
+                        if staged.path == staging_path && staged.queued == Some(old_queued) {
+                            staged.queued = None;
+                        }
+                    }
+                }
             }
         };
         match result {
@@ -1764,10 +1785,19 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     self.discard_staged_path(path);
                     Ok(())
                 }
-                None => Err(VfsError::Io),
+                None => {
+                    clear_cancelled_queued(self);
+                    Err(VfsError::Io)
+                }
             },
-            Err(EngineError::Duplicate(_)) => Err(VfsError::AlreadyExists),
-            Err(_) => Err(VfsError::Io),
+            Err(EngineError::Duplicate(_)) => {
+                clear_cancelled_queued(self);
+                Err(VfsError::AlreadyExists)
+            }
+            Err(_) => {
+                clear_cancelled_queued(self);
+                Err(VfsError::Io)
+            }
         }
     }
 
@@ -2764,6 +2794,60 @@ mod tests {
         );
         let resp = handle(&mut backend, &Request::Lookup { path: "/".into() });
         assert_eq!(resp, Response::Error(VfsError::ReadOnly));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_retry_after_cancelled_reenqueue_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("td-mount-flush-reenqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let mut backend = MountBackend::new(engine.clone(), dir.join("staging"));
+
+        // A finalized file whose bytes the edit below will
+        // duplicate, so the re-enqueue fails deterministically.
+        backend.create("/dup-a.txt", false).unwrap();
+        backend.write("/dup-a.txt", 0, b"same bytes!").unwrap();
+        backend.flush("/dup-a.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+
+        // A new file queued but not yet finalized: its
+        // queued file id is not in the index.
+        backend.create("/edit.txt", false).unwrap();
+        backend.write("/edit.txt", 0, b"first draft").unwrap();
+        backend.flush("/edit.txt").unwrap();
+        assert!(backend
+            .staged_lock()
+            .get(&staged_key("/edit.txt"))
+            .is_some_and(|s| !s.dirty && s.queued.is_some()));
+
+        // Editing it to the duplicate bytes makes flush
+        // cancel the queued job, then fail the re-enqueue.
+        backend.write("/edit.txt", 0, b"same bytes!").unwrap();
+        assert_eq!(backend.flush("/edit.txt"), Err(VfsError::AlreadyExists));
+        // The cancelled job must not stay recorded, or every
+        // later flush wedges trying to cancel it again.
+        assert!(backend
+            .staged_lock()
+            .get(&staged_key("/edit.txt"))
+            .is_some_and(|s| s.dirty && s.queued.is_none()));
+
+        // A retry with unique bytes enqueues and uploads.
+        backend.write("/edit.txt", 0, b"unique text").unwrap();
+        backend.flush("/edit.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert_eq!(backend.read("/edit.txt", 0, 100).unwrap(), b"unique text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -836,6 +836,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     ) -> Result<Node, VfsError> {
         match self.lookup_ino_counted(parent, name, false) {
             Ok(node) => {
+                let path = join_path(&self.path_of(parent)?, name);
                 if node.kind == NodeKind::Directory {
                     return Err(VfsError::IsDirectory);
                 }
@@ -858,6 +859,18 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                     }
                     self.truncate_ino(node.ino, 0)?;
                 }
+                // A successful create replies with an entry,
+                // so the kernel holds a lookup reference it
+                // will later forget, exactly as for a fresh
+                // create or a plain lookup. Count it here,
+                // once every failure path is past: counting
+                // the probe lookup above would leak a
+                // reference on the excl/nofollow/perm/truncate
+                // errors, and not counting at all let forget
+                // drain the count to zero (dropping the
+                // tracked path) while the kernel still held
+                // the inode.
+                let node = self.remember(node, &path, true);
                 self.open_ino(node.ino);
                 let mut node = node;
                 if flags & libc::O_TRUNC != 0 {
@@ -1851,6 +1864,23 @@ mod backend_tests {
             .unwrap();
         assert_eq!(truncated.size, 0);
         assert!(fs.read_ino(file.ino, 0, 11).unwrap().is_empty());
+        // Lookup references must balance: the fresh create
+        // counted one, the failed excl/nofollow creates
+        // counted none (no entry replied), and each
+        // successful create-on-existing counted one for the
+        // entry it replies with. Opens likewise: create,
+        // opened, truncated.
+        {
+            let paths = fs.paths.lock().unwrap();
+            let entry = paths.get(&file.ino).unwrap();
+            assert_eq!(entry.lookups, 3);
+            assert_eq!(entry.opens, 3);
+        }
+        for _ in 0..3 {
+            fs.release_ino(file.ino);
+        }
+        fs.forget_ino(file.ino, 3);
+        assert!(!fs.paths.lock().unwrap().contains_key(&file.ino));
     }
 
     #[test]

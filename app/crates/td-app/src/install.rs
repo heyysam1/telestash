@@ -126,6 +126,32 @@ pub const SERVICE_NAME: &str = "TeleStashService";
 pub const DRIVE_STATE_KEY: &str = r"HKLM\SOFTWARE\TeleStash";
 pub const DRIVE_LETTER_VALUE: &str = "DriveLetter";
 pub const DRIVE_ENABLED_VALUE: &str = "DriveEnabled";
+pub const AUTOSTART_CHOICE_VALUE: &str = "AutostartChoice";
+
+/// The installer's "Start with Windows" task choice, left
+/// in the drive-state key for the app's first launch after
+/// Setup. The task itself only adds or removes the machine
+/// Run entry; the app's own autostart setting (default on,
+/// and the --autostart gate) never heard about an unticked
+/// box, so Settings showed Start with Windows on while
+/// nothing started it, and a per-user Run entry from an
+/// earlier app toggle survived an unticked reinstall.
+/// Reading the choice consumes it: a later toggle in
+/// Settings must not be overridden by a stale marker on
+/// every launch. None when Setup left no choice (or the
+/// value is not the "0"/"1" Setup writes).
+pub fn take_autostart_choice() -> Option<bool> {
+    let out = run_reg(&["query", DRIVE_STATE_KEY, "/v", AUTOSTART_CHOICE_VALUE]).ok()?;
+    let choice = parse_drive_enabled(&parse_reg_default(&out)?)?;
+    let _ = run_reg(&[
+        "delete",
+        DRIVE_STATE_KEY,
+        "/v",
+        AUTOSTART_CHOICE_VALUE,
+        "/f",
+    ]);
+    Some(choice)
+}
 
 /// Explorer drive icon/label: under the drive letter key,
 /// DefaultIcon holds the .ico path and DefaultLabel the

@@ -425,6 +425,16 @@ fn main() {
         }
     }
 
+    // Console run (not started by the service controller):
+    // the same DriveEnabled gate as service_main. Without
+    // it, running this exe by hand mounted the drive again
+    // after the user removed it in Settings.
+    if !registry::drive_enabled() {
+        println!(
+            "td-service: the drive is removed in Settings (DriveEnabled is off), not mounting"
+        );
+        return;
+    }
     let mount_point = if mount_arg.is_some() {
         fallback
     } else {

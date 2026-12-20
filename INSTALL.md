@@ -7,15 +7,20 @@
 
 1. Run `TeleStashSetup.exe`.
 2. Read the agreement window. It explains that a
-   **Tele Stash (T:)** drive will be added to File Explorer,
-   that Tele Stash is unofficial and not approved by Telegram,
+   **Tele Stash** drive (usually **T:**) will be added to
+   File Explorer, that Tele Stash is unofficial and not
+   approved by Telegram,
    that your account could be at risk, and that this must never
    be your only backup. Installation continues only if you
-   select **I accept the agreement**.
+   select **I agree to this agreement**.
 3. The app opens. Sign in with Telegram, create or choose a
    private channel, set a passphrase, and write the recovery
    codes down on paper.
-4. Open Explorer: the T: drive is there. Copy-paste uploads.
+4. Open Explorer: the Tele Stash drive is there, usually
+   as T:. If T: was already taken, Setup uses the first
+   free letter instead; the app shows the letter on its
+   main page and in Settings, **Drive letter**, where you
+   can also change it. Copy-paste uploads.
 
 To remove the drive: app Settings, **Remove drive**, confirm
 the warning. The app stays; add the drive back any time from
