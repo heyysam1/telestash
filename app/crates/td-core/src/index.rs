@@ -1756,7 +1756,7 @@ impl DriveIndex {
         records.sort_by(journal_order);
         let mut report = ReplayReport::default();
         let mut seen_in_batch: BTreeMap<(DeviceId, u64), usize> = BTreeMap::new();
-        let mut pending: Vec<&JournalEnvelope> = Vec::new();
+        let mut pending: Vec<(&JournalEnvelope, Option<Conflict>)> = Vec::new();
         for (position, env) in records.iter().enumerate() {
             let identity = (env.device_id, env.sequence);
             match seen_in_batch.get(&identity) {
@@ -1774,44 +1774,59 @@ impl DriveIndex {
                     seen_in_batch.insert(identity, position);
                 }
             }
-            pending.push(env);
+            pending.push((env, None));
         }
         // A record can sort before its prerequisite (same-device
         // clock step backwards, v1 lamport 0). Retry rejected
         // records while a pass still applies something, so one
         // replay converges instead of dropping the update.
         loop {
-            let mut deferred: Vec<(&JournalEnvelope, Conflict)> = Vec::new();
+            let mut deferred: Vec<(&JournalEnvelope, Conflict, Option<Conflict>)> = Vec::new();
             let mut progressed = false;
-            for env in pending {
+            for (env, retained_gap) in pending {
                 match self.apply_journal_outcome(env) {
                     ApplyOutcome::Applied => {
                         report.applied += 1;
                         progressed = true;
+                        // A rejected first attempt marks the sequence
+                        // seen, so the successful retry no longer
+                        // reports the gap it originally found.
+                        if let Some(gap) = retained_gap {
+                            report.gaps.push(gap);
+                        }
                     }
                     ApplyOutcome::AppliedWithGap(c) => {
                         report.applied += 1;
                         progressed = true;
-                        report.gaps.push(c);
+                        report.gaps.push(retained_gap.unwrap_or(c));
                     }
-                    ApplyOutcome::Rejected(c) => deferred.push((env, c)),
+                    ApplyOutcome::Rejected(c) => {
+                        let gap = retained_gap.or_else(|| {
+                            c.also_gap.map(|(expected, got)| Conflict {
+                                sequence: env.sequence,
+                                device_id: env.device_id,
+                                kind: ConflictKind::SequenceGap { expected, got },
+                                also_gap: None,
+                            })
+                        });
+                        deferred.push((env, c, gap));
+                    }
                 }
             }
             if !progressed || deferred.is_empty() {
-                for (env, c) in deferred {
-                    if let Some((expected, got)) = c.also_gap {
-                        report.gaps.push(Conflict {
-                            sequence: env.sequence,
-                            device_id: env.device_id,
-                            kind: ConflictKind::SequenceGap { expected, got },
-                            also_gap: None,
-                        });
+                for (_env, mut c, gap) in deferred {
+                    if let Some(gap) = gap {
+                        report.gaps.push(gap);
+                        c.also_gap = None;
                     }
                     report.conflicts.push(c);
                 }
                 break;
             }
-            pending = deferred.into_iter().map(|(env, _)| env).collect();
+            pending = deferred
+                .into_iter()
+                .map(|(env, _c, gap)| (env, gap))
+                .collect();
         }
         report
     }
@@ -3523,6 +3538,47 @@ mod tests {
         assert!(report.conflicts.is_empty());
         assert_eq!(index.files[&file.id].revision, 2);
         assert_eq!(index.files[&file.id].name, "b.jpg");
+    }
+
+    #[test]
+    fn journal_replay_retry_keeps_sequence_gap() {
+        // The update (sequence 3, sequence 2 missing) sorts before
+        // its create and is rejected with a gap; the retry applies
+        // it, but the gap must still be reported.
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let mut updated = file.clone();
+        updated.revision = 2;
+        updated.name = "b.jpg".to_string();
+        let mut create = envelope(
+            1,
+            JournalRecord::FileAdded {
+                entry: Box::new(file.clone()),
+            },
+        );
+        create.lamport = 0;
+        create.timestamp_unix = 200;
+        let mut update = envelope(
+            3,
+            JournalRecord::FileUpdated {
+                entry: Box::new(updated),
+                base_revision: 1,
+            },
+        );
+        update.lamport = 0;
+        update.timestamp_unix = 100;
+        let report = index.replay_journal(vec![create, update]);
+        assert_eq!(report.applied, 2);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.gaps.len(), 1);
+        assert_eq!(
+            report.gaps[0].kind,
+            ConflictKind::SequenceGap {
+                expected: 1,
+                got: 3
+            }
+        );
+        assert_eq!(index.files[&file.id].revision, 2);
     }
 
     #[test]
