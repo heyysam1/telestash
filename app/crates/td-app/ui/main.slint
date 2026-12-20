@@ -90,9 +90,43 @@ component ProgressBar inherits Rectangle {
     }
 }
 
+// Keyboard activation for the custom controls: every
+// button, pill, row and toggle below was a TouchArea
+// only, so Tab never reached it and Enter/Space did
+// nothing. A FocusScope makes it tabbable, Return/Space
+// activate it, and the ring shows where focus is.
+component KeyActivate inherits FocusScope {
+    callback activated;
+    in property <length> ring-radius: 22px;
+    // Mouse clicks belong to the TouchArea under this;
+    // focus arrives by Tab, and the ring is keyboard-only.
+    focus-on-click: false;
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == Key.Space) {
+            root.activated();
+            return accept;
+        }
+        reject
+    }
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.ring-radius;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+        background: transparent;
+    }
+}
+
 component Toggle inherits Rectangle {
     in-out property <bool> on: true;
+    in property <string> label: "";
     callback toggled(bool);
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.toggled(!root.on); }
     width: 44px;
     height: 24px;
     border-radius: 12px;
@@ -113,12 +147,19 @@ component Toggle inherits Rectangle {
         // the wanted state; the owner updates the property.
         clicked => { root.toggled(!root.on); }
     }
+    KeyActivate {
+        ring-radius: 12px;
+        activated => { root.toggled(!root.on); }
+    }
 }
 
 component NavPill inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     height: 44px;
     border-radius: 22px;
     background: Theme.card;
@@ -137,12 +178,19 @@ component NavPill inherits Rectangle {
         }
     }
     TouchArea { clicked => { root.clicked(); } }
+    KeyActivate {
+        ring-radius: 22px;
+        activated => { root.clicked(); }
+    }
 }
 
 component PrimaryButton inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     height: 44px;
     border-radius: 22px;
     background: Theme.accent;
@@ -155,12 +203,19 @@ component PrimaryButton inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea { clicked => { root.clicked(); } }
+    KeyActivate {
+        ring-radius: 22px;
+        activated => { root.clicked(); }
+    }
 }
 
 component SecondaryButton inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     height: 44px;
     border-radius: 22px;
     background: Theme.card;
@@ -175,12 +230,19 @@ component SecondaryButton inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea { clicked => { root.clicked(); } }
+    KeyActivate {
+        ring-radius: 22px;
+        activated => { root.clicked(); }
+    }
 }
 
 component DangerButton inherits Rectangle {
     vertical-stretch: 0;
     in property <string> label;
     callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     height: 44px;
     border-radius: 22px;
     background: transparent;
@@ -195,6 +257,10 @@ component DangerButton inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea { clicked => { root.clicked(); } }
+    KeyActivate {
+        ring-radius: 22px;
+        activated => { root.clicked(); }
+    }
 }
 
 component BackHeader inherits VerticalLayout {
@@ -214,6 +280,13 @@ component BackHeader inherits VerticalLayout {
                 vertical-alignment: center;
             }
             TouchArea { clicked => { root.back(); } }
+            KeyActivate {
+                ring-radius: 8px;
+                accessible-role: button;
+                accessible-label: "Back";
+                accessible-action-default => { root.back(); }
+                activated => { root.back(); }
+            }
         }
     }
     Headline { text: root.title; }
@@ -256,12 +329,24 @@ component KVRow inherits Rectangle {
         }
     }
     if root.chevron: TouchArea { clicked => { root.clicked(); } }
+    if root.chevron: KeyActivate {
+        ring-radius: 8px;
+        accessible-role: button;
+        accessible-label: root.k + " " + root.v;
+        accessible-action-default => { root.clicked(); }
+        activated => { root.clicked(); }
+    }
 }
 
 component LetterPill inherits Rectangle {
     in property <string> letter;
     in property <bool> selected: false;
     callback clicked;
+    accessible-role: button;
+    accessible-label: "Drive letter " + root.letter + ":";
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
     height: 32px;
     horizontal-stretch: 1;
     border-radius: 16px;
@@ -277,6 +362,10 @@ component LetterPill inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea { clicked => { root.clicked(); } }
+    KeyActivate {
+        ring-radius: 16px;
+        activated => { root.clicked(); }
+    }
 }
 
 component CheckRow inherits VerticalLayout {
@@ -468,6 +557,13 @@ component MainPage inherits VerticalLayout {
                 vertical-alignment: center;
             }
             TouchArea { clicked => { root.navigate("account"); } }
+            KeyActivate {
+                ring-radius: 18px;
+                accessible-role: button;
+                accessible-label: "Account";
+                accessible-action-default => { root.navigate("account"); }
+                activated => { root.navigate("account"); }
+            }
         }
     }
 
@@ -549,6 +645,13 @@ component MainPage inherits VerticalLayout {
                     ProgressBar { frac: 0; } // Telegram unlimited: no fake limit/percentage; the number above is the truth
                 }
                 TouchArea { clicked => { root.navigate("storage"); } }
+                KeyActivate {
+                    ring-radius: 24px;
+                    accessible-role: button;
+                    accessible-label: "Storage details";
+                    accessible-action-default => { root.navigate("storage"); }
+                    activated => { root.navigate("storage"); }
+                }
             }
 
             Card {
@@ -583,6 +686,13 @@ component MainPage inherits VerticalLayout {
                     }
                 }
                 TouchArea { clicked => { root.navigate("queue"); } }
+                KeyActivate {
+                    ring-radius: 24px;
+                    accessible-role: button;
+                    accessible-label: "Upload queue";
+                    accessible-action-default => { root.navigate("queue"); }
+                    activated => { root.navigate("queue"); }
+                }
             }
 
             Card {
@@ -593,10 +703,15 @@ component MainPage inherits VerticalLayout {
                     VerticalLayout {
                         spacing: 4px;
                         BodyText { text: "Drive"; }
-                        MutedText { text: root.channel-text; }
+                        // The letter itself, not only the
+                        // channel: when T: was taken Setup
+                        // picked another letter, and nothing
+                        // on this page said which one.
+                        MutedText { text: root.drive-letter-text + " · " + root.channel-text; }
                     }
                     Rectangle { }
                     Toggle {
+                        label: "Drive";
                         on: root.drive-on;
                         toggled(on) => { root.action(on ? "drive-on" : "drive-off"); }
                     }
@@ -713,6 +828,13 @@ component ActivityPage inherits VerticalLayout {
             border-width: 1px; border-color: Theme.border;
             Text { text: "All"; color: root.filter == 0 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-0"); } }
+            KeyActivate {
+                ring-radius: 11px;
+                accessible-role: button;
+                accessible-label: "All activity";
+                accessible-action-default => { root.action("heat-filter-0"); }
+                activated => { root.action("heat-filter-0"); }
+            }
         }
         Rectangle {
             width: 70px; height: 22px; border-radius: 11px;
@@ -720,6 +842,13 @@ component ActivityPage inherits VerticalLayout {
             border-width: 1px; border-color: Theme.border;
             Text { text: "Uploads"; color: root.filter == 1 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-1"); } }
+            KeyActivate {
+                ring-radius: 11px;
+                accessible-role: button;
+                accessible-label: "Uploads";
+                accessible-action-default => { root.action("heat-filter-1"); }
+                activated => { root.action("heat-filter-1"); }
+            }
         }
         Rectangle {
             width: 86px; height: 22px; border-radius: 11px;
@@ -727,6 +856,13 @@ component ActivityPage inherits VerticalLayout {
             border-width: 1px; border-color: Theme.border;
             Text { text: "Downloads"; color: root.filter == 2 ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-filter-2"); } }
+            KeyActivate {
+                ring-radius: 11px;
+                accessible-role: button;
+                accessible-label: "Downloads";
+                accessible-action-default => { root.action("heat-filter-2"); }
+                activated => { root.action("heat-filter-2"); }
+            }
         }
     }
     HorizontalLayout {
@@ -735,6 +871,13 @@ component ActivityPage inherits VerticalLayout {
             border-width: 1px; border-color: Theme.border;
             Text { text: "‹"; color: Theme.text; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-prev"); } }
+            KeyActivate {
+                ring-radius: 11px;
+                accessible-role: button;
+                accessible-label: "Previous month";
+                accessible-action-default => { root.action("heat-prev"); }
+                activated => { root.action("heat-prev"); }
+            }
         }
         Rectangle { }
         BodyText { text: root.month-text; font-weight: 600; }
@@ -744,6 +887,13 @@ component ActivityPage inherits VerticalLayout {
             border-width: 1px; border-color: Theme.border;
             Text { text: "›"; color: Theme.text; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { clicked => { root.action("heat-next"); } }
+            KeyActivate {
+                ring-radius: 11px;
+                accessible-role: button;
+                accessible-label: "Next month";
+                accessible-action-default => { root.action("heat-next"); }
+                activated => { root.action("heat-next"); }
+            }
         }
     }
     Card {
@@ -766,6 +916,13 @@ component ActivityPage inherits VerticalLayout {
                                 root.action("heat-day-" + (row * 7 + col + 1));
                             }
                         }
+                    }
+                    KeyActivate {
+                        ring-radius: 4px;
+                        accessible-role: button;
+                        accessible-label: "Day " + (row * 7 + col + 1);
+                        accessible-action-default => { if (row * 7 + col < root.levels.length && root.levels[row * 7 + col] >= 0) { root.action("heat-day-" + (row * 7 + col + 1)); } }
+                        activated => { if (row * 7 + col < root.levels.length && root.levels[row * 7 + col] >= 0) { root.action("heat-day-" + (row * 7 + col + 1)); } }
                     }
                 }
             }
@@ -956,6 +1113,13 @@ component AccountPage inherits VerticalLayout {
                                 vertical-alignment: center;
                             }
                             TouchArea { clicked => { root.show-pass = !root.show-pass; } }
+                            KeyActivate {
+                                ring-radius: 8px;
+                                accessible-role: button;
+                                accessible-label: root.show-pass ? "Hide passphrase" : "Show passphrase";
+                                accessible-action-default => { root.show-pass = !root.show-pass; }
+                                activated => { root.show-pass = !root.show-pass; }
+                            }
                         }
                     }
                 }
@@ -1043,6 +1207,13 @@ component DevicesPage inherits VerticalLayout {
                         Text { text: "›"; color: Theme.muted; font-size: 18px; vertical-alignment: center; }
                     }
                     TouchArea { clicked => { root.action("device-select-" + i); } }
+                    KeyActivate {
+                        ring-radius: 8px;
+                        accessible-role: button;
+                        accessible-label: name;
+                        accessible-action-default => { root.action("device-select-" + i); }
+                        activated => { root.action("device-select-" + i); }
+                    }
                 }
                 if i < root.devices.length - 1: Rectangle { height: 1px; background: Theme.border; }
             }
@@ -1348,6 +1519,13 @@ component SettingsPage inherits VerticalLayout {
                                         vertical-alignment: center;
                                     }
                                     TouchArea { clicked => { Theme.dark = true; root.action("theme-dark"); } }
+                                    KeyActivate {
+                                        ring-radius: 14px;
+                                        accessible-role: button;
+                                        accessible-label: "Dark theme";
+                                        accessible-action-default => { Theme.dark = true; root.action("theme-dark"); }
+                                        activated => { Theme.dark = true; root.action("theme-dark"); }
+                                    }
                                 }
                                 Rectangle {
                                     border-radius: 14px;
@@ -1361,6 +1539,13 @@ component SettingsPage inherits VerticalLayout {
                                         vertical-alignment: center;
                                     }
                                     TouchArea { clicked => { Theme.dark = false; root.action("theme-light"); } }
+                                    KeyActivate {
+                                        ring-radius: 14px;
+                                        accessible-role: button;
+                                        accessible-label: "Light theme";
+                                        accessible-action-default => { Theme.dark = false; root.action("theme-light"); }
+                                        activated => { Theme.dark = false; root.action("theme-light"); }
+                                    }
                                 }
                             }
                         }
@@ -1422,6 +1607,7 @@ component SettingsPage inherits VerticalLayout {
                         BodyText { text: "Start with Windows"; }
                         Rectangle { }
                         Toggle {
+                            label: "Start with Windows";
                             on: root.autostart;
                             toggled(on) => { root.action(on ? "autostart-on" : "autostart-off"); }
                         }
@@ -1448,6 +1634,7 @@ component SettingsPage inherits VerticalLayout {
                         BodyText { text: "Auto sync"; }
                         Rectangle { }
                         Toggle {
+                            label: "Auto sync";
                             on: root.sync-enabled;
                             toggled(on) => { root.action(on ? "sync-on" : "sync-off"); }
                         }
@@ -1585,6 +1772,14 @@ component TrashRow inherits VerticalLayout {
                 vertical-alignment: center;
             }
             TouchArea { clicked => { root.clicked(); } }
+
+            KeyActivate {
+                ring-radius: 13px;
+                accessible-role: button;
+                accessible-label: "Restore " + root.name;
+                accessible-action-default => { root.clicked(); }
+                activated => { root.clicked(); }
+            }
         }
     }
     if !root.last: Rectangle {
@@ -1759,6 +1954,13 @@ component LockPage inherits VerticalLayout {
             vertical-alignment: center;
         }
         TouchArea { clicked => { root.submit("unlock-recovery", root.input-text); } }
+        KeyActivate {
+            ring-radius: 8px;
+            accessible-role: button;
+            accessible-label: "Use recovery code";
+            accessible-action-default => { root.submit("unlock-recovery", root.input-text); }
+            activated => { root.submit("unlock-recovery", root.input-text); }
+        }
     }
 }
 

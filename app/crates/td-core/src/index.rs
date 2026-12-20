@@ -1120,9 +1120,9 @@ impl DriveIndex {
             JournalRecord::FileUpdated { entry, .. } if entry.trashed => entry.trashed_unix,
             _ => None,
         };
-        if trashed_entry_time
-            .is_some_and(|at| at.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS)
-        {
+        if trashed_entry_time.is_some_and(|at| {
+            at.saturating_sub(env.timestamp_unix).unsigned_abs() > TRASH_TIME_SKEW_SECS as u64
+        }) {
             return Err(conflict(ConflictKind::InvalidRecord));
         }
         match &env.record {
@@ -1286,7 +1286,8 @@ impl DriveIndex {
                 base_revision,
             } => {
                 if *id == ROOT_FOLDER_ID
-                    || at_unix.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS
+                    || at_unix.saturating_sub(env.timestamp_unix).unsigned_abs()
+                        > TRASH_TIME_SKEW_SECS as u64
                 {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
@@ -1457,6 +1458,9 @@ impl DriveIndex {
                 }) {
                     return Ok(());
                 }
+                if self.purging.contains(id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 let (folder, trashed) = {
                     let file = self
                         .files
@@ -1499,6 +1503,9 @@ impl DriveIndex {
                 }) {
                     return Ok(());
                 }
+                if self.purging.contains(id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
+                }
                 match self.folders.get(folder) {
                     None => return Err(conflict(ConflictKind::MissingFolder)),
                     Some(f) if f.trashed => {
@@ -1534,7 +1541,9 @@ impl DriveIndex {
                 at_unix,
                 base_revision,
             } => {
-                if at_unix.saturating_sub(env.timestamp_unix).abs() > TRASH_TIME_SKEW_SECS {
+                if at_unix.saturating_sub(env.timestamp_unix).unsigned_abs()
+                    > TRASH_TIME_SKEW_SECS as u64
+                {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self
@@ -1543,6 +1552,9 @@ impl DriveIndex {
                     .is_some_and(|f| f.trashed && f.revision == base_revision.saturating_add(1))
                 {
                     return Ok(());
+                }
+                if self.purging.contains(id) {
+                    return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let file = self
                     .files
@@ -3094,8 +3106,26 @@ pub fn rebuild_from_captions(
 
         let present: BTreeSet<u32> = parts.keys().copied().collect();
         let all_suspect = metadata_conflict || manifest_conflict;
+        // A part_count conflict can leave present indexes at or
+        // beyond first.part_count. Marking only 0..first.part_count
+        // missing would leave those extra parts looking usable
+        // under a geometry they do not satisfy, and the rebuilt
+        // index would fail snapshot validation on reload (the
+        // covered indexes must be contiguous). Suspect files
+        // therefore mark the whole covered range missing.
+        let missing_end = if all_suspect {
+            first.part_count.max(
+                present
+                    .iter()
+                    .next_back()
+                    .map(|index| index.saturating_add(1))
+                    .unwrap_or(0),
+            )
+        } else {
+            first.part_count
+        };
         let missing_count = if all_suspect {
-            first.part_count as usize
+            missing_end as usize
         } else {
             (first.part_count as usize).saturating_sub(present.len() - conflicted_indexes.len())
         };
@@ -3121,9 +3151,13 @@ pub fn rebuild_from_captions(
             continue;
         }
         missing_budget -= missing_count;
-        let missing_parts: Vec<u32> = (0..first.part_count)
-            .filter(|i| all_suspect || !present.contains(i) || conflicted_indexes.contains(i))
-            .collect();
+        let missing_parts: Vec<u32> = if all_suspect {
+            (0..missing_end).collect()
+        } else {
+            (0..first.part_count)
+                .filter(|i| !present.contains(i) || conflicted_indexes.contains(i))
+                .collect()
+        };
         debug_assert_eq!(missing_parts.len(), missing_count);
 
         let folder_id = if first.folder_id == file_id || all_file_ids.contains(&first.folder_id) {
@@ -5252,5 +5286,169 @@ mod tests {
         assert_eq!(file.revision, 49);
         assert!(file.is_complete());
         assert_eq!(report.stale_parts, 49);
+    }
+
+    #[test]
+    fn trash_time_i64_min_skew_rejected_not_panic() {
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let folder = test_folder(2, "Photos");
+        index.files.insert(file.id, file.clone());
+        index.folders.insert(folder.id, folder.clone());
+        for record in [
+            JournalRecord::FileTrashed {
+                id: file.id,
+                at_unix: i64::MIN,
+                base_revision: 1,
+            },
+            JournalRecord::FolderTrashed {
+                id: folder.id,
+                at_unix: i64::MIN,
+                base_revision: 1,
+            },
+        ] {
+            let report = index.replay_journal(vec![envelope(1, record)]);
+            assert_eq!(report.applied, 0, "{:?}", report.conflicts);
+            assert_eq!(report.conflicts[0].kind, ConflictKind::InvalidRecord);
+        }
+        assert!(!index.files[&file.id].trashed);
+        assert!(!index.folders[&folder.id].trashed);
+        // Trashed entry carried in FileAdded with an extreme time.
+        let mut trashed = test_file(3, ROOT_FOLDER_ID, "old.jpg", 1);
+        trashed.trashed = true;
+        trashed.trashed_unix = Some(i64::MIN);
+        let report = index.replay_journal(vec![envelope(
+            2,
+            JournalRecord::FileAdded {
+                entry: Box::new(trashed),
+            },
+        )]);
+        assert_eq!(report.applied, 0, "{:?}", report.conflicts);
+        assert_eq!(report.conflicts[0].kind, ConflictKind::InvalidRecord);
+    }
+
+    #[test]
+    fn purging_file_rename_move_trash_do_not_break_file_purged() {
+        let mut index = DriveIndex::new();
+        let file = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let folder = test_folder(2, "Photos");
+        index.folders.insert(folder.id, folder.clone());
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(file.clone()),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: 1_700_000_000,
+                    base_revision: 1,
+                },
+            ),
+            JournalEnvelope {
+                timestamp_unix: 1_700_000_000 + TRASH_GRACE_SECS,
+                ..envelope(
+                    3,
+                    JournalRecord::FilePurgeStarted {
+                        id: file.id,
+                        base_revision: 2,
+                    },
+                )
+            },
+        ]);
+        assert_eq!(report.applied, 3, "{:?}", report.conflicts);
+        assert!(index.purging.contains(&file.id));
+        for (sequence, record) in [
+            (
+                4,
+                JournalRecord::FileRenamed {
+                    id: file.id,
+                    name: "b.jpg".into(),
+                    base_revision: 2,
+                },
+            ),
+            (
+                5,
+                JournalRecord::FileMoved {
+                    id: file.id,
+                    folder: folder.id,
+                    base_revision: 2,
+                },
+            ),
+            (
+                6,
+                JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: 1_700_000_000,
+                    base_revision: 5,
+                },
+            ),
+        ] {
+            let report = index.replay_journal(vec![envelope(sequence, record)]);
+            assert_eq!(report.applied, 0, "{:?}", report.conflicts);
+            assert_eq!(report.conflicts[0].kind, ConflictKind::InvalidRecord);
+            assert_eq!(index.files[&file.id].revision, 2);
+            assert_eq!(index.files[&file.id].name, "a.jpg");
+            assert_eq!(index.files[&file.id].folder, ROOT_FOLDER_ID);
+        }
+        let report = index.replay_journal(vec![JournalEnvelope {
+            timestamp_unix: 1_700_000_000 + TRASH_GRACE_SECS,
+            ..envelope(
+                7,
+                JournalRecord::FilePurged {
+                    id: file.id,
+                    base_revision: 2,
+                },
+            )
+        }]);
+        assert_eq!(report.applied, 1, "{:?}", report.conflicts);
+        assert!(!index.files.contains_key(&file.id));
+        assert!(index.purged.contains(&file.id));
+        assert!(!index.purging.contains(&file.id));
+    }
+
+    #[test]
+    fn rebuild_part_count_conflict_snapshot_still_loadable() {
+        let dmk = MasterKey::generate();
+        let one = test_file(1, ROOT_FOLDER_ID, "a.jpg", 1);
+        let two = test_file(1, ROOT_FOLDER_ID, "a.jpg", 2);
+        let scanned = vec![
+            ScannedCaption {
+                text: make_caption(
+                    &dmk,
+                    &PartCaption::from_entry([8u8; 16], &one, &one.manifest.parts[0]),
+                )
+                .unwrap(),
+                message_id: 100,
+            },
+            ScannedCaption {
+                text: make_caption(
+                    &dmk,
+                    &PartCaption::from_entry([8u8; 16], &two, &two.manifest.parts[1]),
+                )
+                .unwrap(),
+                message_id: 101,
+            },
+        ];
+        let report = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000);
+        assert!(report.incomplete_files.contains(&[1u8; 16]));
+        let file = &report.index.files[&[1u8; 16]];
+        assert_eq!(file.missing_parts, vec![0, 1]);
+        assert!(file_entry_structure_ok(file));
+        let (_meta, blob) = make_snapshot(
+            &report.index,
+            [8u8; 16],
+            &dmk,
+            1,
+            [0u8; 32],
+            100,
+            b"descriptor",
+        )
+        .unwrap();
+        let snap = read_snapshot(&blob, &dmk, None).unwrap();
+        assert_eq!(snap.index.files[&[1u8; 16]].missing_parts, vec![0, 1]);
     }
 }

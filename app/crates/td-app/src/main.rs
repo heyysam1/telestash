@@ -1333,10 +1333,27 @@ fn spawn_upload_worker(
             }
             if !engine.is_unlocked() {
                 // Remote revoke/block: staged plaintext
+                // goes, and the window must go to the lock
+                // page too. It used to stay on whatever
+                // unlocked page was open, showing stale
+                // account data and still navigable, until
+                // some later action happened to redirect.
+                let state = engine.state.clone();
                 drop(engine);
                 if let Some(message) = cleanup_failure(&dir, Ok(()), clear_plaintext(&dir)) {
                     lock_engine(engine_arc.as_ref()).last_error = Some(message);
                 }
+                let weak2 = weak.clone();
+                let engine2 = engine_arc.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak2.upgrade() {
+                        window.set_page(page_for_state(&state).into());
+                        blank_sensitive(&window);
+                        if let Some(engine) = try_lock_engine(engine2.as_ref()) {
+                            refresh(&window, &engine, "");
+                        }
+                    }
+                });
                 running.abort();
                 return;
             }
@@ -1484,7 +1501,17 @@ fn spawn_manual_sync(
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
                 if let Some(engine) = try_lock_engine(engine.as_ref()) {
-                    refresh(&window, &engine, &status);
+                    // A sync can discover a remote revoke
+                    // and lock the engine; the window must
+                    // leave the unlocked pages with it
+                    // instead of refreshing them in place.
+                    if !engine.is_unlocked() {
+                        window.set_page(page_for_state(&engine.state).into());
+                        blank_sensitive(&window);
+                        refresh(&window, &engine, "");
+                    } else {
+                        refresh(&window, &engine, &status);
+                    }
                 }
             }
         });
@@ -1678,6 +1705,24 @@ fn flush_force_gate(
                 ))
             }
         }
+    }
+}
+
+/// Two-step trash purge confirmation. The arm expires:
+/// it used to be a plain bool, so pressing Delete once,
+/// leaving, and pressing it again hours later deleted
+/// the expired files on what looked like a first press.
+/// Same 120-second window as the tray force gate.
+fn purge_confirm(armed: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    let armed_recently = armed
+        .map(|at| now.duration_since(at) <= std::time::Duration::from_secs(120))
+        .unwrap_or(false);
+    if armed_recently {
+        *armed = None;
+        true
+    } else {
+        *armed = Some(now);
+        false
     }
 }
 
@@ -1921,7 +1966,7 @@ fn run_action(
     mount_backend: &MountBackendShared,
     folder_mount: &FolderMountSlot,
     action: &str,
-    purge_armed: &mut bool,
+    purge_armed: &mut Option<std::time::Instant>,
     logo_pending_existing: &mut Option<bool>,
 ) -> GatedOutcome {
     let mut outcome = GatedOutcome::default();
@@ -2081,15 +2126,13 @@ fn run_action(
                 status = "File restored".into();
             }
             "trash-purge" => {
-                if !*purge_armed {
-                    *purge_armed = true;
+                if purge_confirm(purge_armed, std::time::Instant::now()) {
+                    let count = engine.purge_trash(now_unix(), true)?;
+                    status = format!("{count} file(s) deleted forever");
+                } else {
                     status =
                         "Press again to confirm. Files older than 30 days will be deleted forever, and only the channel owner can do this."
                             .into();
-                } else {
-                    *purge_armed = false;
-                    let count = engine.purge_trash(now_unix(), true)?;
-                    status = format!("{count} file(s) deleted forever");
                 }
             }
             a if a.starts_with("version-restore-") => {
@@ -2466,6 +2509,27 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         }
     };
     td_app::diag::log_event(&dir, now_unix(), "app-start", env!("CARGO_PKG_VERSION"));
+    // The installer's Start with Windows choice, applied
+    // once and before the --autostart gate below: an
+    // unticked box must turn the setting (and any per-user
+    // Run entry an earlier toggle left) off, and a ticked
+    // box must turn the setting on so the gate lets the
+    // machine entry start the app. Without this the
+    // Settings toggle and the Run entries disagreed after
+    // every reinstall, and after a silent install the
+    // first launch could be the autostart entry itself,
+    // turned away by the old setting before the choice
+    // was ever applied.
+    if let Some(choice) = td_app::install::take_autostart_choice() {
+        let mut settings = Settings::load(&dir.join("settings.txt"));
+        if settings.autostart != choice {
+            settings.autostart = choice;
+            let _ = settings.save(&dir.join("settings.txt"));
+        }
+        if !choice {
+            let _ = set_autostart(false);
+        }
+    }
     if std::env::args().any(|a| a == "--autostart") {
         let (settings, settings_error) = Settings::load_reported(&dir.join("settings.txt"));
         if let Some(error) = settings_error {
@@ -2835,8 +2899,48 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // the user on Account, Health and Trash until the
         // next refresh happened to replace it.
         let weak = window.as_weak();
+        let eng = engine.clone();
         window.on_navigate(move |page| {
             if let Some(window) = weak.upgrade() {
+                // Unlocked pages are only for the unlocked
+                // app. After a remote revoke or any other
+                // lock the window may still sit on one;
+                // navigating between them showed stale
+                // account data instead of the lock page.
+                let unlocked_page = matches!(
+                    page.as_str(),
+                    "main"
+                        | "storage"
+                        | "activity"
+                        | "queue"
+                        | "account"
+                        | "devices"
+                        | "device"
+                        | "channel"
+                        | "codes"
+                        | "settings"
+                        | "health"
+                        | "trash"
+                        | "versions"
+                );
+                if unlocked_page {
+                    // Try, not take: a worker holding the
+                    // engine across network work must not
+                    // freeze the window for a page change.
+                    // Refusing the navigation while busy is
+                    // safe; allowing it unchecked is what
+                    // left locked data navigable.
+                    let Some(engine) = try_lock_engine(eng.as_ref()) else {
+                        window.set_status_text("Still working...".into());
+                        return;
+                    };
+                    if !engine.is_unlocked() {
+                        window.set_page(page_for_state(&engine.state).into());
+                        blank_sensitive(&window);
+                        refresh(&window, &engine, "");
+                        return;
+                    }
+                }
                 window.set_status_text("".into());
                 window.set_show_remove_warning(false);
                 if page.as_str() != "setup-channel" {
@@ -2853,7 +2957,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     // Two-step action state (trash purge arm, logo prompt
     // origin), shared with the gated worker that now runs
     // actions off the UI thread.
-    let action_state = Arc::new(Mutex::new((false, None::<bool>)));
+    let action_state = Arc::new(Mutex::new((None::<std::time::Instant>, None::<bool>)));
     let activity = last_activity.clone();
     let mount_backend_action = mount_backend.clone();
     let folder_mount_action = folder_mount.clone();
@@ -2935,64 +3039,75 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             let weak2 = window.as_weak();
             let gate = net_action_running.clone();
             std::thread::spawn(move || {
-                struct GateGuard(Arc<AtomicBool>);
-                impl Drop for GateGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
+                // The gate is released in the completion,
+                // after the result is on screen, like the
+                // submit gate. It used to drop at the end
+                // of this worker, before the queued
+                // completion ran, so a second check could
+                // start and the first result then landed
+                // over it. A panic still reports instead
+                // of leaving the gate held forever.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (status, health_text) = if health {
+                        let (summary, rows) =
+                            td_app::engine::Engine::health_check_shared(&eng2, now_unix());
+                        (
+                            summary,
+                            Some(
+                                rows.iter()
+                                    .map(|(label, value)| format!("{label}: {value}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ),
+                        )
+                    } else {
+                        match td_app::engine::Engine::refresh_admins_shared(&eng2) {
+                            Ok(admins) => (format!("{} admin", admins.len()), None),
+                            Err(e) => (e.to_string(), None),
+                        }
+                    };
+                    {
+                        let mut engine = lock_engine(eng2.as_ref());
+                        let _ = engine.save_local_state(&dir3);
                     }
-                }
-                let _gate_guard = GateGuard(gate.clone());
-                let (status, health_text) = if health {
-                    let (summary, rows) =
-                        td_app::engine::Engine::health_check_shared(&eng2, now_unix());
+                    (status, health_text)
+                }));
+                let (status, health_text) = outcome.unwrap_or_else(|_| {
                     (
-                        summary,
-                        Some(
-                            rows.iter()
-                                .map(|(label, value)| format!("{label}: {value}"))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        ),
+                        "That check stopped partway through. Try again".to_string(),
+                        None,
                     )
-                } else {
-                    match td_app::engine::Engine::refresh_admins_shared(&eng2) {
-                        Ok(admins) => (format!("{} admin", admins.len()), None),
-                        Err(e) => (e.to_string(), None),
-                    }
-                };
-                {
-                    let mut engine = lock_engine(eng2.as_ref());
-                    let _ = engine.save_local_state(&dir3);
-                }
-                let _ = slint::invoke_from_event_loop(move || {
+                });
+                let gate2 = gate.clone();
+                let invoked = slint::invoke_from_event_loop(move || {
+                    gate2.store(false, Ordering::SeqCst);
                     if let Some(window) = weak2.upgrade() {
                         // Only show a health result while
                         // still unlocked: it may have finished
-                        // after a lock, and setting it first
-                        // leaked the pre-lock result when the
-                        // engine was busy and refresh (which
-                        // blanks it) could not run.
-                        let locked_engine = try_lock_engine(eng2.as_ref());
-                        if locked_engine.is_none() && health_text.is_some() {
-                            window.set_health_status("Not checked".into());
-                            window.set_health_ok(false);
-                        }
-                        if let Some(engine) = locked_engine {
-                            if engine.is_unlocked() {
-                                if let Some(text) = health_text {
-                                    window.set_health_text(text.into());
-                                    window.set_health_ok(status == "All good");
-                                    window.set_health_status(status.clone().into());
-                                }
+                        // after a lock. The engine lock is
+                        // taken, not tried: try_lock dropped
+                        // the finished result whenever another
+                        // worker held the engine, leaving the
+                        // page on "Checking..." or resetting
+                        // it to "Not checked" with no result.
+                        let engine = lock_engine(eng2.as_ref());
+                        if engine.is_unlocked() {
+                            if let Some(text) = health_text {
+                                window.set_health_text(text.into());
+                                window.set_health_ok(status == "All good");
+                                window.set_health_status(status.clone().into());
                             }
-                            if engine.is_unlocked() {
-                                refresh(&window, &engine, &status);
-                            } else {
-                                refresh(&window, &engine, "");
-                            }
+                            refresh(&window, &engine, &status);
+                        } else {
+                            window.set_page(page_for_state(&engine.state).into());
+                            blank_sensitive(&window);
+                            refresh(&window, &engine, "");
                         }
                     }
                 });
+                if invoked.is_err() {
+                    gate.store(false, Ordering::SeqCst);
+                }
             });
             if health {
                 window.set_health_status("Checking...".into());
@@ -3811,10 +3926,10 @@ mod tests {
     use super::{
         action_requires_unlock, autostart_entry_matches, cleanup_failure, clear_channel_sync_error,
         clear_plaintext, compose_status, flush_force_gate, last_sync_text, lock_recover,
-        note_channel_sync_error, resolve_api_config, save_recovery_codes_to, setup_submit_stale,
-        startup_final_status, submit_requires_unlock, sync_input_should_update, tray_settings_page,
-        write_user_sid_path, AppTransport, ChannelTransport, Engine, SetupState,
-        SyncRunningPanicGuard, UploadWorkerGate,
+        note_channel_sync_error, purge_confirm, resolve_api_config, save_recovery_codes_to,
+        setup_submit_stale, startup_final_status, submit_requires_unlock, sync_input_should_update,
+        tray_settings_page, write_user_sid_path, AppTransport, ChannelTransport, Engine,
+        SetupState, SyncRunningPanicGuard, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
 
@@ -3972,6 +4087,21 @@ mod tests {
         // Success clears the arm.
         flush_force_gate(&mut armed, Ok(()), "Quit", t0).unwrap();
         assert!(armed.is_none());
+    }
+
+    #[test]
+    fn purge_confirmation_arm_expires() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut armed = None;
+        // First press only arms.
+        assert!(!purge_confirm(&mut armed, t0));
+        // Second press soon after confirms and disarms.
+        assert!(purge_confirm(&mut armed, t0 + Duration::from_secs(5)));
+        assert!(armed.is_none());
+        // A stale arm warns again instead of deleting.
+        assert!(!purge_confirm(&mut armed, t0));
+        assert!(!purge_confirm(&mut armed, t0 + Duration::from_secs(121)));
     }
 
     #[test]

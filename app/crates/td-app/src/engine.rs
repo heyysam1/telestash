@@ -3293,14 +3293,14 @@ impl<T: ChannelTransport> Engine<T> {
             return;
         };
         let drive_id = descriptor.drive_id;
-        let sequence = self.known_snapshot_sequence.max(self.snapshot_sequence);
-        let hash = if self.snapshot_sequence >= self.known_snapshot_sequence
-            && self.snapshot_sequence > 0
-        {
-            self.snapshot_hash
-        } else {
-            self.known_snapshot_hash
-        };
+        // Only the trusted known head may be remembered. The
+        // observed snapshot_sequence/snapshot_hash can name a
+        // forked or rolled-back snapshot that load rejected;
+        // promoting it here (save/reset) would persist the fork
+        // as the anchor and clear the rollback check on restart.
+        // Legitimate promotion sets known_* first (load/commit).
+        let sequence = self.known_snapshot_sequence;
+        let hash = self.known_snapshot_hash;
         let generation = self.known_descriptor_generation;
         let head = self.known_heads.entry(drive_id).or_default();
         if sequence > head.snapshot_sequence {
@@ -4339,10 +4339,26 @@ impl<T: ChannelTransport> Engine<T> {
         self.index_incomplete = false;
         let restrictions_were_unknown = self.restrictions_unknown;
         self.restrictions_unknown = false;
-        if let Err(e) = self.post_snapshot(now) {
+        // Creator account plus passphrase were verified above, so
+        // the repair snapshot may anchor even a restricted device.
+        // Without the bypass prepare_snapshot silently posts
+        // nothing for a restricted device and the corrupt journals
+        // below would be deleted with no snapshot anchoring state.
+        let sequence_before = self.snapshot_sequence;
+        self.snapshot_anchor_bypass = true;
+        let snapshot_result = self.post_snapshot(now);
+        self.snapshot_anchor_bypass = false;
+        if let Err(e) = snapshot_result {
             self.index_incomplete = true;
             self.restrictions_unknown = restrictions_were_unknown;
             return Err(e);
+        }
+        if self.snapshot_sequence <= sequence_before {
+            self.index_incomplete = true;
+            self.restrictions_unknown = restrictions_were_unknown;
+            return Err(state_err(
+                "The repair snapshot was not set; no journals were deleted",
+            ));
         }
         let delete_ids = std::mem::take(&mut self.journal_repair_delete_ids);
         if !delete_ids.is_empty() {
@@ -4673,11 +4689,25 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         let descriptor = candidates.first().map(|(_, _, d)| d.clone());
-        if self
+        // Choosing a channel while unlocked must lock the current
+        // drive first (session, cache, lock generation), not just
+        // drop the DMK: staged mount work keyed by lock_generation
+        // could otherwise resume after re-unlock, and a different
+        // channel kept the old drive's session restorable.
+        let switching_drive = self
             .channel
             .as_ref()
             .is_some_and(|old| old.id != channel.id)
-        {
+            || (self.descriptor.is_some()
+                && self.descriptor.as_ref().map(|d| d.drive_id)
+                    != descriptor.as_ref().map(|d| d.drive_id));
+        if self.dmk.is_some() {
+            self.lock();
+        }
+        if switching_drive {
+            // Same channel but a different (or vanished) vault:
+            // the old index, devices, pending uploads and snapshot
+            // head belong to the old drive and must not carry over.
             self.reset_drive_state();
             self.descriptor_scan_truncated = scan_was_truncated;
             if unreadable_newer {
@@ -4687,16 +4717,6 @@ impl<T: ChannelTransport> Engine<T> {
                     None => warning.to_string(),
                 });
             }
-        } else if self.dmk.is_some() {
-            if let Some(old) = &self.descriptor {
-                let target = format!("drive-{}", hex(&old.drive_id));
-                if let Err(e) = self.session_store.clear(&target) {
-                    self.session_error = Some(e.to_string());
-                    self.session_clear_failed = true;
-                }
-            }
-            self.dmk = None;
-            self.passphrase_memory = None;
         }
         self.channel = Some(channel);
         if let Some(d) = &descriptor {
@@ -5753,8 +5773,11 @@ impl<T: ChannelTransport> Engine<T> {
                                 .into_iter()
                                 .filter(|env| {
                                     let ok = m.date_unix == 0
-                                        || env.timestamp_unix.saturating_sub(m.date_unix).abs()
-                                            <= td_core::index::TRASH_TIME_SKEW_SECS;
+                                        || env
+                                            .timestamp_unix
+                                            .saturating_sub(m.date_unix)
+                                            .unsigned_abs()
+                                            <= td_core::index::TRASH_TIME_SKEW_SECS as u64;
                                     if !ok {
                                         backdated_journals += 1;
                                     }
@@ -5997,6 +6020,15 @@ impl<T: ChannelTransport> Engine<T> {
         if checkpoint_undecodable {
             self.index_incomplete = true;
         }
+        if snapshot_truncated_unknown {
+            // A truncated snapshot scan may hide a newer snapshot
+            // (and its restrictions). Marking only
+            // restrictions_unknown let load promote the chosen
+            // snapshot to the known head; on restart it then
+            // matched the head exactly and the truncation check
+            // cleared itself.
+            self.index_incomplete = true;
+        }
         let mut journal_gap = false;
         let note_conflicts = |conflicts: &[td_core::index::Conflict],
                               warnings: &mut Vec<String>,
@@ -6077,7 +6109,10 @@ impl<T: ChannelTransport> Engine<T> {
             if snapshot_descriptor_stale {
                 self.index_incomplete = true;
             }
-            if snapshot.meta.sequence >= self.known_snapshot_sequence && !self.index_incomplete {
+            if snapshot.meta.sequence >= self.known_snapshot_sequence
+                && !self.index_incomplete
+                && !snapshot_truncated_unknown
+            {
                 self.known_snapshot_sequence = snapshot.meta.sequence;
                 self.known_snapshot_hash = snapshot.meta.hash;
                 self.remember_known_head();
@@ -6678,6 +6713,16 @@ impl<T: ChannelTransport> Engine<T> {
         if self.snapshot_in_flight {
             self.snapshot_pending = true;
             return Ok(None);
+        }
+        if self.restrictions_unknown {
+            // The anchor bypass waives only this device's own
+            // newly tightened restriction; it must never cement a
+            // registry whose restrictions could not be read, or a
+            // restart would treat the incomplete checkpoint as
+            // authoritative and drop the unknown restrictions.
+            return Err(state_err(
+                "The device limit record could not be read; the snapshot was not set",
+            ));
         }
         if !self.snapshot_anchor_bypass
             && self.devices.devices.contains_key(&self.device_id)
@@ -10748,9 +10793,15 @@ impl<T: ChannelTransport> Engine<T> {
             .collect();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && !live.contains(&path) {
+            let Ok(file_type) = entry.file_type() else {
                 continue;
-            } else if path.is_file() {
+            };
+            if file_type.is_dir() {
+                if !live.contains(&path) {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            } else {
+                // Loose files and symlinks (never followed).
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -15656,5 +15707,193 @@ mod tests {
         let expiry = i64::from_be_bytes(plain[..8].try_into().unwrap());
         assert!(expiry > now_unix() + SESSION_TTL_SECS / 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_known_head_does_not_promote_observed_fork() {
+        let (mut engine, _codes) = setup_engine();
+        let drive_id = engine.descriptor.as_ref().unwrap().drive_id;
+        engine.known_snapshot_sequence = 5;
+        engine.known_snapshot_hash = [5u8; 32];
+        engine.snapshot_sequence = 9;
+        engine.snapshot_hash = [9u8; 32];
+        engine.remember_known_head();
+        let head = engine.known_heads[&drive_id];
+        assert_eq!(head.snapshot_sequence, 5);
+        assert_eq!(head.snapshot_hash, [5u8; 32]);
+        engine.known_snapshot_sequence = 0;
+        engine.known_snapshot_hash = [0u8; 32];
+        engine.remember_known_head();
+        let head = engine.known_heads[&drive_id];
+        assert_eq!(head.snapshot_sequence, 5);
+        assert_eq!(head.snapshot_hash, [5u8; 32]);
+    }
+
+    #[test]
+    fn truncated_snapshot_scan_does_not_promote_chosen_snapshot() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        let descriptor = engine.descriptor.clone().unwrap();
+        let dmk = engine.dmk.clone().unwrap();
+        let checkpoint = encode_checkpoint(
+            &engine.devices,
+            &engine.versions,
+            &engine.index,
+            &engine.pending_purges,
+        );
+        let known_before = engine.known_snapshot_sequence;
+        let (_meta, blob) = make_snapshot_with_checkpoint(
+            &engine.index,
+            descriptor.drive_id,
+            &dmk,
+            known_before + 1,
+            engine.snapshot_hash,
+            200,
+            &descriptor.encode(),
+            &checkpoint,
+        )
+        .unwrap();
+        engine
+            .transport()
+            .post_record(channel_id, "snapshot", &blob)
+            .unwrap();
+        engine
+            .transport()
+            .post_record(channel_id, "truncated-snapshot", b"")
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.restrictions_unknown);
+        assert!(engine.index_incomplete);
+        assert_eq!(engine.snapshot_sequence, known_before + 1);
+        assert_eq!(engine.known_snapshot_sequence, known_before);
+        assert!(!engine.journal_gap_pending());
+        // A second load (restart) must not clear itself by
+        // matching a head promoted from the truncated scan.
+        engine.sync_from_channel().unwrap();
+        assert!(engine.index_incomplete);
+        assert_eq!(engine.known_snapshot_sequence, known_before);
+        engine.transport().messages.retain(|(_, _, caption, _)| {
+            caption != &format!("{RECORD_CAPTION_PREFIX}truncated-snapshot")
+        });
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert_eq!(engine.known_snapshot_sequence, known_before + 1);
+    }
+
+    #[test]
+    fn journal_repair_anchors_snapshot_before_deleting_journals_when_restricted() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        let mut corrupted = b"TDJRNL03".to_vec();
+        corrupted.extend_from_slice(&[7u8; 64]);
+        engine
+            .transport()
+            .post_record(channel_id, "journal", &corrupted)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.journal_gap_pending());
+        let self_id = engine.device_id;
+        engine.devices.devices.get_mut(&self_id).unwrap().read_only = true;
+        engine.restrictions_unknown = true;
+        let count_snapshots = |engine: &Engine<FakeTransport>| {
+            engine
+                .transport()
+                .messages
+                .iter()
+                .filter(|(_, _, caption, _)| caption == &format!("{RECORD_CAPTION_PREFIX}snapshot"))
+                .count()
+        };
+        let snapshots_before = count_snapshots(&engine);
+        engine.accept_journal_gap_and_repair(101).unwrap();
+        assert_eq!(count_snapshots(&engine), snapshots_before + 1);
+        assert!(!engine
+            .transport()
+            .messages
+            .iter()
+            .any(|(_, _, _, bytes)| bytes == &corrupted));
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert!(engine.devices.devices[&self_id].read_only);
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert!(engine.devices.devices[&self_id].read_only);
+    }
+
+    #[test]
+    fn device_anchor_does_not_snapshot_unknown_restrictions() {
+        let (mut engine, _codes) = setup_engine();
+        engine.select_device_at(0).unwrap();
+        let generation_before = engine.descriptor.as_ref().unwrap().generation;
+        let snapshots_before = engine
+            .transport()
+            .messages
+            .iter()
+            .filter(|(_, _, caption, _)| caption == &format!("{RECORD_CAPTION_PREFIX}snapshot"))
+            .count();
+        engine.restrictions_unknown = true;
+        engine.device_control("read-only-on").unwrap();
+        let self_id = engine.device_id;
+        assert!(engine.devices.devices[&self_id].read_only);
+        assert!(engine.descriptor.as_ref().unwrap().generation > generation_before);
+        assert_eq!(
+            engine
+                .transport()
+                .messages
+                .iter()
+                .filter(|(_, _, caption, _)| {
+                    caption == &format!("{RECORD_CAPTION_PREFIX}snapshot")
+                })
+                .count(),
+            snapshots_before,
+            "anchor snapshot cemented an unknown registry"
+        );
+        engine.sync_from_channel().unwrap();
+        assert!(engine.restrictions_unknown);
+        assert!(engine.index_incomplete);
+        assert!(engine.devices.devices[&self_id].read_only);
+    }
+
+    #[test]
+    fn choose_existing_channel_locks_drive_and_resets_on_drive_switch() {
+        let (mut engine, _codes) = setup_engine();
+        let folder = engine.create_folder(ROOT_FOLDER_ID, "Docs", 100).unwrap();
+        let channel = engine.channel.clone().unwrap();
+        let generation_before = engine.lock_generation;
+        assert!(engine.choose_existing_channel(channel.clone()).unwrap());
+        assert!(!engine.is_unlocked());
+        assert!(engine.dmk.is_none());
+        assert!(engine.passphrase_memory.is_none());
+        assert_ne!(engine.lock_generation, generation_before);
+        assert_eq!(engine.state, SetupState::NeedsPassphrase { existing: true });
+        assert!(engine.index.folders.contains_key(&folder));
+        engine.unlock("river lantern mango bridge cloud").unwrap();
+        assert!(engine.index.folders.contains_key(&folder));
+
+        let drive_id = engine.descriptor.as_ref().unwrap().drive_id;
+        engine.descriptor.as_mut().unwrap().drive_id = [9u8; 16];
+        assert!(engine.choose_existing_channel(channel).unwrap());
+        assert!(!engine.is_unlocked());
+        assert_eq!(engine.descriptor.as_ref().unwrap().drive_id, drive_id);
+        assert!(!engine.index.folders.contains_key(&folder));
+    }
+
+    #[test]
+    fn cleanup_orphan_spool_removes_orphan_dirs_keeps_live() {
+        let (mut engine, _codes) = setup_engine();
+        let job = engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"hello", 100)
+            .unwrap();
+        let live = engine.pending[&job].spool_dir.clone();
+        assert!(live.is_dir());
+        let root = engine.spool_root();
+        let orphan = root.join("orphan-test");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("part-0.bin"), b"orphan").unwrap();
+        let loose = root.join("loose.bin");
+        std::fs::write(&loose, b"loose").unwrap();
+        engine.cleanup_orphan_spool();
+        assert!(!orphan.exists(), "orphan spool dir leaked");
+        assert!(!loose.exists());
+        assert!(live.is_dir(), "live spool dir was removed");
+        engine.cancel_upload(job);
     }
 }
