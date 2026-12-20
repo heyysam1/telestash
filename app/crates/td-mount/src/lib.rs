@@ -26,6 +26,16 @@ pub fn volume_free(used_bytes: u64) -> u64 {
     volume_capacity(used_bytes).saturating_sub(used_bytes)
 }
 
+/// Windows FILETIME (100ns ticks since 1601) for a Unix
+/// timestamp. Unknown/pre-epoch times clamp to the Unix
+/// epoch itself: returning 0 showed 1601 in Explorer,
+/// while the FUSE side showed 1970 for the same node.
+pub fn unix_to_filetime(unix: i64) -> u64 {
+    (unix.max(0) as u64)
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Directory,
@@ -232,6 +242,26 @@ impl PendingCleanup {
 
     pub fn retry_flushes(&mut self, mut flush: impl FnMut(&str) -> bool) {
         self.flushes.retain(|path| !flush(path));
+    }
+
+    /// Take the whole queue out so a retry can run its
+    /// (slow, IPC-bound) removes/flushes without holding
+    /// the queue lock and stalling every enqueue behind
+    /// it. Failures go back through `merge`.
+    pub fn take_all(&mut self) -> PendingCleanup {
+        std::mem::take(self)
+    }
+
+    /// Put back the entries a retry could not finish,
+    /// keeping dedup and the cap against anything queued
+    /// while the retry ran.
+    pub fn merge(&mut self, other: PendingCleanup) {
+        for (path, directory) in other.deletes {
+            self.enqueue_delete(path, directory);
+        }
+        for path in other.flushes {
+            self.enqueue_flush(path);
+        }
     }
 }
 
@@ -572,6 +602,31 @@ mod tests {
             pending.enqueue_flush(format!("/f{i}.txt"));
         }
         assert_eq!(pending.flushes.len(), MAX_PENDING_CLEANUP);
+
+        // Take/merge: a retry runs unlocked, failures come
+        // back without duplicating what queued meanwhile.
+        let mut pending = PendingCleanup::new();
+        pending.enqueue_delete("/a.txt".into(), false);
+        pending.enqueue_flush("/b.txt".into());
+        let mut taken = pending.take_all();
+        assert!(pending.is_empty());
+        pending.enqueue_delete("/a.txt".into(), false);
+        taken.retry_deletes(|_, _| false);
+        taken.retry_flushes(|_| false);
+        pending.merge(taken);
+        assert_eq!(pending.deletes.len(), 1);
+        assert_eq!(pending.flushes.len(), 1);
+    }
+
+    #[test]
+    fn filetime_clamps_unknown_to_unix_epoch() {
+        assert_eq!(unix_to_filetime(0), 116_444_736_000_000_000);
+        assert_eq!(unix_to_filetime(-5), unix_to_filetime(0));
+        assert_eq!(
+            unix_to_filetime(1_700_000_000),
+            (1_700_000_000 + 11_644_473_600) * 10_000_000
+        );
+        assert_eq!(unix_to_filetime(i64::MAX), u64::MAX);
     }
 
     #[test]

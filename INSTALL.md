@@ -5,7 +5,14 @@
 
 ## Windows
 
-1. Run `TeleStashSetup.exe`.
+You need Windows 10 or 11 on a 64-bit (x64) PC, administrator
+rights to install, and a Telegram account. Setup also installs
+WinFsp, the separate open-source drive component the Tele Stash
+drive runs on, if it is not already on the PC. Uninstalling
+Tele Stash leaves WinFsp in place, because other programs may
+use it; remove it in Windows Settings if nothing else needs it.
+
+1. Run `TeleStashSetup.exe` and allow the administrator prompt.
 2. Read the agreement window. It explains that a
    **Tele Stash** drive (usually **T:**) will be added to
    File Explorer, that Tele Stash is unofficial and not
@@ -27,10 +34,12 @@ the warning. The app stays; add the drive back any time from
 Settings, **Add drive**, or from the notice at the top of the
 app when no drive is connected.
 
-Uninstalling removes the drive and the background service too;
-nothing is left behind. You will be asked before the local
-cache is deleted. Files in your Telegram channel are never
-touched by uninstall.
+Uninstalling removes the drive and the background service too.
+At the start of uninstall you will be asked whether the local
+cache, and your local sign-in and settings, should also be
+deleted; nothing local is deleted unless you say yes. WinFsp
+stays installed, as above. Files in your Telegram channel are
+never touched by uninstall.
 
 ### Building the installer
 

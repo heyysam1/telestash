@@ -268,16 +268,19 @@ pub struct BackendFs<B: DriveBackend + Send + Sync> {
     detached_counter: AtomicU64,
     paths: Mutex<HashMap<u64, PathEntry>>,
     dir_snapshots: Mutex<DirSnapshots>,
-    /// Serializes path resolution against rename/remove.
-    /// Backend calls already exclude each other through the
-    /// backend RwLock, but the path snapshot before the call
-    /// and the tracked-path update after a rename did not:
-    /// a flush that snapshotted the old path while a rename
-    /// was in flight flushed a name that no longer held the
-    /// staged file and reported success without queueing it.
-    /// Rename/remove take the write side; operations that
-    /// resolve an inode to a path and act on it take the
-    /// read side for the whole resolve-and-act sequence.
+    /// Serializes path resolution against rename/remove:
+    /// the path snapshot before a backend call and the
+    /// tracked-path update after a rename must not race,
+    /// or a flush that snapshotted the old path while a
+    /// rename was in flight flushes a name that no longer
+    /// holds the staged file and reports success without
+    /// queueing it. Rename/remove take the write side;
+    /// operations that resolve an inode to a path and act
+    /// on it take the read side for the whole
+    /// resolve-and-act sequence. Backend calls themselves
+    /// run concurrently (the backend synchronizes
+    /// internally); only prune still takes the backend
+    /// RwLock write side, opportunistically.
     path_serial: RwLock<()>,
 }
 
@@ -314,14 +317,19 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
 
     fn with<T>(
         &self,
-        f: impl FnOnce(&mut dyn DriveBackend) -> Result<T, VfsError>,
+        f: impl FnOnce(&dyn DriveBackend) -> Result<T, VfsError>,
     ) -> Result<T, VfsError> {
-        let mut guard = self.backend.write().unwrap_or_else(|e| e.into_inner());
+        // Read lock even for writes: the backend
+        // synchronizes internally, so a long staging
+        // download in one write no longer stalls every
+        // lookup/read behind the RwLock write side.
+        // Path-level exclusion is path_serial's job.
+        let guard = self.backend.read().unwrap_or_else(|e| e.into_inner());
         if guard.state() == AppState::Locked {
-            let mut off = AppOffBackend { locked: true };
-            f(&mut off)
+            let off = AppOffBackend { locked: true };
+            f(&off)
         } else {
-            f(&mut *guard)
+            f(&*guard)
         }
     }
 
@@ -330,7 +338,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         f: impl FnOnce(&dyn DriveBackend) -> Result<T, VfsError>,
     ) -> Result<T, VfsError> {
         let guard = match self.backend.try_write() {
-            Ok(mut write) => {
+            Ok(write) => {
                 if write.state() != AppState::Locked {
                     write.prune();
                 }
@@ -438,7 +446,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn remember(&self, node: Node, path: &str, counted: bool) -> Node {
-        self.remember_inner(node, path, counted, true)
+        self.remember_inner(node, path, counted, true, None)
     }
 
     fn remember_inner(
@@ -447,6 +455,12 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         path: &str,
         counted: bool,
         inherit_metadata: bool,
+        // Prebuilt folded-path -> ino index of entries
+        // carrying inheritable metadata, for batch callers
+        // (readdir): scanning every tracked path, folding
+        // each, for every listed entry made a big folder
+        // listing quadratic.
+        inherit_index: Option<&mut HashMap<String, u64>>,
     ) -> Node {
         if node.ino != ROOT_INO {
             let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -459,6 +473,21 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                     .is_some_and(|e| e.perm.is_some() || e.mtime.is_some())
             {
                 None
+            } else if let Some(index) = inherit_index {
+                index
+                    .remove(&fold_path(path))
+                    .filter(|source| *source != node.ino)
+                    .and_then(|source| {
+                        paths.get_mut(&source).map(|e| {
+                            (
+                                source,
+                                e.perm.take(),
+                                e.atime.take(),
+                                e.mtime.take(),
+                                e.crtime.take(),
+                            )
+                        })
+                    })
             } else {
                 let folded = fold_path(path);
                 paths
@@ -685,7 +714,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             .filter(|entry| entry.detached_name.is_some())
             .map(|entry| fold_path(&entry.path))
             .collect();
-        Ok(entries
+        let entries: Vec<Node> = entries
             .into_iter()
             .filter(|node| !tracked.contains(&fold_path(&join_path(&path, &node.name))))
             .filter(|node| {
@@ -699,9 +728,26 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                     true
                 }
             })
+            .collect::<Vec<_>>();
+        let mut inherit_index: HashMap<String, u64> = self
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, e)| {
+                e.detached_name.is_none()
+                    && (e.perm.is_some()
+                        || e.atime.is_some()
+                        || e.mtime.is_some()
+                        || e.crtime.is_some())
+            })
+            .map(|(ino, e)| (fold_path(&e.path), *ino))
+            .collect();
+        Ok(entries
+            .into_iter()
             .map(|node| {
                 let child = join_path(&path, &node.name);
-                self.remember(node, &child, false)
+                self.remember_inner(node, &child, false, true, Some(&mut inherit_index))
             })
             .collect())
     }
@@ -807,7 +853,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
             return Err(VfsError::AlreadyExists);
         }
         let node = self.with(|b| b.create(&path, directory))?;
-        let node = self.remember_inner(node, &path, true, false);
+        let node = self.remember_inner(node, &path, true, false, None);
         let perm = (mode & 0o777) as u16;
         let default_perm = if directory { 0o755 } else { 0o644 };
         if let Some(entry) = self
@@ -1609,10 +1655,10 @@ mod backend_tests {
 
     #[derive(Default)]
     struct FakeBackend {
-        files: HashMap<String, Vec<u8>>,
-        dirs: Vec<String>,
-        locked: bool,
-        fail_remove: bool,
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        dirs: Mutex<Vec<String>>,
+        locked: std::sync::atomic::AtomicBool,
+        fail_remove: std::sync::atomic::AtomicBool,
         flushed: Mutex<Vec<String>>,
         inos: Mutex<HashMap<String, u64>>,
         next_ino: AtomicU64,
@@ -1630,7 +1676,7 @@ mod backend_tests {
             ino
         }
         fn node(&self, path: &str) -> Result<Node, VfsError> {
-            if path == "/" || self.dirs.iter().any(|d| d == path) {
+            if path == "/" || self.dirs.lock().unwrap().iter().any(|d| d == path) {
                 return Ok(Node {
                     ino: if path == "/" { ROOT_INO } else { 10 },
                     kind: NodeKind::Directory,
@@ -1641,6 +1687,8 @@ mod backend_tests {
             }
             let size = self
                 .files
+                .lock()
+                .unwrap()
                 .iter()
                 .find(|(key, _)| fold_eq(key, path))
                 .map(|(_, data)| data.len() as u64)
@@ -1665,22 +1713,29 @@ mod backend_tests {
                 return Err(VfsError::NotFound);
             }
             let mut out = Vec::new();
-            for dir in self.dirs.clone() {
+            // Bind first: a lock guard temporary in the
+            // for-loop head lives for the whole loop and
+            // node() would deadlock re-locking it.
+            let dirs = self.dirs.lock().unwrap().clone();
+            for dir in dirs {
                 out.push(self.node(&dir)?);
             }
-            for file in self.files.keys().cloned().collect::<Vec<_>>() {
+            let files: Vec<String> = self.files.lock().unwrap().keys().cloned().collect();
+            for file in files {
                 out.push(self.node(&file)?);
             }
             Ok(out)
         }
         fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
-            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let files = self.files.lock().unwrap();
+            let data = files.get(path).ok_or(VfsError::NotFound)?;
             let start = (offset as usize).min(data.len());
             let end = data.len().min(start + size as usize);
             Ok(data[start..end].to_vec())
         }
-        fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-            let buf = self.files.entry(path.to_string()).or_default();
+        fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+            let mut files = self.files.lock().unwrap();
+            let buf = files.entry(path.to_string()).or_default();
             let end = offset as usize + data.len();
             if buf.len() < end {
                 buf.resize(end, 0);
@@ -1688,57 +1743,59 @@ mod backend_tests {
             buf[offset as usize..end].copy_from_slice(data);
             Ok(data.len() as u32)
         }
-        fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
             if directory {
-                self.dirs.push(path.to_string());
+                self.dirs.lock().unwrap().push(path.to_string());
             } else {
-                self.files.entry(path.to_string()).or_default();
+                self.files
+                    .lock()
+                    .unwrap()
+                    .entry(path.to_string())
+                    .or_default();
             }
             self.node(path)
         }
-        fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
-            if self.fail_remove {
+        fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
+            if self.fail_remove.load(Ordering::Relaxed) {
                 return Err(VfsError::Io);
             }
             if directory {
-                self.dirs.retain(|d| d != path);
+                self.dirs.lock().unwrap().retain(|d| d != path);
                 Ok(())
             } else {
-                let key = self
-                    .files
+                let mut files = self.files.lock().unwrap();
+                let key = files
                     .keys()
                     .find(|key| fold_eq(key, path))
                     .cloned()
                     .ok_or(VfsError::NotFound)?;
                 self.inos.lock().unwrap().remove(&key);
-                self.files
-                    .remove(&key)
-                    .map(|_| ())
-                    .ok_or(VfsError::NotFound)
+                files.remove(&key).map(|_| ()).ok_or(VfsError::NotFound)
             }
         }
-        fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
+        fn rename(&self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
             if let Some(gate) = self.rename_gate.clone() {
                 gate.wait_inside_rename();
             }
-            let key = self
-                .files
+            let mut files = self.files.lock().unwrap();
+            let key = files
                 .keys()
                 .find(|key| fold_eq(key, from))
                 .cloned()
                 .ok_or(VfsError::NotFound)?;
-            let data = self.files.remove(&key).ok_or(VfsError::NotFound)?;
+            let data = files.remove(&key).ok_or(VfsError::NotFound)?;
             {
                 let mut inos = self.inos.lock().unwrap();
                 if let Some(ino) = inos.remove(&key) {
                     inos.insert(to.to_string(), ino);
                 }
             }
-            self.files.insert(to.to_string(), data);
+            files.insert(to.to_string(), data);
             Ok(())
         }
-        fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
-            let buf = self.files.entry(path.to_string()).or_default();
+        fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
+            let mut files = self.files.lock().unwrap();
+            let buf = files.entry(path.to_string()).or_default();
             buf.resize(size as usize, 0);
             Ok(())
         }
@@ -1747,7 +1804,7 @@ mod backend_tests {
             Ok(())
         }
         fn state(&self) -> AppState {
-            if self.locked {
+            if self.locked.load(Ordering::Relaxed) {
                 AppState::Locked
             } else {
                 AppState::Ready
@@ -1936,18 +1993,28 @@ mod backend_tests {
         let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"hello").unwrap();
         fs.remove_ino(ROOT_INO, "note.txt", false).unwrap();
-        backend.lock().unwrap().fail_remove = true;
+        backend
+            .lock()
+            .unwrap()
+            .fail_remove
+            .store(true, Ordering::Relaxed);
         fs.release_ino(file.ino);
         fs.forget_ino(file.ino, 1);
         assert!(backend
             .lock()
             .unwrap()
             .files
+            .lock()
+            .unwrap()
             .keys()
             .any(|path| path.contains(DETACHED_PREFIX)));
-        backend.lock().unwrap().fail_remove = false;
+        backend
+            .lock()
+            .unwrap()
+            .fail_remove
+            .store(false, Ordering::Relaxed);
         assert_eq!(fs.lookup_ino(ROOT_INO, "note.txt"), Err(VfsError::NotFound));
-        assert!(backend.lock().unwrap().files.is_empty());
+        assert!(backend.lock().unwrap().files.lock().unwrap().is_empty());
         assert_eq!(fs.read_ino(file.ino, 0, 5), Err(VfsError::NotFound));
     }
 
@@ -1957,7 +2024,11 @@ mod backend_tests {
         let fs = BackendFs::new(backend.clone());
         let file = fs.create_ino(ROOT_INO, "secret.txt", false, 0o644).unwrap();
         fs.write_ino(file.ino, 0, b"secret").unwrap();
-        backend.lock().unwrap().locked = true;
+        backend
+            .lock()
+            .unwrap()
+            .locked
+            .store(true, Ordering::Relaxed);
 
         let root = fs.lookup_ino(ROOT_INO, ".").unwrap();
         assert_eq!(root.ino, ROOT_INO);
@@ -2349,7 +2420,11 @@ mod backend_tests {
         let fs = BackendFs::new(backend.clone());
         fs.create_ino(ROOT_INO, "secret.txt", false, 0o644).unwrap();
         let fh = fs.opendir_ino(ROOT_INO).unwrap();
-        backend.lock().unwrap().locked = true;
+        backend
+            .lock()
+            .unwrap()
+            .locked
+            .store(true, Ordering::Relaxed);
         // A pre-lock snapshot must not keep serving names.
         let rows = fs.readdir_entries(ROOT_INO, fh, 0).unwrap();
         assert_eq!(names(&rows), vec![".", ".."]);

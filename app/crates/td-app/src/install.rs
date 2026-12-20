@@ -580,6 +580,60 @@ fn system32_exe(name: &str) -> std::path::PathBuf {
     windir.join("System32").join(name)
 }
 
+/// reg.exe writes in the console output code page, not
+/// UTF-8: decoding its stdout as UTF-8 mangled every
+/// non-ASCII registry value (a drive icon path under a
+/// non-ASCII user name), and the mangled text was then
+/// backed up and "restored" over the user's real value.
+/// Decode with the console code page instead.
+#[cfg(windows)]
+fn decode_reg_output(bytes: &[u8]) -> String {
+    const CP_UTF8: u32 = 65_001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte: *const u8,
+            multi_byte_len: i32,
+            wide: *mut u16,
+            wide_len: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let codepage = GetConsoleOutputCP();
+        if codepage == 0 || codepage == CP_UTF8 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let needed = MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        wide.truncate(written as usize);
+        String::from_utf16_lossy(&wide)
+    }
+}
+
 #[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
@@ -589,11 +643,11 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(decode_reg_output(&out.stdout))
     } else {
         Err(format!(
             "Could not write to the registry: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            decode_reg_output(&out.stderr).trim()
         ))
     }
 }
