@@ -565,6 +565,24 @@ fn file_matches_hash(path: &Path, manifest: &td_core::parts::Manifest) -> bool {
     }
 }
 
+/// Cache reader pins and pending deletions share one lock: with
+/// separate locks a pin could land between the pinned check and
+/// the delete (or between the last release and the pending check),
+/// deleting a file a reader was about to use or leaking the
+/// pending deletion forever.
+#[derive(Default)]
+struct CachePinState {
+    counts: HashMap<PathBuf, usize>,
+    delete_pending: std::collections::HashSet<PathBuf>,
+}
+
+enum CacheDeleteOutcome {
+    Deleted,
+    Missing,
+    Pinned,
+    Failed(std::io::Error),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VerifiedCacheFile {
     len: u64,
@@ -762,6 +780,7 @@ pub(crate) fn is_valid_sid_string(sid: &str) -> bool {
     }
     let number = |part: &str, max: u64| {
         !part.is_empty()
+            && (part.len() == 1 || !part.starts_with('0'))
             && part.bytes().all(|b| b.is_ascii_digit())
             && part.parse::<u64>().is_ok_and(|value| value <= max)
     };
@@ -2403,6 +2422,8 @@ pub struct Engine<T: ChannelTransport> {
     dmk: Option<MasterKey>,
     passphrase_memory: Option<zeroize::Zeroizing<String>>,
     unlocked_via_recovery: bool,
+    unlock_failures: u32,
+    unlock_not_before_unix: i64,
     pending_codes: Vec<String>,
     pending: HashMap<u64, PendingUpload>,
     pending_sealed: Option<Vec<u8>>,
@@ -2437,8 +2458,7 @@ pub struct Engine<T: ChannelTransport> {
     purged_file_ids: std::collections::BTreeSet<FileId>,
     pub cache_dir: Option<PathBuf>,
     verified_cache: Mutex<HashMap<PathBuf, VerifiedCacheFile>>,
-    cache_pins: Mutex<HashMap<PathBuf, usize>>,
-    cache_delete_pending: Mutex<std::collections::HashSet<PathBuf>>,
+    cache_pins: Mutex<CachePinState>,
     #[cfg(test)]
     cache_hash_checks: usize,
     pub spool_dir: Option<PathBuf>,
@@ -2916,6 +2936,8 @@ impl<T: ChannelTransport> Engine<T> {
             dmk: None,
             passphrase_memory: None,
             unlocked_via_recovery: false,
+            unlock_failures: 0,
+            unlock_not_before_unix: 0,
             pending_codes: Vec::new(),
             pending: HashMap::new(),
             pending_sealed: None,
@@ -2950,8 +2972,7 @@ impl<T: ChannelTransport> Engine<T> {
             purged_file_ids: Default::default(),
             cache_dir: None,
             verified_cache: Mutex::new(HashMap::new()),
-            cache_pins: Mutex::new(HashMap::new()),
-            cache_delete_pending: Mutex::new(std::collections::HashSet::new()),
+            cache_pins: Mutex::new(CachePinState::default()),
             #[cfg(test)]
             cache_hash_checks: 0,
             spool_dir: None,
@@ -3225,12 +3246,11 @@ impl<T: ChannelTransport> Engine<T> {
                 candidates.push((d.generation, m.message_id, d, anchor));
             }
         }
-        if candidates
-            .iter()
-            .any(|(_, _, d, _)| self.known_heads.contains_key(&d.drive_id))
-        {
-            candidates.retain(|(_, _, d, _)| self.known_heads.contains_key(&d.drive_id));
-        }
+        // Do not filter to known drive_ids: a channel whose vault
+        // was recreated (new drive_id) next to a superseded known
+        // descriptor would hide the real vault entirely. The cap
+        // below bounds flood candidates, and authenticity is
+        // verified against the passphrase/recovery code on unlock.
         let mut deduped: Vec<(u64, i64, VaultDescriptor, bool)> = Vec::new();
         let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
         for (generation, message_id, descriptor, anchor) in candidates {
@@ -4176,7 +4196,15 @@ impl<T: ChannelTransport> Engine<T> {
             self.devices = before;
             return Err(e);
         }
-        self.anchor_descriptor_generation()?;
+        if let Err(e) = self.anchor_descriptor_generation() {
+            // The tightening journal is already posted; a failed
+            // anchor must not leave a self-blocked/revoked/removed
+            // device unlocked in this session.
+            if id == self.device_id && matches!(control, "block" | "revoke" | "remove") {
+                self.lock();
+            }
+            return Err(e);
+        }
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -4303,6 +4331,9 @@ impl<T: ChannelTransport> Engine<T> {
         self.expected_snapshot_head_hash = None;
         if let Err(e) = self.save_local_state(&dir) {
             self.known_head_unreadable = true;
+            self.restrictions_unknown = true;
+            self.index_incomplete = true;
+            self.lock();
             return Err(e);
         }
         Ok(())
@@ -4368,6 +4399,7 @@ impl<T: ChannelTransport> Engine<T> {
                 Ok(_) => {
                     self.journal_repair_delete_ids = delete_ids;
                     self.index_incomplete = true;
+                    self.restrictions_unknown = restrictions_were_unknown;
                     return Err(state_err(
                         "Not all corrupt journals could be deleted; try again with the owner account",
                     ));
@@ -4375,6 +4407,7 @@ impl<T: ChannelTransport> Engine<T> {
                 Err(e) => {
                     self.journal_repair_delete_ids = delete_ids;
                     self.index_incomplete = true;
+                    self.restrictions_unknown = restrictions_were_unknown;
                     return Err(e);
                 }
             }
@@ -4388,6 +4421,8 @@ impl<T: ChannelTransport> Engine<T> {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.index_incomplete = true;
+                self.journal_gap_only = true;
+                self.restrictions_unknown = restrictions_were_unknown;
                 Err(e)
             }
         }
@@ -4826,12 +4861,12 @@ impl<T: ChannelTransport> Engine<T> {
         let scan_truncated = messages
             .iter()
             .any(|m| m.caption.strip_prefix(RECORD_CAPTION_PREFIX) == Some("truncated-descriptor"));
-        let current_known = self.known_heads.contains_key(&current.drive_id);
-        let mut candidates: Vec<(u64, i64, VaultDescriptor)> = self
-            .collect_descriptor_candidates(&messages, scan_truncated)
-            .into_iter()
-            .filter(|(_, _, d)| !current_known || d.drive_id == current.drive_id)
-            .collect();
+        // Keep descriptors for other drive_ids as unlock
+        // candidates (a recreated vault next to a superseded known
+        // descriptor must stay reachable); only same-drive
+        // candidates may replace the current descriptor below.
+        let mut candidates: Vec<(u64, i64, VaultDescriptor)> =
+            self.collect_descriptor_candidates(&messages, scan_truncated);
         if candidates.is_empty() {
             return true;
         }
@@ -4862,14 +4897,44 @@ impl<T: ChannelTransport> Engine<T> {
                 )
             });
         }
-        if candidates[0].0 >= current.generation {
-            self.descriptor = Some(candidates[0].2.clone());
+        if let Some((generation, _, newest_same_drive)) = candidates
+            .iter()
+            .find(|(_, _, d)| d.drive_id == current.drive_id)
+        {
+            if *generation >= current.generation {
+                self.descriptor = Some(newest_same_drive.clone());
+            }
         }
         self.descriptor_candidates = candidates.into_iter().map(|(_, _, d)| d).collect();
         true
     }
 
+    fn check_unlock_throttle(&self) -> Result<()> {
+        let wait = self.unlock_not_before_unix.saturating_sub(now_unix());
+        if wait > 0 {
+            return Err(state_err(&format!(
+                "Too many failed unlock attempts; try again in {wait} seconds"
+            )));
+        }
+        Ok(())
+    }
+
+    fn note_unlock_failure(&mut self) {
+        self.unlock_failures = self.unlock_failures.saturating_add(1);
+        if self.unlock_failures >= 5 {
+            let shift = (self.unlock_failures - 5).min(6);
+            let delay = (5i64 << shift).min(300);
+            self.unlock_not_before_unix = now_unix().saturating_add(delay);
+        }
+    }
+
+    fn note_unlock_success(&mut self) {
+        self.unlock_failures = 0;
+        self.unlock_not_before_unix = 0;
+    }
+
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
+        self.check_unlock_throttle()?;
         let local_descriptor_encode = self.descriptor.as_ref().map(|d| d.encode());
         if !self.refresh_descriptor_from_channel() {
             return Err(state_err(
@@ -4941,6 +5006,7 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         let Some((descriptor, dmk)) = chosen else {
+            self.note_unlock_failure();
             return Err(state_err(if opened_but_tampered {
                 "The vault descriptor does not match; it may be corrupt"
             } else if argon2_budget_exhausted || self.descriptor_scan_truncated {
@@ -4997,6 +5063,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.ensure_self_not_blocked()?;
         self.restore_pending();
         self.save_session();
+        self.note_unlock_success();
         self.upgrade_descriptor_verifier();
         Ok(())
     }
@@ -5137,6 +5204,7 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     pub fn unlock_with_recovery_code(&mut self, code: &str) -> Result<()> {
+        self.check_unlock_throttle()?;
         let channel = self
             .channel
             .clone()
@@ -5219,6 +5287,7 @@ impl<T: ChannelTransport> Engine<T> {
             }
         }
         let Some((original, dmk, redeemed_index)) = chosen else {
+            self.note_unlock_failure();
             if argon2_budget_exhausted && failure.is_none() {
                 return Err(state_err(
                     "The vault descriptor scan was cut off at the limit; the real descriptor may be outside the scan",
@@ -5450,7 +5519,17 @@ impl<T: ChannelTransport> Engine<T> {
                     if lost_race || unknown_earlier {
                         let delete_result = self.transport().delete_messages(channel.id, &[posted]);
                         let deleted = matches!(delete_result, Ok(n) if n >= 1);
-                        if !deleted && !lost_race {
+                        if !deleted && lost_race {
+                            // Our fork descriptor (code marked used)
+                            // is still in the channel, so the same
+                            // code cannot simply be tried again.
+                            self.refresh_descriptor_from_channel();
+                            self.dmk = None;
+                            self.state = SetupState::NeedsPassphrase { existing: true };
+                            return Err(state_err(
+                                "The vault changed on another device and the recovery descriptor could not be removed; the code may have been used. Try your passphrase or the next code",
+                            ));
+                        } else if !deleted && !lost_race {
                             self.last_error = Some(
                                 "Recovery code verification did not complete, but the drive was unlocked because the code has been used"
                                     .to_string(),
@@ -5493,6 +5572,7 @@ impl<T: ChannelTransport> Engine<T> {
         self.register_self_device(now_unix(), true);
         self.restore_pending();
         self.save_session();
+        self.note_unlock_success();
         self.cleanup_superseded_descriptors();
         Ok(())
     }
@@ -5920,6 +6000,13 @@ impl<T: ChannelTransport> Engine<T> {
         let checkpoint_undecodable = snapshot.as_ref().is_some_and(|snap| {
             !snap.checkpoint.is_empty() && decode_checkpoint(&snap.checkpoint).is_none()
         });
+        // A current-format snapshot without a checkpoint (the old
+        // oversize fallback) carries no device registry; treating
+        // it as authoritative would wipe restrictions whose device
+        // journals were already pruned.
+        let checkpoint_missing = snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.checkpoint.is_empty() && snap.meta.version >= 5);
         let snapshot_descriptor_stale = snapshot.as_ref().is_some_and(|snap| {
             let Some(current) = &self.descriptor else {
                 return false;
@@ -5952,6 +6039,7 @@ impl<T: ChannelTransport> Engine<T> {
                     && self.known_snapshot_sequence > 0
             });
         self.restrictions_unknown = checkpoint_undecodable
+            || checkpoint_missing
             || snapshot_descriptor_stale
             || snapshot_rollback
             || snapshot_truncated_unknown
@@ -5973,12 +6061,18 @@ impl<T: ChannelTransport> Engine<T> {
                 "The device record in the snapshot could not be read; writing and permissions are disabled for safety".into(),
             );
         }
+        if checkpoint_missing {
+            warnings.push(
+                "The snapshot has no device record; writing and permissions are disabled for safety".into(),
+            );
+        }
         self.scan_journal_incomplete = missing_journals > 0
             || corrupted_journals > 0
             || scan_truncated
             || journal_gap_possible
             || missing_newer_snapshot
             || checkpoint_undecodable
+            || checkpoint_missing
             || snapshot_descriptor_stale
             || snapshot_rollback
             || snapshot_truncated_unknown
@@ -6011,13 +6105,12 @@ impl<T: ChannelTransport> Engine<T> {
         let mut repair_blocked = checkpoint_undecodable
             || backdated_journals > 0
             || snapshot_rollback
-            || snapshot_truncated_unknown
             || newer_format_snapshot
             || self.known_head_unreadable;
         if backdated_journals > 0 || newer_format_snapshot {
             self.index_incomplete = true;
         }
-        if checkpoint_undecodable {
+        if checkpoint_undecodable || checkpoint_missing {
             self.index_incomplete = true;
         }
         if snapshot_truncated_unknown {
@@ -6198,6 +6291,8 @@ impl<T: ChannelTransport> Engine<T> {
                 !repair_blocked
                     && missing_blocking_snapshots == 0
                     && (snapshot_descriptor_stale
+                        || checkpoint_missing
+                        || snapshot_truncated_unknown
                         || corrupted_journals > 0
                         || missing_journals > 0
                         || (!self.repair_attempted && (journal_gap || scan_truncated)))
@@ -6777,7 +6872,24 @@ impl<T: ChannelTransport> Engine<T> {
             &descriptor.encode(),
             &checkpoint,
         )?;
-        let (meta, blob) = if blob.len() > MAX_SNAPSHOT_SCAN_BYTES {
+        let (meta, blob) = if blob.len() > MAX_SNAPSHOT_SCAN_BYTES
+            || checkpoint.len() > td_core::index::MAX_CHECKPOINT_BYTES
+        {
+            // An empty checkpoint would be read back as no device
+            // registry at all, wiping restrictions once the device
+            // journals are pruned. Keep the registry (the part that
+            // carries restrictions) and drop only versions/purges.
+            let registry_checkpoint = encode_checkpoint(
+                &self.devices,
+                &VersionStore::new(),
+                &DriveIndex::new(),
+                &std::collections::BTreeMap::new(),
+            );
+            if registry_checkpoint.len() > td_core::index::MAX_CHECKPOINT_BYTES {
+                return Err(state_err(
+                    "The snapshot scan is larger than the limit; the snapshot was not set",
+                ));
+            }
             let (meta, blob) = make_snapshot_with_checkpoint(
                 &self.index,
                 descriptor.drive_id,
@@ -6786,7 +6898,7 @@ impl<T: ChannelTransport> Engine<T> {
                 self.snapshot_hash,
                 now,
                 &descriptor.encode(),
-                &[],
+                &registry_checkpoint,
             )?;
             if blob.len() > MAX_SNAPSHOT_SCAN_BYTES {
                 return Err(state_err(
@@ -8852,6 +8964,12 @@ impl<T: ChannelTransport> Engine<T> {
         }
     }
 
+    fn clear_finalize_retry(&mut self, job_id: u64) {
+        if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
+            job.next_retry_unix = None;
+        }
+    }
+
     fn fail_finalize(&mut self, job_id: u64, message: &str) {
         if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
             job.state = td_core::queue::JobState::Failed;
@@ -8955,6 +9073,7 @@ impl<T: ChannelTransport> Engine<T> {
                 if let Some(pending) = self.pending.remove(&job_id) {
                     pending.cleanup_spool();
                 }
+                self.clear_finalize_retry(job_id);
                 self.snapshot_pending = true;
                 return Ok(());
             }
@@ -9034,6 +9153,7 @@ impl<T: ChannelTransport> Engine<T> {
         if let Some(pending) = self.pending.remove(&job_id) {
             pending.cleanup_spool();
         }
+        self.clear_finalize_retry(job_id);
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -9875,20 +9995,12 @@ impl<T: ChannelTransport> Engine<T> {
             if Some(path.as_path()) == keep {
                 continue;
             }
-            if self.cache_is_pinned(&path) {
-                self.cache_delete_pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(path.clone());
-                continue;
-            }
-            if std::fs::remove_file(&path).is_ok() {
+            if matches!(
+                self.try_delete_cache_file(&path),
+                CacheDeleteOutcome::Deleted
+            ) {
                 total -= len;
                 removed += len;
-                self.verified_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&path);
             }
         }
         Ok(removed)
@@ -9904,18 +10016,7 @@ impl<T: ChannelTransport> Engine<T> {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with(&prefix) && Self::is_cache_file_name(&name) {
                     let path = entry.path();
-                    if self.cache_is_pinned(&path) {
-                        self.cache_delete_pending
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(path.clone());
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(&path);
-                    self.verified_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&path);
+                    let _ = self.try_delete_cache_file(&path);
                 }
             }
         }
@@ -9964,23 +10065,18 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if self.cache_is_pinned(&entry.path()) {
-                self.cache_delete_pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(entry.path());
-                first_error.get_or_insert_with(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "The cache is being read; it will be deleted later",
-                    )
-                });
-                continue;
-            }
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => removed = removed.saturating_add(len),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
+            match self.try_delete_cache_file(&entry.path()) {
+                CacheDeleteOutcome::Deleted => removed = removed.saturating_add(len),
+                CacheDeleteOutcome::Missing => {}
+                CacheDeleteOutcome::Pinned => {
+                    first_error.get_or_insert_with(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "The cache is being read; it will be deleted later",
+                        )
+                    });
+                }
+                CacheDeleteOutcome::Failed(e) => {
                     first_error.get_or_insert(e);
                 }
             }
@@ -10054,6 +10150,17 @@ impl<T: ChannelTransport> Engine<T> {
                         && memo.hash == entry.manifest.plaintext_blake3
                         && memo.len == entry.manifest.total_plaintext_len
                     {
+                        // Serving the plaintext from cache is still
+                        // a download; recheck the device's download
+                        // authorization (quota state included), not
+                        // just View. Zero bytes: the original
+                        // download already counted against the quota.
+                        self.authorize_self_transfer(
+                            DeviceAction::Download,
+                            Some(&entry.folder),
+                            now,
+                            0,
+                        )?;
                         if now.saturating_sub(self.last_cache_prune_unix) >= 60 {
                             self.last_cache_prune_unix = now;
                             let _ = self.prune_cache_except(Some(&path));
@@ -10158,6 +10265,7 @@ impl<T: ChannelTransport> Engine<T> {
             CacheDownloadOutcome::Verified(verified) => {
                 validate(self)?;
                 self.authorize_self(DeviceAction::View, Some(&entry.folder), now)?;
+                self.authorize_self_transfer(DeviceAction::Download, Some(&entry.folder), now, 0)?;
                 let path = work.cache_path.clone();
                 if !verified {
                     let _ = std::fs::remove_file(&path);
@@ -10244,41 +10352,72 @@ impl<T: ChannelTransport> Engine<T> {
             .cache_pins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .counts
             .entry(path.to_path_buf())
             .or_insert(0) += 1;
     }
-    fn cache_is_pinned(&self, path: &Path) -> bool {
-        self.cache_pins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .is_some_and(|n| *n > 0)
-    }
-    pub fn release_cache_file(&self, path: &Path) {
-        let still_pinned = {
+
+    /// Delete a cache file unless a reader has it pinned, in which
+    /// case the deletion is recorded and runs on the last release.
+    /// The pin check, the pending record and the delete itself all
+    /// happen under the pin lock, so a concurrent pin/release
+    /// cannot slip between them.
+    fn try_delete_cache_file(&self, path: &Path) -> CacheDeleteOutcome {
+        let outcome = {
             let mut pins = self.cache_pins.lock().unwrap_or_else(|e| e.into_inner());
-            match pins.get_mut(path) {
+            if pins.counts.get(path).is_some_and(|n| *n > 0) {
+                pins.delete_pending.insert(path.to_path_buf());
+                CacheDeleteOutcome::Pinned
+            } else {
+                pins.delete_pending.remove(path);
+                match std::fs::remove_file(path) {
+                    Ok(()) => CacheDeleteOutcome::Deleted,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        CacheDeleteOutcome::Missing
+                    }
+                    Err(e) => CacheDeleteOutcome::Failed(e),
+                }
+            }
+        };
+        if matches!(
+            outcome,
+            CacheDeleteOutcome::Deleted | CacheDeleteOutcome::Missing
+        ) {
+            self.verified_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
+        }
+        outcome
+    }
+
+    pub fn release_cache_file(&self, path: &Path) {
+        let deleted = {
+            let mut pins = self.cache_pins.lock().unwrap_or_else(|e| e.into_inner());
+            match pins.counts.get_mut(path) {
                 Some(n) if *n > 1 => {
                     *n -= 1;
-                    true
+                    false
                 }
                 Some(_) => {
-                    pins.remove(path);
-                    false
+                    pins.counts.remove(path);
+                    if pins.delete_pending.remove(path) {
+                        match std::fs::remove_file(path) {
+                            Ok(()) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                            Err(_) => {
+                                pins.delete_pending.insert(path.to_path_buf());
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
                 }
                 None => false,
             }
         };
-        if still_pinned {
-            return;
-        }
-        let pending = self
-            .cache_delete_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
-        if pending {
-            let _ = std::fs::remove_file(path);
+        if deleted {
             self.verified_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -14519,6 +14658,14 @@ mod tests {
             "An over-limit cache file must be kept so it is not downloaded again on every read"
         );
         assert_eq!(engine.download_to_cache(file_id, 200).unwrap(), path);
+        engine.pin_cache_file(&path);
+        engine.pin_cache_file(&path);
+        assert!(engine.clear_cache().is_err());
+        assert!(path.exists(), "A pinned cache file was deleted");
+        engine.release_cache_file(&path);
+        assert!(path.exists(), "Cache deleted while still pinned");
+        engine.release_cache_file(&path);
+        assert!(!path.exists(), "Pending cache deletion was lost");
         engine.clear_cache().unwrap();
         assert!(!path.exists());
         assert!(dir.join("keep-me.txt").exists());
@@ -14793,6 +14940,13 @@ mod tests {
         let revision = engine.index.files[&file_id].revision;
         let messages_before = engine.transport().messages.len();
         let entry = engine.index.files[&file_id].clone();
+        engine
+            .queue
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == job)
+            .unwrap()
+            .next_retry_unix = Some(999);
         engine.pending.insert(
             job,
             PendingUpload {
@@ -14804,6 +14958,12 @@ mod tests {
             },
         );
         engine.finalize_upload(job, 200).unwrap();
+        assert_eq!(
+            engine.queue.job(job).unwrap().next_retry_unix,
+            None,
+            "A stale finalize retry would make the next replacement reuse this job"
+        );
+        assert!(!engine.queue.has_unfinished_work());
         assert_eq!(engine.index.files[&file_id].revision, revision);
         assert!(!engine.pending.contains_key(&job));
         let journals = engine.transport().messages[messages_before..]
@@ -15766,18 +15926,18 @@ mod tests {
         assert!(engine.index_incomplete);
         assert_eq!(engine.snapshot_sequence, known_before + 1);
         assert_eq!(engine.known_snapshot_sequence, known_before);
-        assert!(!engine.journal_gap_pending());
+        // Not permanent read-only: the creator repair path is open.
+        assert!(engine.journal_gap_pending());
         // A second load (restart) must not clear itself by
         // matching a head promoted from the truncated scan.
         engine.sync_from_channel().unwrap();
         assert!(engine.index_incomplete);
         assert_eq!(engine.known_snapshot_sequence, known_before);
-        engine.transport().messages.retain(|(_, _, caption, _)| {
-            caption != &format!("{RECORD_CAPTION_PREFIX}truncated-snapshot")
-        });
+        engine.accept_journal_gap_and_repair(201).unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert!(!engine.restrictions_unknown);
         engine.sync_from_channel().unwrap();
         assert!(!engine.index_incomplete, "{:?}", engine.last_error);
-        assert_eq!(engine.known_snapshot_sequence, known_before + 1);
     }
 
     #[test]
@@ -15816,6 +15976,150 @@ mod tests {
         engine.sync_from_channel().unwrap();
         assert!(!engine.index_incomplete, "{:?}", engine.last_error);
         assert!(engine.devices.devices[&self_id].read_only);
+    }
+
+    #[test]
+    fn empty_checkpoint_snapshot_fails_closed_and_repairs() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        let descriptor = engine.descriptor.clone().unwrap();
+        let dmk = engine.dmk.clone().unwrap();
+        let self_id = engine.device_id;
+        engine.devices.devices.get_mut(&self_id).unwrap().read_only = true;
+        let (_meta, blob) = make_snapshot_with_checkpoint(
+            &engine.index,
+            descriptor.drive_id,
+            &dmk,
+            engine.snapshot_sequence + 1,
+            engine.snapshot_hash,
+            200,
+            &descriptor.encode(),
+            &[],
+        )
+        .unwrap();
+        engine
+            .transport()
+            .post_record(channel_id, "snapshot", &blob)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.restrictions_unknown);
+        assert!(engine.index_incomplete);
+        assert!(
+            engine.devices.devices[&self_id].read_only,
+            "The empty checkpoint wiped the local restriction"
+        );
+        assert!(engine.journal_gap_pending());
+        engine.accept_journal_gap_and_repair(201).unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert!(engine.devices.devices[&self_id].read_only);
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+        assert!(engine.devices.devices[&self_id].read_only);
+    }
+
+    #[test]
+    fn journal_repair_delete_failure_restores_restrictions_state() {
+        let (mut engine, _codes) = setup_engine();
+        let channel_id = engine.channel.clone().unwrap().id;
+        let mut corrupted = b"TDJRNL03".to_vec();
+        corrupted.extend_from_slice(&[7u8; 64]);
+        engine
+            .transport()
+            .post_record(channel_id, "journal", &corrupted)
+            .unwrap();
+        engine.sync_from_channel().unwrap();
+        assert!(engine.journal_gap_pending());
+        engine.restrictions_unknown = true;
+        engine.transport().fail_deletes = true;
+        assert!(engine.accept_journal_gap_and_repair(101).is_err());
+        assert!(
+            engine.restrictions_unknown,
+            "Failed repair cleared unknown restrictions"
+        );
+        assert!(engine.journal_gap_pending());
+        assert!(!engine.journal_repair_delete_ids.is_empty());
+        engine.transport().fail_deletes = false;
+        engine.accept_journal_gap_and_repair(102).unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
+    }
+
+    #[test]
+    fn repair_anchor_save_failure_locks_again() {
+        let (mut engine, _codes) = setup_engine();
+        let dir =
+            std::env::temp_dir().join(format!("td-repair-anchor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, b"not a directory").unwrap();
+        engine.state_dir = Some(dir.clone());
+        engine.known_head_unreadable = true;
+        assert!(engine
+            .repair_known_head_anchor("river lantern mango bridge cloud")
+            .is_err());
+        assert!(
+            !engine.is_unlocked(),
+            "Failed anchor repair left the drive unlocked"
+        );
+        assert!(engine.known_head_unreadable);
+        assert!(engine.restrictions_unknown);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn device_control_self_block_locks_even_if_anchor_fails() {
+        let (mut engine, _codes) = setup_engine();
+        engine.select_device_at(0).unwrap();
+        engine.descriptor.as_mut().unwrap().generation = td_core::index::MAX_REVISION;
+        assert!(engine.device_control("block").is_err());
+        assert!(
+            !engine.is_unlocked(),
+            "Self-block left the session unlocked when anchoring failed"
+        );
+    }
+
+    #[test]
+    fn known_superseded_descriptor_does_not_hide_recreated_vault() {
+        let (mut engine, _codes) = setup_engine();
+        let channel = engine.channel.clone().unwrap();
+        let mut superseded = engine.descriptor.clone().unwrap();
+        superseded.drive_id = [9u8; 16];
+        superseded.generation = 99;
+        engine.known_heads.insert([9u8; 16], KnownHead::default());
+        engine
+            .transport()
+            .post_record(channel.id, "descriptor", &superseded.encode())
+            .unwrap();
+        let transport = engine.transport_handle();
+        let mut fresh =
+            Engine::with_transport_handle(transport, Settings::default()).with_test_params();
+        fresh.known_heads.insert([9u8; 16], KnownHead::default());
+        login_test_engine(&mut fresh);
+        assert!(fresh.choose_existing_channel(channel).unwrap());
+        fresh.unlock("river lantern mango bridge cloud").unwrap();
+        assert!(fresh.is_unlocked());
+        assert_ne!(
+            fresh.descriptor.as_ref().unwrap().drive_id,
+            [9u8; 16],
+            "The superseded descriptor hid the real vault"
+        );
+    }
+
+    #[test]
+    fn repeated_failed_unlocks_are_throttled() {
+        let (engine, _codes) = setup_engine();
+        let channel = engine.channel.clone().unwrap();
+        let transport = engine.transport_handle();
+        let mut fresh = fresh_engine(transport, channel);
+        for _ in 0..5 {
+            assert!(fresh.unlock("wrong passphrase here now").is_err());
+        }
+        let err = fresh
+            .unlock("river lantern mango bridge cloud")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Too many failed unlock attempts"), "{err}");
+        fresh.unlock_not_before_unix = 0;
+        fresh.unlock("river lantern mango bridge cloud").unwrap();
+        assert_eq!(fresh.unlock_failures, 0);
     }
 
     #[test]
