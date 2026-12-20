@@ -88,19 +88,33 @@ ArchitecturesInstallIn64BitMode=x64os
 LicenseFile=agreement.txt
 WizardStyle=modern
 WizardSizePercent=120
-WizardResizable=yes
+; No WizardResizable: Inno Setup 6.6 dropped support for it
+; (the wizard window keeps its aspect ratio when scaling for
+; DPI instead, and is wider at 125% DPI and above).
 WizardImageFile=wizard-large-164.bmp,wizard-large-205.bmp,wizard-large-246.bmp,wizard-large-287.bmp,wizard-large-328.bmp
 WizardSmallImageFile=wizard-small-55.bmp,wizard-small-69.bmp,wizard-small-83.bmp,wizard-small-96.bmp,wizard-small-110.bmp
 WizardImageBackColor=$0A0A0A
 WizardSmallImageBackColor=$1D3AF2
+; The BMPs are exact per-DPI sizes. Since Inno Setup 6.6
+; the wizard window is wider at 125% DPI and above, and
+; with the default stretching the images were pulled
+; sideways to fill the wider pane, distorting the logo
+; and text. Keep them at native size instead. (One
+; directive covers both the large and small images;
+; there is no separate small-image stretch directive.)
+WizardImageStretch=no
 UninstallDisplayName={#AppName}
 SetupIconFile=..\..\assets\logo.ico
 UninstallDisplayIcon={app}\TeleStash.ico
 ; The app hides to the tray on close, so Restart Manager cannot
 ; close it for an upgrade; PrepareToInstall checks and asks the
-; user to quit instead. RestartApplications stays off so Setup
-; never opens a second copy next to the postinstall launch.
-CloseApplications=yes
+; user to quit instead. CloseApplications therefore stays off:
+; with it on, Restart Manager prompted to close the app, the
+; app only hid to the tray, and PrepareToInstall then aborted
+; with a second, contradictory prompt. RestartApplications
+; stays off so Setup never opens a second copy next to the
+; postinstall launch.
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
@@ -108,7 +122,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 english.WelcomeLabel1=Welcome to Tele Stash
-english.WelcomeLabel2=Tele Stash adds an encrypted drive to File Explorer, backed by your own private Telegram channel.%n%nTele Stash installs in Program Files. The install folder is fixed, with no folder choice, for drive service security.%n%nPlease read the agreement on the next page carefully before continuing.
+english.WelcomeLabel2=Tele Stash adds an encrypted drive to File Explorer, backed by your own private Telegram channel.%n%nTele Stash installs in Program Files. The install folder is fixed, with no folder choice, for drive service security. Setup needs administrator rights and also installs WinFsp, the separate open-source drive component the Tele Stash drive runs on, if it is not already present.%n%nPlease read the agreement on the next page carefully before continuing.
 english.LicenseLabel=Please read the following agreement carefully. Tick the box below to accept it and continue.
 english.FinishedHeadingLabel=Tele Stash is installed
 english.FinishedLabelNoIcons=Open Tele Stash to sign in and set up your drive.
@@ -120,7 +134,10 @@ Source: "..\..\app\target\release\td-service.exe"; DestDir: "{app}"; DestName: "
 Source: "..\..\assets\logo.ico"; DestDir: "{app}"; DestName: "TeleStash.ico"; Flags: ignoreversion
 Source: "..\..\assets\drive.ico"; DestDir: "{app}"; DestName: "TeleStashDrive.ico"; Flags: ignoreversion
 Source: "winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; dontcopy: TryInstallWinFsp extracts this in PrepareToInstall,
+; before any Tele Stash file is copied, so a WinFsp failure
+; aborts early instead of after the install looks done.
+Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Registry]
 ; Drive state the service reads at start. local Users
@@ -150,8 +167,15 @@ Root: HKLM; Subkey: "SOFTWARE\TeleStashService"; ValueType: none; Flags: uninsde
 ; admin and installs per-machine). --autostart lets the app
 ; honour its own autostart toggle even when this entry cannot
 ; be removed without admin. uninsdeletevalue removes it on
-; uninstall; CurStepChanged removes it on reinstall if unticked.
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TeleStash"; ValueData: """{app}\TeleStash.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: startup
+; uninstall. Fresh installs only (Check: IsFreshInstall): on
+; an upgrade the wizard task box only remembers the previous
+; install's tick, not the app's current Settings toggle, so
+; rewriting this all-users entry (and the AutostartChoice in
+; CurStepChanged) silently turned Start with Windows back on
+; for a user who had turned it off in Settings. Upgrades
+; preserve the existing entry and setting as they are; the
+; Settings toggle stays the way to change them.
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TeleStash"; ValueData: """{app}\TeleStash.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: startup; Check: IsFreshInstall
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename: "{app}\TeleStash.ico"; Tasks: startmenuicon
@@ -163,25 +187,30 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\TeleStash.exe"; IconFilename:
 ; the Start menu shortcut below is what Setup can really create.
 Name: "desktopicon"; Description: "Create desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "startmenuicon"; Description: "Create Start menu shortcut"; GroupDescription: "Shortcuts:"
-Name: "startup"; Description: "Start with Windows"; GroupDescription: "Startup:"
+Name: "startup"; Description: "Start with Windows"; GroupDescription: "Startup:"; Check: IsFreshInstall
 
 [Run]
 ; Refresh Explorer's icon cache so the drive logo shows at once.
-; ie4uinit.exe lives in SysWOW64, not System32; the Check keeps a
-; missing file from ever raising an error dialog.
+; This runs before the app's first launch sets the drive icon
+; in the user's HKCU, so on its own it would refresh too
+; early; the app repeats the refresh itself when it sets the
+; icon (refresh_explorer_icons in install.rs), which is the
+; one that counts. ie4uinit.exe lives in SysWOW64, not
+; System32; the Check keeps a missing file from ever raising
+; an error dialog.
 Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait; Check: Ie4uinitExists
 ; Open the app as the original user, not elevated: an elevated
 ; first run would create settings/cache the normal user cannot
 ; write and break Explorer drag-and-drop into the window.
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
-[UninstallRun]
-; Only the icon-cache refresh here. Service stop/delete and
-; per-user cleanup run in CurUninstallStepChanged, in order,
-; after the service is really stopped: [UninstallRun] runs
-; first, before that code, so cleanup there would leave a
-; half-uninstalled state if the service stop then aborted.
-Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait; Check: Ie4uinitExists; RunOnceId: "RefreshIcons"
+; No [UninstallRun] section: it runs before
+; CurUninstallStepChanged, so the icon-cache refresh that
+; used to live there ran before the drive icon was cleaned
+; up and refreshed nothing. The refresh now runs at
+; usPostUninstall, after cleanup; service stop/delete and
+; per-user cleanup stay in CurUninstallStepChanged, in
+; order, so an abort there leaves nothing half-uninstalled.
 
 [Code]
 var
@@ -195,6 +224,20 @@ var
   ServiceWasRunning: Boolean;
   WasUpgrade: Boolean;
   InstallFinished: Boolean;
+  { Set when postinstall/PrepareToInstall failed for a reason
+    restarting the service cannot fix (WinFsp install failed,
+    drive letter taken, drive never appeared): DeinitializeSetup
+    must not then start the service into the same failure and
+    its recovery-restart loop. }
+  ServiceStartFailed: Boolean;
+  { WinFsp MSI asked for a reboot (3010/1641): PrepareToInstall
+    passes this on through its NeedsRestart parameter. }
+  WinFspNeedsRestart: Boolean;
+  { Uninstall delete choices, asked at the start of
+    usUninstall, before anything is stopped or deleted, and
+    acted on only after the service is really gone. }
+  DeleteCacheChoice: Boolean;
+  DeleteStateChoice: Boolean;
 
 procedure AgreeCheckBoxClick(Sender: TObject);
 begin
@@ -228,10 +271,19 @@ begin
   AgreeCheckBox.OnClick := @AgreeCheckBoxClick;
 end;
 
-procedure CurPageChanged(CurPageID: Integer);
+{ CurPageChanged lives further down, after the drive-state
+  helpers its Ready/Finished text reads. }
+
+{ Long waits (service stop, WinFsp MSI, drive mount) used to
+  sit on a frozen installing page with the default caption.
+  Name the wait before it starts; Refresh paints it before
+  the blocking call or Sleep loop begins. }
+procedure SetInstallStatus(const S: String);
 begin
-  if CurPageID = wpLicense then
-    WizardForm.NextButton.Enabled := AgreeCheckBox.Checked;
+  if WizardSilent then
+    Exit;
+  WizardForm.StatusLabel.Caption := S;
+  WizardForm.Refresh;
 end;
 
 function Ie4uinitExists: Boolean;
@@ -369,11 +421,14 @@ begin
         for J := 1 to Length(Part) do
           if (Part[J] < '0') or (Part[J] > '9') then
             Exit;
+        { Canonical form only, matching the service: a leading
+          zero makes the pin invalid there, so it must be
+          invalid here too or it is preserved forever. }
+        if (Length(Part) > 1) and (Part[1] = '0') then
+          Exit;
         { Bounds as text: equal-length digit strings compare
           lexicographically the same as numerically, and no
-          64-bit literal or parse is needed. Leading zeros
-          only make a part longer, never larger, and the
-          length cap still rejects absurd padding. }
+          64-bit literal or parse is needed. }
         if PartIndex = 2 then
         begin
           if (Length(Part) > 15) or
@@ -503,9 +558,29 @@ begin
 end;
 
 function AppRunning: Boolean;
+var
+  ResultCode: Integer;
+  Output: TExecOutput;
+  I: Integer;
 begin
-  Result := ExecOutputContains(ExpandConstant('{sys}\tasklist.exe'),
-    '/FI "IMAGENAME eq TeleStash.exe" /NH', 'TeleStash.exe');
+  { Fail closed: if tasklist cannot run, assume the app may be
+    running instead of installing over a locked exe. }
+  Result := True;
+  if ExecAndCaptureOutput(ExpandConstant('{sys}\tasklist.exe'),
+      '/FI "IMAGENAME eq TeleStash.exe" /NH', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode, Output) and
+     (ResultCode = 0) then
+  begin
+    Result := False;
+    for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      if Pos('TeleStash.exe', Output.StdOut[I]) > 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+  end
+  else
+    Log('Could not check whether Tele Stash is running; assuming it is.');
 end;
 
 function ExecSc(const Params: String): Boolean;
@@ -597,7 +672,158 @@ end;
   HKCU: with different admin credentials that would be the
   admin's hive, not the user's. }
 
+{ True when a valid DriveLetter value is already stored, as
+  opposed to ReadDriveLetter falling back to T. The early
+  letter-in-use check and the Ready page must not treat the
+  fallback as the user's letter: with no stored value,
+  EnsureDriveStateDefaults picks the first free letter. }
+function HasValidDriveLetter: Boolean;
+var
+  S: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStash', 'DriveLetter', S) then
+  begin
+    S := Trim(S);
+    if (Length(S) = 1) or ((Length(S) = 2) and (Copy(S, 2, 1) = ':')) then
+      Result := (UpperCase(Copy(S, 1, 1)) >= 'D') and
+        (UpperCase(Copy(S, 1, 1)) <= 'Z');
+  end;
+end;
+
+{ The bundled WinFsp is 2.2. An older WinFsp already on the
+  PC used to pass the presence check below, so the bundled
+  MSI never ran and the shipped 2.2 dll met an old driver.
+  Newer than bundled is left alone. An unreadable version
+  counts as outdated, so Setup tries the MSI instead of
+  trusting a dll it cannot identify. }
+function WinFspDllOutdated(const DllPath: String): Boolean;
+var
+  V: String;
+  Rest: String;
+  Major: Integer;
+  Minor: Integer;
+  Dot: Integer;
+begin
+  Result := True;
+  if not GetVersionNumbersString(DllPath, V) then
+    Exit;
+  Dot := Pos('.', V);
+  if Dot = 0 then
+    Exit;
+  Major := StrToIntDef(Copy(V, 1, Dot - 1), 0);
+  Rest := Copy(V, Dot + 1, Length(V));
+  Dot := Pos('.', Rest);
+  if Dot > 0 then
+    Minor := StrToIntDef(Copy(Rest, 1, Dot - 1), 0)
+  else
+    Minor := StrToIntDef(Rest, 0);
+  Result := (Major < 2) or ((Major = 2) and (Minor < 2));
+end;
+
+function WinFspMissing: Boolean;
+var
+  Dll32: String;
+  Sys32: String;
+  Dll64: String;
+  Sys64: String;
+begin
+  { WinFsp installs under Program Files (x86) even for the
+    x64 build; the commonpf constant in 64-bit mode is
+    Program Files, so checking only there always reported
+    missing and re-ran the MSI on every install. Check
+    both. The dll alone is not drive support either: the
+    kernel driver must be present too, or a half-removed
+    WinFsp (dll left behind, driver gone) passed this
+    check and the service could never mount. The driver
+    sits beside the dll in WinFsp\bin (in 2.x that folder
+    is a junction to the SxS instance folder); it is not
+    in System32\drivers. Checking there reported WinFsp
+    missing on every PC, re-ran the MSI, still reported
+    missing, and aborted every install. (No brace
+    constants inside brace comments: the first closing
+    brace ends the comment and the rest of the line is
+    parsed as code.) }
+  Dll32 := ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll');
+  Sys32 := ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.sys');
+  Dll64 := ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll');
+  Sys64 := ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.sys');
+  Result := not (
+    (FileExists(Dll32) and FileExists(Sys32) and
+     not WinFspDllOutdated(Dll32)) or
+    (FileExists(Dll64) and FileExists(Sys64) and
+     not WinFspDllOutdated(Dll64)));
+end;
+
+{ Install WinFsp if needed; '' on success, else the error
+  text for the caller. The MSI result code is honoured: it
+  used to be ignored, so a failed MSI passed whenever dll
+  and driver files happened to be present already (a broken
+  or half-removed earlier WinFsp), and Setup reported
+  success over a drive that could never mount. 3010/1641
+  are success with a reboot asked for, not failures. }
+function TryInstallWinFsp: String;
+var
+  ResultCode: Integer;
+  MsiPath: String;
+begin
+  Result := '';
+  if not WinFspMissing then
+    Exit;
+  SetInstallStatus('Installing drive support (WinFsp). ' +
+    'This can take a minute...');
+  MsiPath := ExpandConstant('{tmp}\winfsp-installer.msi');
+  if not FileExists(MsiPath) then
+    ExtractTemporaryFile('winfsp-installer.msi');
+  if not Exec(ExpandConstant('{sys}\msiexec.exe'),
+      '/i "' + MsiPath + '" /quiet /norestart',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('WinFsp MSI could not be started.');
+    Result := 'Drive support (WinFsp) could not be installed, so the ' +
+      'Tele Stash drive will not appear yet.' + #13#10 +
+      'Please run Setup again, or install WinFsp from winfsp.dev.';
+    Exit;
+  end;
+  Log('WinFsp MSI exit code: ' + IntToStr(ResultCode));
+  if (ResultCode = 3010) or (ResultCode = 1641) then
+    WinFspNeedsRestart := True
+  else if ResultCode <> 0 then
+  begin
+    Log('WinFsp install failed.');
+    Result := 'Drive support (WinFsp) could not be installed ' +
+      '(Windows Installer error ' + IntToStr(ResultCode) + '), so the ' +
+      'Tele Stash drive will not appear yet.' + #13#10 +
+      'Please run Setup again, or install WinFsp from winfsp.dev.';
+    Exit;
+  end;
+  if WinFspMissing then
+  begin
+    Log('WinFsp install failed: still missing after the MSI.');
+    Result := 'Drive support (WinFsp) could not be installed, so the ' +
+      'Tele Stash drive will not appear yet.' + #13#10 +
+      'Please run Setup again, or install WinFsp from winfsp.dev.';
+  end;
+end;
+
+{ WasUpgrade is known from the start, not only in
+  PrepareToInstall: the Ready page text and the fresh-only
+  autostart entry both depend on it. }
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+  WasUpgrade := ServiceExists or
+    RegKeyExists(HKLM, 'SOFTWARE\TeleStash');
+end;
+
+function IsFreshInstall: Boolean;
+begin
+  Result := not WasUpgrade;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  WinFspError: String;
 begin
   { The running app locks its exe and hides to the tray on
     close, so an upgrade cannot close it cleanly. Ask the user
@@ -621,58 +847,115 @@ begin
   WasUpgrade := ServiceExists or
     RegKeyExists(HKLM, 'SOFTWARE\TeleStash');
   ServiceWasRunning := ServiceExists and ServiceRunning;
+  SetInstallStatus('Stopping the Tele Stash drive service...');
   if not StopServiceAndWait then
   begin
     Result := 'The Tele Stash drive service could not be stopped.' + #13#10 +
       'Please restart Windows and run Setup again.';
     Exit;
   end;
+  { Letter and WinFsp failures used to surface only in
+    ssPostInstall, after every file was copied, where the
+    raised error also killed the Finished page and the
+    postinstall app launch the message told the user to
+    open. Check both now, before touching any file: with
+    the service stopped, a stored letter that still exists
+    belongs to another drive. }
+  if WasUpgrade and HasValidDriveLetter and ReadDriveEnabled and
+     DirExists(ReadDriveLetter + ':\') then
+  begin
+    ServiceStartFailed := True;
+    Log('Drive letter already in use before install.');
+    Result := 'The Tele Stash drive letter ' + ReadDriveLetter +
+      ': is already in use by another drive.' + #13#10 +
+      'Open Tele Stash Settings to change the letter, then ' +
+      'run Setup again.';
+    Exit;
+  end;
+  WinFspError := TryInstallWinFsp;
+  if WinFspError <> '' then
+  begin
+    ServiceStartFailed := True;
+    Result := WinFspError;
+    Exit;
+  end;
+  NeedsRestart := WinFspNeedsRestart;
   Result := '';
 end;
 
-function WinFspMissing: Boolean;
+procedure CurPageChanged(CurPageID: Integer);
 begin
-  { WinFsp installs under Program Files (x86) even for the
-    x64 build; the commonpf constant in 64-bit mode is
-    Program Files, so checking only there always reported
-    missing and re-ran the MSI on every install. Check
-    both. The dll alone is not drive support either: the
-    kernel driver must be present too, or a half-removed
-    WinFsp (dll left behind, driver gone) passed this
-    check and the service could never mount. The driver
-    sits beside the dll in WinFsp\bin (in 2.x that folder
-    is a junction to the SxS instance folder); it is not
-    in System32\drivers. Checking there reported WinFsp
-    missing on every PC, re-ran the MSI, still reported
-    missing, and aborted every install. (No brace
-    constants inside brace comments: the first closing
-    brace ends the comment and the rest of the line is
-    parsed as code.) }
-  Result := not (
-    (FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) and
-     FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.sys'))) or
-    (FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')) and
-     FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.sys'))));
+  { Ready page state text lives in UpdateReadyMemo below;
+    the Finished page names the drive letter here. }
+  if CurPageID = wpLicense then
+    WizardForm.NextButton.Enabled := AgreeCheckBox.Checked;
+  if CurPageID = wpFinished then
+  begin
+    if ReadDriveEnabled then
+      WizardForm.FinishedLabel.Caption :=
+        'Open Tele Stash to sign in and set up your drive. ' +
+        'Your Tele Stash drive is ' + ReadDriveLetter +
+        ': in File Explorer.'
+    else
+      WizardForm.FinishedLabel.Caption :=
+        'Open Tele Stash to sign in and set up your drive. ' +
+        'The drive is currently off; add it back from ' +
+        'Tele Stash Settings.';
+  end;
 end;
 
-procedure InstallWinFsp;
+{ The wizard used to show none of the state that decides
+  what Setup will do: version, fresh or upgrade, which
+  drive letter, drive on or off, WinFsp present or to be
+  installed. Append it to the Ready page memo, after the
+  standard sections Inno passes in. }
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo,
+  MemoDirInfo, MemoTypeInfo, MemoComponentsInfo,
+  MemoGroupInfo, MemoTasksInfo: String): String;
 var
-  ResultCode: Integer;
+  S: String;
 begin
-  if not WinFspMissing then
-    Exit;
-  Exec(ExpandConstant('{sys}\msiexec.exe'),
-    '/i "' + ExpandConstant('{tmp}\winfsp-installer.msi') + '" /quiet /norestart',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  { A failed WinFsp install used to pass silently and leave a
-    service that could never mount. Say so now. }
+  S := '';
+  if MemoUserInfoInfo <> '' then
+    S := S + MemoUserInfoInfo + NewLine + NewLine;
+  if MemoDirInfo <> '' then
+    S := S + MemoDirInfo + NewLine + NewLine;
+  if MemoTypeInfo <> '' then
+    S := S + MemoTypeInfo + NewLine + NewLine;
+  if MemoComponentsInfo <> '' then
+    S := S + MemoComponentsInfo + NewLine + NewLine;
+  if MemoGroupInfo <> '' then
+    S := S + MemoGroupInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then
+    S := S + MemoTasksInfo + NewLine + NewLine;
+  S := S + 'Tele Stash version:' + NewLine +
+    Space + '{#AppVersion}' + NewLine;
+  if WasUpgrade then
+    S := S + 'Install type:' + NewLine +
+      Space + 'Upgrade of the existing install' + NewLine
+  else
+    S := S + 'Install type:' + NewLine +
+      Space + 'New install' + NewLine;
+  if HasValidDriveLetter then
+    S := S + 'Drive letter:' + NewLine +
+      Space + ReadDriveLetter + ':' + NewLine
+  else
+    S := S + 'Drive letter:' + NewLine +
+      Space + 'First free letter (currently ' +
+      FirstFreeDriveLetter + ':)' + NewLine;
+  if ReadDriveEnabled then
+    S := S + 'Drive:' + NewLine + Space + 'On' + NewLine
+  else
+    S := S + 'Drive:' + NewLine +
+      Space + 'Off (removed in Settings); Setup will not ' +
+      'turn it back on' + NewLine;
   if WinFspMissing then
-  begin
-    Log('WinFsp install failed.');
-    RaiseException('Drive support (WinFsp) could not be installed, so the ' +
-      'Tele Stash drive will not appear yet.' + #13#10 +
-      'Please run Setup again, or install WinFsp from winfsp.dev.');
-  end;
+    S := S + 'Drive support (WinFsp):' + NewLine +
+      Space + 'Will be installed by Setup'
+  else
+    S := S + 'Drive support (WinFsp):' + NewLine +
+      Space + 'Already present';
+  Result := S;
 end;
 
 procedure InstallService;
@@ -691,6 +974,7 @@ begin
     not verified on a real PC yet. Switching blind could
     leave no drive at all; revisit only with a real-PC test
     of mount, Explorer visibility and pipe access. }
+  SetInstallStatus('Setting up the Tele Stash drive service...');
   BinPath := '\"' + ExpandConstant('{app}\TeleStashService.exe') + '\" --mount T:';
   if ServiceExists then
     Params := 'config'
@@ -700,6 +984,7 @@ begin
       '" start= auto DisplayName= "Tele Stash Service"') then
   begin
     Log('Service create/config failed.');
+    ServiceStartFailed := True;
     RaiseException('The Tele Stash drive service could not be installed.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   ExecSc('description {#ServiceName} "Holds the Tele Stash drive in File Explorer."');
@@ -707,10 +992,15 @@ begin
     recovery also apply when the service reports STOPPED with a
     non-zero exit code (mount failed, e.g. letter in use);
     without it those restarts never happen. }
-  if not ExecSc('failure {#ServiceName} reset= 86400 actions= restart/5000/restart/30000/restart/60000') or
+  { Third action is none: a service that keeps crashing must
+    stop instead of restart-looping forever. The failure count
+    resets after an hour without a failure, so a later
+    transient fault gets its restarts again. }
+  if not ExecSc('failure {#ServiceName} reset= 3600 actions= restart/5000/restart/30000/none/0') or
      not ExecSc('failureflag {#ServiceName} 1') then
   begin
     Log('Service recovery actions could not be set.');
+    ServiceStartFailed := True;
     RaiseException('The Tele Stash drive service could not be configured.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   { Let the interactive (logged-on) user start/stop the
@@ -725,6 +1015,7 @@ begin
       '(A;;CCLCSWRPWPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)') then
   begin
     Log('Service sdset failed.');
+    ServiceStartFailed := True;
     RaiseException('Drive controls in Settings could not be set up.' + #13#10 + 'Please restart Windows and run Setup again.');
   end;
   { Respect a disabled drive: a drive the user removed in
@@ -739,12 +1030,15 @@ begin
     that other drive for ours. }
   if DirExists(ReadDriveLetter + ':\') then
   begin
+    ServiceStartFailed := True;
     Log('Drive letter already in use before service start.');
     RaiseException('The Tele Stash drive letter ' + ReadDriveLetter +
       ': is already in use by another drive.' + #13#10 +
       'Open Tele Stash Settings to change the letter, then ' +
       'run Setup again.');
   end;
+  SetInstallStatus('Starting the Tele Stash drive (' +
+    ReadDriveLetter + ':). This can take up to 30 seconds...');
   ExecSc('start {#ServiceName}');
   { RUNNING alone is not success: the service can report
     RUNNING while the mount failed (WinFsp driver gone,
@@ -765,6 +1059,7 @@ begin
     the service stay in place, so fixing the letter in
     Settings or installing WinFsp and re-running Setup
     recovers without losing anything. }
+  ServiceStartFailed := True;
   Log('Tele Stash drive did not appear after service start.');
   RaiseException('The Tele Stash drive service did not start.' + #13#10 +
     'The drive did not appear. The drive letter may be in use, ' +
@@ -775,18 +1070,23 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Letter: String;
+  WinFspError: String;
 begin
   if CurStep = ssPostInstall then
   begin
     { The task choices are applied first, before anything
-      that can raise: InstallWinFsp and InstallService
+      that can raise: TryInstallWinFsp and InstallService
       abort Setup on failure, and when they did, an
       unticked "Start with Windows" or shortcut was never
       applied and the old entry stayed behind. }
-    { Reinstall with "Start with Windows" unticked must turn the
-      old Run entry off, not leave it behind. }
-    if not WizardIsTaskSelected('startup') then
+    { Fresh install with "Start with Windows" unticked must
+      not leave a Run entry behind. On an upgrade neither
+      the entry nor the app setting is touched (see the
+      [Registry] Run entry): the task box there remembers
+      the previous install, not the current Settings
+      toggle, and applying it re-enabled autostart for
+      every user on the PC. }
+    if not WasUpgrade and not WizardIsTaskSelected('startup') then
       RegDeleteValue(HKLM,
         'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
     { Same for the shortcuts: [Icons] only creates, so an
@@ -807,21 +1107,40 @@ begin
       (default on, and its --autostart gate) and any
       per-user Run entry from an earlier Settings toggle
       would otherwise disagree with the box the user just
-      ticked or unticked. The app consumes the value. }
-    if WizardIsTaskSelected('startup') then
-      RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
-        'AutostartChoice', '1')
-    else
-      RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
-        'AutostartChoice', '0');
+      ticked or unticked. The app consumes the value.
+      Fresh installs only, for the upgrade reason above:
+      writing '1' here flipped the app setting back on
+      even when the user had turned it off in Settings. }
+    if not WasUpgrade then
+    begin
+      if WizardIsTaskSelected('startup') then
+        RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
+          'AutostartChoice', '1')
+      else
+        RegWriteStringValue(HKLM, 'SOFTWARE\TeleStash',
+          'AutostartChoice', '0');
+    end;
+    SetInstallStatus('Assigning the drive to your Windows account...');
     PinDriveOwner;
-    InstallWinFsp;
+    { WinFsp was already installed in PrepareToInstall;
+      this is only a recheck in case it went missing again
+      while files copied. }
+    WinFspError := TryInstallWinFsp;
+    if WinFspError <> '' then
+    begin
+      ServiceStartFailed := True;
+      RaiseException(WinFspError);
+    end;
     InstallService;
     { Icon/label: the app sets them in the user's HKCU when
       it first opens (postinstall, original user). }
-  end;
-  if CurStep = ssDone then
+    { Only now is the install finished. This used to be set
+      at ssDone, which Setup also reaches after a failed
+      ssPostInstall, so DeinitializeSetup saw a "finished"
+      install and never restarted the service
+      PrepareToInstall had stopped for the upgrade. }
     InstallFinished := True;
+  end;
 end;
 
 { Runs however Setup ends. PrepareToInstall stopped the
@@ -831,14 +1150,18 @@ end;
   forever, if the user never re-runs Setup). Files may
   already be the new version, which is the same state a
   successful install would start; what this must not do
-  is start a service that was not running before, or one
+  is start a service that was not running before, one
   the finished install deliberately left stopped (drive
-  removed in Settings), so both flags gate it. }
+  removed in Settings), or one whose start already failed
+  for a reason a restart cannot fix (ServiceStartFailed:
+  WinFsp missing, letter taken, drive never appeared), so
+  all three flags gate it. }
 procedure DeinitializeSetup;
 var
   I: Integer;
 begin
-  if InstallFinished or not ServiceWasRunning then
+  if InstallFinished or ServiceStartFailed or
+     not ServiceWasRunning then
     Exit;
   if not ServiceExists or ServiceRunning then
     Exit;
@@ -887,6 +1210,16 @@ begin
     Log('Uninstall delete as original user failed: ' + Flag);
 end;
 
+{ Same long-wait caption as SetInstallStatus, for the
+  uninstall progress form. }
+procedure SetUninstallStatus(const S: String);
+begin
+  if UninstallSilent then
+    Exit;
+  UninstallProgressForm.StatusLabel.Caption := S;
+  UninstallProgressForm.Refresh;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Letter: String;
@@ -895,10 +1228,44 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     Letter := ReadDriveLetter;
+    { Ask the delete questions first, before anything is
+      stopped or deleted. They used to come after the
+      service, registry key and per-user cleanup were
+      already gone, mid-progress and past the point of no
+      return. The answers are only acted on below, after
+      the service is really gone, so an abort in between
+      deletes nothing. Ask before deleting the cache,
+      never silently. In a silent uninstall MsgBox would
+      return the default Yes, so skip the questions and
+      keep the data. Channel data is never touched.
+      Local state lives in the original user's
+      .telegram-drive folder and the cache inside it. The
+      prompts name no path: this uninstaller may be elevated
+      with another admin's credentials, so its own profile
+      path is not necessarily the folder that will be
+      deleted. The app, running as the original user,
+      re-validates its own marked state folder before
+      deleting anything; if there is none, nothing happens.
+      Channel data in Telegram is never touched. }
+    DeleteCacheChoice := False;
+    DeleteStateChoice := False;
+    if not UninstallSilent then
+    begin
+      DeleteCacheChoice :=
+        MsgBox('Delete your local Tele Stash cache?' + #13#10 +
+              'Your files in Telegram are not touched.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      DeleteStateChoice :=
+        MsgBox('Also delete your local sign-in, settings and unfinished uploads?' + #13#10 +
+              'You will need your passphrase or a recovery code ' +
+              'to open the drive again. Files in Telegram are not touched.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    end;
     { Stop and really wait, then delete, before files go. If
       the service will not stop, abort the uninstall here,
       before any file is deleted, rather than deleting files
       under a running service and leaving a broken drive. }
+    SetUninstallStatus('Stopping the Tele Stash drive service...');
     if not StopServiceAndWait then
     begin
       if not UninstallSilent then
@@ -907,6 +1274,7 @@ begin
       RaiseException('The Tele Stash drive service could not be stopped. ' +
         'Restart Windows and uninstall again.');
     end;
+    SetUninstallStatus('Removing the Tele Stash drive service...');
     if ServiceExists and not ExecSc('delete {#ServiceName}') then
     begin
       { Abort before deleting files/registry: continuing would
@@ -926,39 +1294,40 @@ begin
       Runs after service stop/delete succeeded and before
       the HKLM key and files go, so an abort above leaves
       icon/autostart/service untouched. }
+    SetUninstallStatus('Cleaning up drive icon and startup entry...');
     ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
       '--uninstall-cleanup=' + Letter, '', SW_HIDE,
       ewWaitUntilTerminated, ResultCode);
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\TeleStash');
-    { Ask before deleting the cache, never silently. In a silent
-      uninstall MsgBox would return the default Yes, so skip the
-      questions and keep the data. Channel data is never touched. }
-    if not UninstallSilent then
+    if DeleteCacheChoice then
     begin
-      { Local state lives in the original user's
-        .telegram-drive folder and the cache inside it. The
-        prompts name no path: this uninstaller may be elevated
-        with another admin's credentials, so its own profile
-        path is not necessarily the folder that will be
-        deleted. The app, running as the original user,
-        re-validates its own marked state folder before
-        deleting anything; if there is none, nothing happens.
-        Channel data in Telegram is never touched. }
-      if MsgBox('Delete your local Tele Stash cache?' + #13#10 +
-                'Your files in Telegram are not touched.',
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        if not DeleteAsOriginalUser('--uninstall-delete-cache') then
-          MsgBox('The local cache could not be fully deleted. ' +
-            'It stays in your .telegram-drive folder.',
-            mbInformation, MB_OK);
-      if MsgBox('Also delete your local sign-in, settings and unfinished uploads?' + #13#10 +
-                'You will need your passphrase or a recovery code ' +
-                'to open the drive again. Files in Telegram are not touched.',
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        if not DeleteAsOriginalUser('--uninstall-delete-state') then
-          MsgBox('Local sign-in and settings could not be fully deleted. ' +
-            'They stay in your .telegram-drive folder.',
-            mbInformation, MB_OK);
+      SetUninstallStatus('Deleting the local Tele Stash cache...');
+      if not DeleteAsOriginalUser('--uninstall-delete-cache') then
+        MsgBox('The local cache could not be fully deleted. ' +
+          'It stays in your .telegram-drive folder.',
+          mbInformation, MB_OK);
     end;
+    if DeleteStateChoice then
+    begin
+      SetUninstallStatus(
+        'Deleting local sign-in, settings and unfinished uploads...');
+      if not DeleteAsOriginalUser('--uninstall-delete-state') then
+        MsgBox('Local sign-in and settings could not be fully deleted. ' +
+          'They stay in your .telegram-drive folder.',
+          mbInformation, MB_OK);
+    end;
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    { Refresh Explorer's icon cache only now, after the
+      drive icon cleanup above and the file deletion: the
+      old [UninstallRun] entry ran before all of that, so
+      it refreshed the cache the cleanup then changed.
+      ie4uinit.exe lives in SysWOW64, not System32; the
+      exists check keeps a missing file from ever raising
+      an error dialog. }
+    if Ie4uinitExists then
+      Exec(ExpandConstant('{syswow64}\ie4uinit.exe'), '-show', '',
+        SW_HIDE, ewNoWait, ResultCode);
   end;
 end;

@@ -27,6 +27,14 @@ Uninstalling removes the drive and the background service
 completely. Removing or uninstalling never deletes the files in
 your Telegram channel.
 
+Setup needs administrator rights, and Windows 10 or 11 on a
+64-bit (x64) PC. To make the drive appear in File Explorer,
+Setup also installs WinFsp, a separate open-source drive
+component (from winfsp.dev), if it is not already on this PC.
+Other programs may use WinFsp too, so uninstalling Tele Stash
+leaves WinFsp in place; you can remove it yourself in Windows
+Settings if nothing else on this PC needs it.
+
 
 2. NOT AFFILIATED WITH TELEGRAM. NO PERMISSION.
 
