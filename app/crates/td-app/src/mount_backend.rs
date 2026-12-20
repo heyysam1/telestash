@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 #[cfg(not(any(unix, windows)))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use td_core::devices::DeviceAction;
@@ -85,6 +85,7 @@ pub struct MountBackend<T: ChannelTransport> {
     on_flush_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
     write_gate: Mutex<(WriteGate, u64)>,
     flush_dirty_serial: Mutex<()>,
+    clear_pending: Arc<Mutex<bool>>,
 }
 
 fn staged_modified_unix(file: &std::fs::File) -> i64 {
@@ -191,6 +192,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             on_flush_enqueued: None,
             write_gate: Mutex::new((WriteGate::Open, 0)),
             flush_dirty_serial: Mutex::new(()),
+            clear_pending: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -202,6 +204,24 @@ impl<T: ChannelTransport> MountBackend<T> {
         engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn engine_handle(&self) -> Arc<Mutex<Engine<T>>> {
+        self.engine.clone()
+    }
+    fn wait_not_flushing(&self, keys: &[String]) {
+        let mut staged = self.staged_lock();
+        while staged.iter().any(|(k, v)| {
+            v.flushing
+                && (keys.is_empty()
+                    || keys
+                        .iter()
+                        .any(|x| k == x || k.starts_with(&format!("{x}/"))))
+        }) {
+            staged = self
+                .flush_done
+                .wait(staged)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
     fn staged_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StagedFile>> {
         self.staged.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -378,6 +398,7 @@ impl<T: ChannelTransport> MountBackend<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _write = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_not_flushing(&[]);
         let mut first_error: Option<std::io::Error> = None;
         let mut note = |result: std::io::Result<()>| {
             if let Err(e) = result {
@@ -873,39 +894,57 @@ impl<T: ChannelTransport> MountBackend<T> {
         self.ensure_ready()?;
         self.ensure_write_open()?;
         self.prune_queued_locked();
+        self.wait_not_flushing(&[staged_key(path)]);
         self.stage(path)?;
-        let _engine = Self::lock_ready_engine(&self.engine)?;
+        let (file, staging_path, folder, data_len, end) = {
+            let engine = Self::lock_ready_engine(&self.engine)?;
+            let mut staged_map = self.staged_lock();
+            let staged = staged_map.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
+            Self::authorize(&engine, DeviceAction::Modify, &staged.folder)?;
+            let offset = offset.unwrap_or(staged.expected_len);
+            if offset > MAX_STAGED_FILE_LEN {
+                return Err(VfsError::Io);
+            }
+            let data_len =
+                constrained_write_len(offset, data.len(), staged.expected_len, constrained);
+            if data_len == 0 {
+                return Ok(0);
+            }
+            let end = offset.checked_add(data_len as u64).ok_or(VfsError::Io)?;
+            if data_len > u32::MAX as usize
+                || (end > MAX_STAGED_FILE_LEN && end > staged.expected_len)
+            {
+                return Err(VfsError::Io);
+            }
+            if !staged_path_intact(&staged.path) {
+                return Err(VfsError::Io);
+            }
+            let file = staged.file.try_clone().map_err(|_| VfsError::Io)?;
+            staged.dirty = true;
+            (file, staged.path.clone(), staged.folder, data_len, end)
+        };
+        // IO outside engine/staged locks: Hello and reads must not queue behind disk.
+        let offset = end - data_len as u64;
+        let result = write_all_at(&file, offset, &data[..data_len]);
+        let checked = Self::lock_ready_engine(&self.engine)
+            .and_then(|engine| Self::authorize(&engine, DeviceAction::Modify, &folder));
+        if let Err(e) = checked {
+            if let Some(staged) = self.staged_lock().get_mut(&staged_key(path)) {
+                if staged.path == staging_path {
+                    staged.write_failed = true;
+                }
+            }
+            return Err(e);
+        }
         let mut staged_map = self.staged_lock();
-        let staged = staged_map.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
-        let offset = offset.unwrap_or(staged.expected_len);
-        if offset > MAX_STAGED_FILE_LEN {
-            return Err(VfsError::Io);
-        }
-        let data =
-            &data[..constrained_write_len(offset, data.len(), staged.expected_len, constrained)];
-        if data.is_empty() {
-            return Ok(0);
-        }
-        // The end of the write must not overflow or extend
-        // the staged file past the cap: checking the offset
-        // alone let a write at the cap grow the file beyond
-        // it, and a wrapping end would corrupt expected_len.
-        let end = offset.checked_add(data.len() as u64).ok_or(VfsError::Io)?;
-        if data.len() > u32::MAX as usize
-            || (end > MAX_STAGED_FILE_LEN && end > staged.expected_len)
-        {
-            return Err(VfsError::Io);
-        }
-        if !staged_path_intact(&staged.path) {
-            return Err(VfsError::Io);
-        }
-        let file = staged.file.try_clone().map_err(|_| VfsError::Io)?;
-        staged.dirty = true;
-        let result = write_all_at(&file, offset, data);
+        let staged = staged_map
+            .get_mut(&staged_key(path))
+            .filter(|s| s.path == staging_path)
+            .ok_or(VfsError::Io)?;
         match result {
             Ok(()) => {
                 staged.expected_len = staged.expected_len.max(end);
-                Ok(data.len() as u32)
+                Ok(data_len as u32)
             }
             Err(_) => {
                 staged.write_failed = true;
@@ -1343,6 +1382,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
         let _serial = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_not_flushing(&[staged_key(path)]);
         self.ensure_ready()?;
         self.ensure_write_open()?;
         self.prune_queued_locked();
@@ -1388,12 +1428,19 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             }
             return Ok(());
         }
-        let mut engine = Self::lock_engine(&self.engine);
+        let mut engine = Self::lock_ready_engine(&self.engine)?;
         match self.resolve(&engine, path)? {
             Resolved::File(id) => {
                 if directory {
                     return Err(VfsError::NotDirectory);
                 }
+                let folder = engine
+                    .index
+                    .files
+                    .get(&id)
+                    .map(|f| f.folder)
+                    .ok_or(VfsError::NotFound)?;
+                Self::authorize(&engine, DeviceAction::Modify, &folder)?;
                 engine
                     .trash_file(id, now_unix())
                     .map_err(|e| map_engine_error(&e))
@@ -1419,6 +1466,10 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 if has_children {
                     return Err(VfsError::DirectoryNotEmpty);
                 }
+                Self::authorize(&engine, DeviceAction::Modify, &id)?;
+                if let Some(parent) = engine.index.folders.get(&id).and_then(|f| f.parent) {
+                    Self::authorize(&engine, DeviceAction::Modify, &parent)?;
+                }
                 engine
                     .trash_folder(id, now_unix())
                     .map_err(|e| map_engine_error(&e))
@@ -1428,6 +1479,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
 
     fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
         let _serial = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_not_flushing(&[staged_key(from), staged_key(to)]);
         self.ensure_ready()?;
         self.ensure_write_open()?;
         self.prune_queued_locked();
@@ -1589,6 +1641,38 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 cursor = engine.index.folders.get(&current).and_then(|f| f.parent);
             }
         }
+        match from_resolved {
+            Resolved::File(id) => {
+                let folder = engine
+                    .index
+                    .files
+                    .get(&id)
+                    .map(|f| f.folder)
+                    .ok_or(VfsError::NotFound)?;
+                Self::authorize(&engine, DeviceAction::Modify, &folder)?;
+            }
+            Resolved::Folder(id) => {
+                Self::authorize(&engine, DeviceAction::Modify, &id)?;
+                if let Some(parent) = engine.index.folders.get(&id).and_then(|f| f.parent) {
+                    Self::authorize(&engine, DeviceAction::Modify, &parent)?;
+                }
+            }
+        }
+        Self::authorize(&engine, DeviceAction::Modify, &to_parent_id)?;
+        if let Ok(existing) = self.resolve(&engine, to) {
+            match existing {
+                Resolved::File(id) => {
+                    let folder = engine
+                        .index
+                        .files
+                        .get(&id)
+                        .map(|f| f.folder)
+                        .ok_or(VfsError::NotFound)?;
+                    Self::authorize(&engine, DeviceAction::Modify, &folder)?;
+                }
+                Resolved::Folder(id) => Self::authorize(&engine, DeviceAction::Modify, &id)?,
+            }
+        }
         if let Some(staged) = self.staged_lock().get(&staged_key(from)) {
             Self::authorize(&engine, DeviceAction::Modify, &staged.folder)?;
         }
@@ -1699,6 +1783,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             return Err(VfsError::Io);
         }
         let _serial = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_not_flushing(&[staged_key(path)]);
         self.ensure_ready()?;
         self.ensure_write_open()?;
         self.prune_queued_locked();
@@ -1747,7 +1832,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         // Exclude writes for the whole enqueue: a write
         // landing mid-flush would set dirty/expected_len
         // on the staged file this flush then marks clean.
-        let _write = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
+        let write_guard = self.write_serial.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_ready()?;
         self.prune_queued_locked();
         let _serial = self.flush_serial.lock().unwrap_or_else(|e| e.into_inner());
@@ -1795,6 +1880,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 }
             }
         };
+        drop(write_guard); // claim/flushing flag excludes same-file mutation; do not deadlock/stall writers during enqueue
         if staging_file.metadata().map(|m| m.len()).ok() != Some(expected_len) {
             return Err(VfsError::Io);
         }
@@ -2063,10 +2149,13 @@ pub fn serve_stream_shared<T: ChannelTransport + Send + 'static, S: Read + Write
     backend: &Arc<RwLock<MountBackend<T>>>,
     stream: &mut S,
 ) -> io::Result<()> {
-    let mut ctx = SharedCtx {
-        engine: None,
-        clear_pending: Arc::new(AtomicBool::new(false)),
-        readdir_cache: None,
+    let mut ctx = {
+        let guard = read_guard(backend);
+        SharedCtx {
+            engine: Some(guard.engine_handle()),
+            clear_pending: guard.clear_pending.clone(),
+            readdir_cache: None,
+        }
     };
     serve_stream_shared_ctx(backend, &mut ctx, stream)
 }
@@ -2079,7 +2168,7 @@ pub fn serve_stream_shared<T: ChannelTransport + Send + 'static, S: Read + Write
 /// and client pool down over a healthy app.
 struct SharedCtx<T: ChannelTransport> {
     engine: Option<Arc<Mutex<Engine<T>>>>,
-    clear_pending: Arc<AtomicBool>,
+    clear_pending: Arc<Mutex<bool>>,
     /// Sorted listing of the folder this connection is
     /// paging through, with the cursor the next page must
     /// present. Serving each page from a fresh readdir +
@@ -2111,7 +2200,7 @@ fn handle_shared<T: ChannelTransport + Send + 'static>(
 ) -> Response {
     fn clear_staged_deferred<T: ChannelTransport + Send + 'static>(
         backend: &Arc<RwLock<MountBackend<T>>>,
-        clear_pending: &Arc<AtomicBool>,
+        clear_pending: &Arc<Mutex<bool>>,
     ) {
         match std::sync::RwLock::try_write(&**backend) {
             Ok(guard) => {
@@ -2129,18 +2218,34 @@ fn handle_shared<T: ChannelTransport + Send + 'static>(
                 // waiter at a time; it rechecks the lock
                 // state so an unlock in between keeps the
                 // staged edits made after it.
-                if clear_pending.swap(true, Ordering::SeqCst) {
-                    return;
+                {
+                    let mut pending = clear_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if *pending {
+                        return;
+                    }
+                    *pending = true;
                 }
                 let backend = backend.clone();
                 let clear_pending = clear_pending.clone();
-                std::thread::spawn(move || {
+                std::thread::spawn(move || loop {
                     let guard =
                         std::sync::RwLock::write(&*backend).unwrap_or_else(|e| e.into_inner());
                     if guard.state() == AppState::Locked {
                         let _ = guard.clear_staged();
                     }
-                    clear_pending.store(false, Ordering::SeqCst);
+                    let again = {
+                        let mut pending = clear_pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.state() == AppState::Locked && !guard.staged_lock().is_empty() {
+                            true
+                        } else {
+                            *pending = false;
+                            false
+                        }
+                    };
+                    drop(guard);
+                    if !again {
+                        break;
+                    }
                 });
             }
         }
@@ -2356,8 +2461,11 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     staging_dir: PathBuf,
 ) -> Arc<RwLock<MountBackend<T>>> {
     let backend = Arc::new(RwLock::new(MountBackend::new(engine.clone(), staging_dir)));
+    let clear_pending = std::sync::RwLock::read(&backend)
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_pending
+        .clone();
     let server_backend = backend.clone();
-    let clear_pending = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || {
         let backend = server_backend;
         let mut first = true;
@@ -3625,7 +3733,7 @@ mod tests {
         let write_guard = std::sync::RwLock::write(&*backend).unwrap();
         let mut ctx = SharedCtx {
             engine: Some(engine.clone()),
-            clear_pending: Arc::new(AtomicBool::new(false)),
+            clear_pending: Arc::new(Mutex::new(false)),
             readdir_cache: None,
         };
         let resp = handle_shared(
