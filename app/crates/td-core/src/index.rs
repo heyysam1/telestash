@@ -237,7 +237,14 @@ impl DriveIndex {
         else {
             return false;
         };
-        // Same rule as the journal FileRestored arm: a live
+        // Same rule as the journal FileRestored arm: restoring
+        // into a missing or trashed folder would create a live
+        // orphan the snapshot reader rejects.
+        match self.folders.get(&folder) {
+            Some(parent) if !parent.trashed => {}
+            _ => return false,
+        }
+        // A live
         // same-name entry in the destination folder means the
         // restored file comes back under a unique name, never
         // as a duplicate live name.
@@ -1035,7 +1042,11 @@ impl DriveIndex {
             }
             Some(_) => {}
         }
-        if self.name_taken(&entry.folder, &entry.name, Some(&entry.id), None) {
+        // Live-name uniqueness only binds live entries: a trashed
+        // entry may share a name with a live one (restore renames
+        // on collision), so rejecting it here loses a valid
+        // journal record and wedges the watermark behind it.
+        if !entry.trashed && self.name_taken(&entry.folder, &entry.name, Some(&entry.id), None) {
             return Err(ConflictKind::InvalidRecord);
         }
         Ok(())
@@ -1153,7 +1164,7 @@ impl DriveIndex {
                     }
                     _ => {}
                 }
-                if self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
+                if !entry.trashed && self.name_taken(&parent, &entry.name, None, Some(&entry.id)) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if self.is_descendant(&parent, &entry.id) {
@@ -1181,22 +1192,33 @@ impl DriveIndex {
                 }) {
                     return Ok(());
                 }
-                let parent = self
-                    .folders
-                    .get(id)
-                    .ok_or_else(|| conflict(ConflictKind::MissingFolder))?
-                    .parent;
-                let Some(parent) = parent else {
-                    return Err(conflict(ConflictKind::InvalidRecord));
+                let (parent, trashed) = {
+                    let folder = self
+                        .folders
+                        .get(id)
+                        .ok_or_else(|| conflict(ConflictKind::MissingFolder))?;
+                    (folder.parent, folder.trashed)
                 };
-                if !self.folders.contains_key(&parent) {
-                    return Err(conflict(ConflictKind::MissingFolder));
-                }
-                if self.is_descendant(&parent, id) {
-                    return Err(conflict(ConflictKind::InvalidMove));
-                }
-                if self.name_taken(&parent, name, None, Some(id)) {
-                    return Err(conflict(ConflictKind::InvalidRecord));
+                // A trashed folder whose parent is gone can
+                // still be renamed: restore-to-root renames
+                // first (to a root-unique name, checked again
+                // by the move), and rejecting here would make
+                // it unrestorable when the root name is taken.
+                let orphan_trashed =
+                    trashed && parent.is_none_or(|parent| !self.folders.contains_key(&parent));
+                if !orphan_trashed {
+                    let Some(parent) = parent else {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    };
+                    if !self.folders.contains_key(&parent) {
+                        return Err(conflict(ConflictKind::MissingFolder));
+                    }
+                    if self.is_descendant(&parent, id) {
+                        return Err(conflict(ConflictKind::InvalidMove));
+                    }
+                    if self.name_taken(&parent, name, None, Some(id)) {
+                        return Err(conflict(ConflictKind::InvalidRecord));
+                    }
                 }
                 let folder = self
                     .folders
@@ -1321,7 +1343,7 @@ impl DriveIndex {
                         .ok_or_else(|| conflict(ConflictKind::MissingFolder))?;
                     (folder.parent, folder.name.clone(), folder.trashed)
                 };
-                if !was_trashed {
+                if !was_trashed || *id == ROOT_FOLDER_ID || parent.is_none() {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 if let Some(parent) = parent {
@@ -1435,15 +1457,22 @@ impl DriveIndex {
                 }) {
                     return Ok(());
                 }
-                let folder = self
-                    .files
-                    .get(id)
-                    .ok_or_else(|| conflict(ConflictKind::MissingFile))?
-                    .folder;
+                let (folder, trashed) = {
+                    let file = self
+                        .files
+                        .get(id)
+                        .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
+                    (file.folder, file.trashed)
+                };
                 if !self.folders.contains_key(&folder) {
-                    return Err(conflict(ConflictKind::MissingFolder));
-                }
-                if self.name_taken(&folder, name, Some(id), None) {
+                    // Trashed file in a missing folder:
+                    // restore-to-root renames first, move
+                    // rechecks the root name. Live files in a
+                    // missing folder stay rejected.
+                    if !trashed {
+                        return Err(conflict(ConflictKind::MissingFolder));
+                    }
+                } else if self.name_taken(&folder, name, Some(id), None) {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
                 let file = self
@@ -1519,18 +1548,25 @@ impl DriveIndex {
                     .files
                     .get_mut(id)
                     .ok_or_else(|| conflict(ConflictKind::MissingFile))?;
-                if file.revision != *base_revision {
+                if file.revision > *base_revision {
                     return Err(conflict(ConflictKind::RevisionMismatch {
                         expected: *base_revision,
                         got: file.revision,
                     }));
                 }
-                if file.trashed {
+                if file.revision == *base_revision && file.trashed {
                     return Err(conflict(ConflictKind::InvalidRecord));
                 }
+                // base_revision ahead of our copy means intermediate
+                // revisions never reached us (e.g. caption rebuild
+                // restored the upload revision, journal pruned).
+                // The trash decision is newer than our state, so
+                // apply it and jump to its revision; a later
+                // restore record then still lines up. Rejecting it
+                // would resurrect a deleted file as live.
                 file.trashed = true;
                 file.trashed_unix = Some(*at_unix);
-                file.revision = file.revision.saturating_add(1);
+                file.revision = base_revision.saturating_add(1);
                 Ok(())
             }
             JournalRecord::FileRestored { id, base_revision } => {
@@ -1587,6 +1623,29 @@ impl DriveIndex {
                             Err(conflict(ConflictKind::InvalidRecord))
                         }
                     }
+                    Some(file) if *base_revision > file.revision => {
+                        // Purge decision newer than our copy (trash
+                        // record pruned, entry rebuilt live from
+                        // captions): deletion wins, or the file
+                        // resurrects. A known trash time still
+                        // enforces the grace period.
+                        if !self.purging.contains(id)
+                            && file.trashed_unix.is_some_and(|t| {
+                                env.timestamp_unix < t.saturating_add(TRASH_GRACE_SECS)
+                            })
+                        {
+                            return Err(conflict(ConflictKind::InvalidRecord));
+                        }
+                        let file = self.files.get_mut(id).expect("checked above");
+                        if !file.trashed {
+                            file.trashed = true;
+                            file.trashed_unix =
+                                Some(env.timestamp_unix.saturating_sub(TRASH_GRACE_SECS));
+                        }
+                        file.revision = *base_revision;
+                        self.purging.insert(*id);
+                        Ok(())
+                    }
                     Some(file) if file.revision != *base_revision => {
                         Err(conflict(ConflictKind::RevisionMismatch {
                             expected: *base_revision,
@@ -1631,6 +1690,25 @@ impl DriveIndex {
                         self.purging.remove(id);
                         self.purged.insert(*id);
                         Ok(())
+                    }
+                    Some(file) if *base_revision > file.revision => {
+                        // Same newer-purge case as FilePurgeStarted:
+                        // remove and tombstone instead of leaving a
+                        // caption-rebuilt live copy behind. A purge
+                        // at or behind our revision still goes
+                        // through the checks below, so a file
+                        // restored or updated past the purge is
+                        // never deleted by a stale record.
+                        if file.trashed_unix.is_some_and(|t| {
+                            env.timestamp_unix < t.saturating_add(TRASH_GRACE_SECS)
+                        }) {
+                            Err(conflict(ConflictKind::InvalidRecord))
+                        } else {
+                            self.files.remove(id);
+                            self.purging.remove(id);
+                            self.purged.insert(*id);
+                            Ok(())
+                        }
                     }
                     Some(file) if file.revision != *base_revision => {
                         Err(conflict(ConflictKind::RevisionMismatch {
@@ -2597,16 +2675,12 @@ pub fn choose_latest_valid_snapshot_from(valid: &[Snapshot]) -> Option<&Snapshot
 }
 
 pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Option<&'a Snapshot> {
-    let best_version = valid
-        .iter()
-        .map(|snap| snap.meta.version)
-        .max()
-        .unwrap_or(0);
-    let pool: Vec<&Snapshot> = valid
-        .iter()
-        .copied()
-        .filter(|snap| snap.meta.version == best_version)
-        .collect();
+    // Sequence is recency; format version is not. Filtering to
+    // the highest version first would roll the index back
+    // whenever a newer snapshot was written without a checkpoint
+    // (v5, e.g. the oversize-checkpoint fallback) after an older
+    // v6. Version only breaks a same-sequence tie, preferring
+    // the checkpoint-carrying format.
     let by_hash: BTreeMap<[u8; 32], &Snapshot> =
         valid.iter().map(|snap| (snap.meta.hash, *snap)).collect();
     let chain_linked = |snap: &Snapshot| {
@@ -2616,11 +2690,12 @@ pub fn choose_latest_valid_snapshot_from_refs<'a>(valid: &[&'a Snapshot]) -> Opt
                     && prev.meta.sequence.saturating_add(1) == snap.meta.sequence
             })
     };
-    pool.into_iter().max_by(|a, b| {
+    valid.iter().copied().max_by(|a, b| {
         a.meta
             .sequence
             .cmp(&b.meta.sequence)
             .then_with(|| chain_linked(a).cmp(&chain_linked(b)))
+            .then_with(|| a.meta.version.cmp(&b.meta.version))
             .then_with(|| a.meta.hash.cmp(&b.meta.hash))
     })
 }
@@ -4016,8 +4091,9 @@ mod tests {
         assert!(validate_name("report (final).docx").is_ok());
         assert!(validate_name("রিপোর্ট.pdf").is_ok());
         for bad in [
-            "", " a.txt", "a.txt ", "a.txt.", ".", "..", "a/b.txt", "a\\b.txt", "a:b.txt", "CON",
-            "con.txt", "CON .txt", "aux .log", "COM1.log", "LPT9", "a<b>.txt",
+            "", " a.txt", "a.txt ", "a.txt.", "a.", "a ", "a.txt. ", "a.txt .", "a.txt..", ".",
+            "..", "a/b.txt", "a\\b.txt", "a:b.txt", "CON", "con.txt", "CON .txt", "aux .log",
+            "COM1.log", "LPT9", "a<b>.txt",
         ] {
             assert!(validate_name(bad).is_err(), "{bad:?} চলবে না");
         }
@@ -4216,6 +4292,227 @@ mod tests {
         assert!(index.restore_file(&[1; 16]));
         assert!(!index.files[&[1; 16]].trashed);
         assert_eq!(index.files[&[1; 16]].name, "note (restored).txt");
+    }
+
+    #[test]
+    fn restore_refuses_missing_or_trashed_parent() {
+        let mut index = DriveIndex::new();
+        let mut orphan = test_file(1, [9; 16], "lost.txt", 1);
+        orphan.trashed = true;
+        orphan.trashed_unix = Some(1_700_000_000);
+        index.files.insert(orphan.id, orphan);
+        assert!(!index.restore_file(&[1; 16]));
+        assert!(index.files[&[1; 16]].trashed);
+        assert_eq!(index.files[&[1; 16]].revision, 1);
+
+        let mut folder = test_folder(2, "Gone");
+        folder.trashed = true;
+        folder.trashed_unix = Some(1_700_000_000);
+        index.folders.insert(folder.id, folder);
+        let mut nested = test_file(3, [2; 16], "nested.txt", 1);
+        nested.trashed = true;
+        nested.trashed_unix = Some(1_700_000_000);
+        index.files.insert(nested.id, nested);
+        assert!(!index.restore_file(&[3; 16]));
+        assert!(index.files[&[3; 16]].trashed);
+
+        // Journal folder restore with no parent is an orphan too.
+        let mut parentless = test_folder(4, "Parentless");
+        parentless.parent = None;
+        parentless.trashed = true;
+        parentless.trashed_unix = Some(1_700_000_000);
+        index.folders.insert(parentless.id, parentless);
+        let env = envelope(
+            1,
+            JournalRecord::FolderRestored {
+                id: [4; 16],
+                base_revision: 1,
+            },
+        );
+        assert!(index.apply_journal(&env).is_err());
+        assert!(index.folders[&[4; 16]].trashed);
+
+        // Restore-to-root renames first: a trashed orphan
+        // file/folder must accept the rename even though its
+        // parent is missing/parentless, or a root name
+        // collision would make it unrestorable.
+        let env = envelope(
+            2,
+            JournalRecord::FileRenamed {
+                id: [1; 16],
+                name: "lost (restored).txt".into(),
+                base_revision: 1,
+            },
+        );
+        index.apply_journal(&env).unwrap();
+        assert_eq!(index.files[&[1; 16]].name, "lost (restored).txt");
+        let env = envelope(
+            3,
+            JournalRecord::FolderRenamed {
+                id: [4; 16],
+                name: "Parentless (restored)".into(),
+                base_revision: 1,
+            },
+        );
+        index.apply_journal(&env).unwrap();
+        assert_eq!(index.folders[&[4; 16]].name, "Parentless (restored)");
+    }
+
+    #[test]
+    fn trashed_same_name_journal_entry_applies_and_advances_watermark() {
+        let dmk = MasterKey::generate();
+        let mut index = DriveIndex::new();
+        let live = test_file(3, ROOT_FOLDER_ID, "note.txt", 1);
+        let mut trashed = test_file(1, ROOT_FOLDER_ID, "NOTE.txt", 1);
+        trashed.revision = 2;
+        trashed.trashed = true;
+        trashed.trashed_unix = Some(1_700_000_000);
+        let live_folder = test_folder(4, "Docs");
+        let mut trashed_folder = test_folder(5, "docs");
+        trashed_folder.revision = 2;
+        trashed_folder.trashed = true;
+        trashed_folder.trashed_unix = Some(1_700_000_000);
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FileAdded {
+                    entry: Box::new(live),
+                },
+            ),
+            envelope(
+                2,
+                JournalRecord::FileAdded {
+                    entry: Box::new(trashed),
+                },
+            ),
+            envelope(3, JournalRecord::FolderCreated { entry: live_folder }),
+            envelope(
+                4,
+                JournalRecord::FolderCreated {
+                    entry: trashed_folder,
+                },
+            ),
+        ]);
+        assert_eq!(report.applied, 4);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(index.journal_watermarks[&[5; 16]], 4);
+        assert!(index.files[&[1; 16]].trashed);
+        assert!(!index.files[&[3; 16]].trashed);
+        assert!(index.folders[&[5; 16]].trashed);
+        let (_meta, blob) = make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 0, b"d").unwrap();
+        assert_eq!(read_snapshot(&blob, &dmk, None).unwrap().index, index);
+    }
+
+    #[test]
+    fn snapshot_newer_sequence_wins_over_older_higher_version() {
+        let dmk = MasterKey::generate();
+        let index = DriveIndex::new();
+        let (meta1, blob1) =
+            make_snapshot(&index, [8u8; 16], &dmk, 1, [0u8; 32], 100, b"d").unwrap();
+        let (meta_v6, blob_v6) = make_snapshot_with_checkpoint(
+            &index,
+            [8u8; 16],
+            &dmk,
+            2,
+            meta1.hash,
+            200,
+            b"d",
+            b"checkpoint",
+        )
+        .unwrap();
+        assert_eq!(meta_v6.version, 6);
+        // Same sequence: checkpoint format preferred.
+        let (_meta_v5_same, blob_v5_same) =
+            make_snapshot(&index, [8u8; 16], &dmk, 2, meta1.hash, 300, b"d").unwrap();
+        let chosen = choose_latest_valid_snapshot(&[blob_v5_same, blob_v6.clone()], &dmk).unwrap();
+        assert_eq!(chosen.meta.version, 6);
+        assert_eq!(chosen.meta.sequence, 2);
+        // Newer sequence in the older format (checkpoint dropped)
+        // must not roll back to the older v6.
+        let (_meta_v5_newer, blob_v5_newer) =
+            make_snapshot(&index, [8u8; 16], &dmk, 3, meta_v6.hash, 400, b"d").unwrap();
+        let chosen = choose_latest_valid_snapshot(&[blob1, blob_v6, blob_v5_newer], &dmk).unwrap();
+        assert_eq!(chosen.meta.sequence, 3);
+        assert_eq!(chosen.meta.version, 5);
+    }
+
+    #[test]
+    fn caption_rebuild_then_newer_trash_and_purge_do_not_resurrect() {
+        let dmk = MasterKey::generate();
+        let file = test_file(1, ROOT_FOLDER_ID, "gone.jpg", 1);
+        let scanned = vec![ScannedCaption {
+            text: make_caption(
+                &dmk,
+                &PartCaption::from_entry([8u8; 16], &file, &file.manifest.parts[0]),
+            )
+            .unwrap(),
+            message_id: 100,
+        }];
+        // Captions carry the upload revision; the update and the
+        // trash that followed it only exist in the journal.
+        let mut index = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000).index;
+        assert!(!index.files[&file.id].trashed);
+        let mut purge_started = envelope(
+            2,
+            JournalRecord::FilePurgeStarted {
+                id: file.id,
+                base_revision: 3,
+            },
+        );
+        purge_started.timestamp_unix = 1_700_000_000 + TRASH_GRACE_SECS;
+        let mut purged = envelope(
+            3,
+            JournalRecord::FilePurged {
+                id: file.id,
+                base_revision: 3,
+            },
+        );
+        purged.timestamp_unix = 1_700_000_000 + TRASH_GRACE_SECS;
+        let report = index.replay_journal(vec![
+            envelope(
+                1,
+                JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: 1_700_000_000,
+                    base_revision: 2,
+                },
+            ),
+            purge_started,
+            purged,
+        ]);
+        assert_eq!(report.applied, 3);
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert!(!index.files.contains_key(&file.id));
+        assert!(index.purged.contains(&file.id));
+
+        // Purge record alone, trash record pruned entirely.
+        let mut index = rebuild_from_captions(&dmk, &[8u8; 16], &scanned, 1_700_000_000).index;
+        let report = index.replay_journal(vec![envelope(
+            1,
+            JournalRecord::FilePurged {
+                id: file.id,
+                base_revision: 2,
+            },
+        )]);
+        assert_eq!(report.applied, 1);
+        assert!(!index.files.contains_key(&file.id));
+        assert!(index.purged.contains(&file.id));
+
+        // A stale purge never deletes a file that moved past it.
+        let mut index = DriveIndex::new();
+        let mut newer = file.clone();
+        newer.revision = 5;
+        index.files.insert(newer.id, newer);
+        let env = envelope(
+            1,
+            JournalRecord::FilePurged {
+                id: file.id,
+                base_revision: 3,
+            },
+        );
+        assert!(index.apply_journal(&env).is_err());
+        assert!(index.files.contains_key(&file.id));
+        assert!(!index.purged.contains(&file.id));
     }
 
     #[test]

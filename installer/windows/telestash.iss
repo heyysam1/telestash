@@ -68,8 +68,19 @@ Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=admin
 MinVersion=10.0
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; x64os, not x64compatible: the payload and the WinFsp
+; kernel driver are x64 only, and a kernel driver cannot
+; run under ARM64 x64 emulation, so ARM64 Windows must be
+; refused here instead of installing a drive that can
+; never mount.
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+; Interactive installs gate on the agreement checkbox
+; below. Silent installs skip every wizard page, the
+; agreement included; that is standard Inno Setup
+; behaviour and the deployer running Setup silently is
+; the one accepting it. Nothing in [Code] pre-accepts
+; the agreement for an interactive install.
 LicenseFile=agreement.txt
 WizardStyle=modern
 WizardSizePercent=120
@@ -171,6 +182,15 @@ Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowai
 [Code]
 var
   AgreeCheckBox: TNewCheckBox;
+  { Set in PrepareToInstall, before the service is stopped
+    for an upgrade: whether it was running, and whether
+    this is an upgrade at all. DeinitializeSetup uses the
+    first to restart the service when the install then
+    fails or is cancelled, so a failed upgrade does not
+    leave a previously working drive stopped. }
+  ServiceWasRunning: Boolean;
+  WasUpgrade: Boolean;
+  InstallFinished: Boolean;
 
 procedure AgreeCheckBoxClick(Sender: TObject);
 begin
@@ -371,43 +391,84 @@ end;
   locked out on a shared PC. The app runs as the original
   user and writes its own SID to a fresh file in Setup's
   temp folder; this elevated script validates and stores
-  it. An existing valid owner is preserved on upgrade; an
-  existing invalid pin is re-pinned to the installing
-  user here. If pinning fails (for example Setup was
-  elevated with a different admin and the original user
-  cannot write to this temp folder) and no pin exists,
-  the service first-claim fallback remains. But if an
-  invalid pin exists and re-pinning fails, the service
-  fail-closes: it never falls back to first-claim over a
-  present-but-invalid pin, so the drive stays app-off
-  until Setup or an admin repairs the pin. }
+  it. An existing valid owner is preserved on upgrade,
+  with one recovery path: when the pin names a different
+  account than the one running Setup (a wrong first claim
+  would otherwise be permanent short of uninstalling), an
+  interactive install asks before reassigning, defaulting
+  to No, and a silent install always preserves the pin.
+  The prompt is what keeps a routine upgrade by another
+  account on a shared PC from silently taking the drive;
+  an admin could already edit this HKLM value by hand, so
+  asking here grants no new privilege. An existing
+  invalid pin is re-pinned to the installing user without
+  asking, as before. If pinning fails (for example Setup
+  was elevated with a different admin and the original
+  user cannot write to this temp folder) and no pin
+  exists, the service first-claim fallback remains. But
+  if an invalid pin exists and re-pinning fails, the
+  service fail-closes: it never falls back to first-claim
+  over a present-but-invalid pin, so the drive stays
+  app-off until Setup or an admin repairs the pin. }
 procedure PinDriveOwner;
 var
   Existing: String;
+  InstallingSid: String;
   SidFile: String;
   Sid: AnsiString;
   ResultCode: Integer;
+  HasExisting: Boolean;
 begin
-  if RegQueryStringValue(HKLM, 'SOFTWARE\TeleStashService',
-      'OwnerSid', Existing) and ValidSidString(Trim(Existing)) then
-    Exit;
+  HasExisting := RegQueryStringValue(HKLM,
+      'SOFTWARE\TeleStashService', 'OwnerSid', Existing) and
+    ValidSidString(Trim(Existing));
+  if HasExisting then
+    Existing := Trim(Existing);
   SidFile := ExpandConstant('{tmp}\owner-sid.txt');
   DeleteFile(SidFile);
-  if ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
-      '--write-user-sid="' + SidFile + '"', '', SW_HIDE,
+  { Quote the whole argument: the temp path can contain
+    spaces (a user name with a space in it), and quoting
+    only the value after the equals sign leaves the split
+    to each command-line parser's handling of that form. }
+  if not (ExecAsOriginalUser(ExpandConstant('{app}\TeleStash.exe'),
+      '"--write-user-sid=' + SidFile + '"', '', SW_HIDE,
       ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) and
       LoadStringFromFile(SidFile, Sid) and
-      ValidSidString(Trim(String(Sid))) then
+      ValidSidString(Trim(String(Sid)))) then
   begin
-    if RegWriteStringValue(HKLM, 'SOFTWARE\TeleStashService',
-        'OwnerSid', Trim(String(Sid))) then
-      Log('Drive owner pinned to the installing user.')
+    if HasExisting then
+      Log('Drive owner pin kept: installing user could not be read.')
     else
-      Log('Drive owner pin failed: registry write refused.');
-  end
-  else
-    Log('Drive owner pin skipped.');
+      Log('Drive owner pin skipped.');
+    DeleteFile(SidFile);
+    Exit;
+  end;
+  InstallingSid := Trim(String(Sid));
   DeleteFile(SidFile);
+  if HasExisting and (Existing = InstallingSid) then
+    Exit;
+  if HasExisting then
+  begin
+    if WizardSilent then
+    begin
+      Log('Drive owner pin kept: silent install never reassigns it.');
+      Exit;
+    end;
+    if MsgBox('The Tele Stash drive is assigned to a different ' +
+        'Windows account.' + #13#10 + #13#10 +
+        'Reassign it to the account that ran Setup? The other ' +
+        'account will lose access to the drive.',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    begin
+      Log('Drive owner pin kept: reassignment declined.');
+      Exit;
+    end;
+  end;
+  if RegWriteStringValue(HKLM, 'SOFTWARE\TeleStashService',
+      'OwnerSid', InstallingSid) then
+    Log('Drive owner pinned to the installing user.')
+  else
+    Log('Drive owner pin failed: registry write refused.');
 end;
 
 { ExecAndCaptureOutput (Inno Setup 6.4+) fills a TExecOutput
@@ -544,7 +605,13 @@ begin
   { Upgrade/reinstall: stop the running service first, or its
     exe and the WinFsp dll stay locked and files fail to copy.
     If it will not stop, abort before touching any file
-    instead of half-installing over a running service. }
+    instead of half-installing over a running service.
+    Remember that it was running first: if the install then
+    fails or is cancelled, DeinitializeSetup restarts it
+    instead of leaving a working drive stopped. }
+  WasUpgrade := ServiceExists or
+    RegKeyExists(HKLM, 'SOFTWARE\TeleStash');
+  ServiceWasRunning := ServiceExists and ServiceRunning;
   if not StopServiceAndWait then
   begin
     Result := 'The Tele Stash drive service could not be stopped.' + #13#10 +
@@ -560,11 +627,16 @@ begin
     x64 build; the commonpf constant in 64-bit mode is
     Program Files, so checking only there always reported
     missing and re-ran the MSI on every install. Check
-    both. (No brace constants inside brace comments: the
-    first closing brace ends the comment and the rest of
-    the line is parsed as code.) }
-  Result := not (FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
-    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll')));
+    both. The dll alone is not drive support either: the
+    kernel driver must be present too, or a half-removed
+    WinFsp (dll left behind, driver gone) passed this
+    check and the service could never mount. (No brace
+    constants inside brace comments: the first closing
+    brace ends the comment and the rest of the line is
+    parsed as code.) }
+  Result := not ((FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{commonpf}\WinFsp\bin\winfsp-x64.dll'))) and
+    FileExists(ExpandConstant('{sys}\drivers\winfsp-x64.sys')));
 end;
 
 procedure InstallWinFsp;
@@ -644,22 +716,43 @@ begin
     about it either. A fresh install defaults to enabled. }
   if not ReadDriveEnabled then
     Exit;
-  ExecSc('start {#ServiceName}');
-  for I := 1 to 20 do
+  { The service was stopped in PrepareToInstall (or never
+    ran), so the letter must be free now. If something
+    else already sits on it, starting the service cannot
+    mount there, and the mount check below would mistake
+    that other drive for ours. }
+  if DirExists(ReadDriveLetter + ':\') then
   begin
-    if ServiceRunning then
+    Log('Drive letter already in use before service start.');
+    RaiseException('The Tele Stash drive letter ' + ReadDriveLetter +
+      ': is already in use by another drive.' + #13#10 +
+      'Open Tele Stash Settings to change the letter, then ' +
+      'run Setup again.');
+  end;
+  ExecSc('start {#ServiceName}');
+  { RUNNING alone is not success: the service can report
+    RUNNING while the mount failed (WinFsp driver gone,
+    letter taken in the meantime), and Setup then showed
+    the finish page over a drive that never appeared.
+    Success is the letter itself existing. 30 seconds,
+    the same wait the app gives a service start; the old
+    10-second poll failed slow first mounts. }
+  for I := 1 to 60 do
+  begin
+    if ServiceRunning and DirExists(ReadDriveLetter + ':\') then
       Exit;
     Sleep(500);
   end;
-  { Installed but not RUNNING is a broken install, not a
+  { Installed but not mounted is a broken install, not a
     success: say so and fail Setup (non-zero exit in silent
     mode too) instead of showing the finish page. Files and
     the service stay in place, so fixing the letter in
     Settings or installing WinFsp and re-running Setup
     recovers without losing anything. }
-  Log('Tele Stash service did not reach RUNNING after start.');
+  Log('Tele Stash drive did not appear after service start.');
   RaiseException('The Tele Stash drive service did not start.' + #13#10 +
-    'The drive letter may be in use, or drive support (WinFsp) ' +
+    'The drive did not appear. The drive letter may be in use, ' +
+    'or drive support (WinFsp) ' +
     'may be missing. Open Tele Stash Settings to change the ' +
     'letter, then run Setup again.');
 end;
@@ -684,7 +777,46 @@ begin
     if not WizardIsTaskSelected('startup') then
       RegDeleteValue(HKLM,
         'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
+    { Same for the shortcuts: [Icons] only creates, so an
+      upgrade with a shortcut unticked left the old one in
+      place. Only on upgrade, so a fresh install never
+      deletes a shortcut the user made by hand. }
+    if WasUpgrade and not WizardIsTaskSelected('desktopicon') then
+      DeleteFile(ExpandConstant('{autodesktop}\{#AppName}.lnk'));
+    if WasUpgrade and not WizardIsTaskSelected('startmenuicon') then
+      DeleteFile(ExpandConstant('{group}\{#AppName}.lnk'));
   end;
+  if CurStep = ssDone then
+    InstallFinished := True;
+end;
+
+{ Runs however Setup ends. PrepareToInstall stopped the
+  service for the upgrade; when the install then failed
+  or was cancelled, put the drive back instead of leaving
+  a previously working install stopped until reboot (or
+  forever, if the user never re-runs Setup). Files may
+  already be the new version, which is the same state a
+  successful install would start; what this must not do
+  is start a service that was not running before, or one
+  the finished install deliberately left stopped (drive
+  removed in Settings), so both flags gate it. }
+procedure DeinitializeSetup;
+var
+  I: Integer;
+begin
+  if InstallFinished or not ServiceWasRunning then
+    Exit;
+  if not ServiceExists or ServiceRunning then
+    Exit;
+  Log('Install did not finish: restarting the drive service.');
+  ExecSc('start {#ServiceName}');
+  for I := 1 to 20 do
+  begin
+    if ServiceRunning then
+      Exit;
+    Sleep(500);
+  end;
+  Log('Drive service did not restart after the failed install.');
 end;
 
 function InitializeUninstall: Boolean;

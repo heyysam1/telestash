@@ -158,9 +158,59 @@ pub const DRIVE_ICON_FILE: &str = "TeleStashDrive.ico";
 /// Entries naming it are still ours to clean up or replace.
 const OLD_DRIVE_ICON_FILE: &str = "TeleStash.ico";
 
+/// The exact icon paths this app writes: the installed
+/// drive icon and full logo next to the exe, and the
+/// composite icon under LOCALAPPDATA. Matching by file
+/// name alone treated any user icon that happened to be
+/// called TeleStash.ico in some other folder as ours, so
+/// it was overwritten without a backup and later
+/// "cleaned up" as if we had written it.
+fn our_icon_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+    {
+        paths.push(dir.join(DRIVE_ICON_FILE).to_string_lossy().into_owned());
+        paths.push(dir.join(OLD_DRIVE_ICON_FILE).to_string_lossy().into_owned());
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = std::path::PathBuf::from(local);
+        if local.is_absolute() {
+            paths.push(
+                local
+                    .join("TeleStash")
+                    .join(DRIVE_ICON_FILE)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    paths
+}
+
+fn icon_path_matches(expanded: &str, candidates: &[String]) -> bool {
+    let value = expanded.trim().trim_matches('"');
+    // Icon values may carry a ",<index>" suffix.
+    let value = match value.rsplit_once(',') {
+        Some((path, index))
+            if !index.is_empty()
+                && index
+                    .trim_start_matches('-')
+                    .bytes()
+                    .all(|b| b.is_ascii_digit()) =>
+        {
+            path
+        }
+        _ => value,
+    };
+    candidates
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(value))
+}
+
 fn icon_path_is_ours(expanded: &str) -> bool {
-    expanded.contains(&format!("\\{DRIVE_ICON_FILE}"))
-        || expanded.contains(&format!("\\{OLD_DRIVE_ICON_FILE}"))
+    icon_path_matches(expanded, &our_icon_paths())
 }
 
 pub fn drive_icon_key(letter: char) -> String {
@@ -275,7 +325,34 @@ fn reg_value_typed(key: &str, name: Option<&str>) -> Option<RegValue> {
     parse_reg_value(&out)
 }
 
-fn clear_drive_icon_at(key: &str) -> bool {
+/// A default value that exists but does not parse (empty,
+/// or a type other than REG_SZ/REG_EXPAND_SZ) is still the
+/// user's value: reg query succeeds for it, while a truly
+/// absent value fails the query.
+fn reg_default_exists(key: &str) -> bool {
+    run_reg(&["query", key, "/ve"]).is_ok()
+}
+
+fn delete_reg_value_if_present(key: &str, name: &str) -> Result<(), String> {
+    // reg.exe delete fails when the value is absent, and
+    // absent is already the wanted state; only a delete
+    // that was really attempted may report failure.
+    if reg_value_typed(key, Some(name)).is_some() {
+        run_reg(&["delete", key, "/v", name, "/f"])?;
+    }
+    Ok(())
+}
+
+/// Remove our icon/label at one letter key and restore
+/// whatever the user had before, from the backup values
+/// set_drive_icon wrote. Registry failures are returned,
+/// never swallowed: ignoring them reported success while
+/// our icon stayed, or while the user's backed-up icon
+/// was deleted without being restored. Backups are
+/// deleted only after the restore writes succeed, so a
+/// failed restore can be retried instead of losing the
+/// user's icon for good.
+fn clear_drive_icon_at(key: &str) -> Result<bool, String> {
     let current_icon = reg_value_typed(&format!("{key}\\DefaultIcon"), None);
     let current_label = reg_value_typed(&format!("{key}\\DefaultLabel"), None);
     let icon_ours = current_icon
@@ -284,27 +361,42 @@ fn clear_drive_icon_at(key: &str) -> bool {
     let label_ours = current_label
         .as_ref()
         .is_some_and(|v| v.expanded() == "Tele Stash");
-    if !icon_ours && !label_ours {
-        let _ = run_reg(&["delete", key, "/v", "TeleStashBackupIcon", "/f"]);
-        let _ = run_reg(&["delete", key, "/v", "TeleStashBackupLabel", "/f"]);
-        return false;
-    }
-    let restore_icon = if icon_ours {
+    // A backup with no current value is the retry state
+    // after a partial failure: our value was deleted, the
+    // restore write failed, backups kept. Restore it now
+    // instead of deleting the backup as stale. A backup
+    // next to a present user value is stale and dropped.
+    let restore_icon = if icon_ours
+        || (current_icon.is_none() && !reg_default_exists(&format!("{key}\\DefaultIcon")))
+    {
         reg_value_typed(key, Some("TeleStashBackupIcon"))
     } else {
-        current_icon
+        None
     };
-    let restore_label = if label_ours {
+    let restore_label = if label_ours
+        || (current_label.is_none() && !reg_default_exists(&format!("{key}\\DefaultLabel")))
+    {
         reg_value_typed(key, Some("TeleStashBackupLabel"))
     } else {
-        current_label
+        None
     };
-    let _ = run_reg(&["delete", &format!("{key}\\DefaultIcon"), "/f"]);
-    let _ = run_reg(&["delete", &format!("{key}\\DefaultLabel"), "/f"]);
-    let _ = run_reg(&["delete", key, "/v", "TeleStashBackupIcon", "/f"]);
-    let _ = run_reg(&["delete", key, "/v", "TeleStashBackupLabel", "/f"]);
+    if !icon_ours && !label_ours && restore_icon.is_none() && restore_label.is_none() {
+        delete_reg_value_if_present(key, "TeleStashBackupIcon")?;
+        delete_reg_value_if_present(key, "TeleStashBackupLabel")?;
+        return Ok(false);
+    }
+    // Only our own subkeys are deleted; a user icon or
+    // label sitting next to our other half stays untouched
+    // instead of being deleted and rewritten (a rewrite
+    // failure would have lost it).
+    if icon_ours && current_icon.is_some() {
+        run_reg(&["delete", &format!("{key}\\DefaultIcon"), "/f"])?;
+    }
+    if label_ours && current_label.is_some() {
+        run_reg(&["delete", &format!("{key}\\DefaultLabel"), "/f"])?;
+    }
     if let Some(icon) = restore_icon {
-        let _ = run_reg(&[
+        run_reg(&[
             "add",
             &format!("{key}\\DefaultIcon"),
             "/ve",
@@ -313,10 +405,10 @@ fn clear_drive_icon_at(key: &str) -> bool {
             "/d",
             &icon.raw,
             "/f",
-        ]);
+        ])?;
     }
     if let Some(label) = restore_label {
-        let _ = run_reg(&[
+        run_reg(&[
             "add",
             &format!("{key}\\DefaultLabel"),
             "/ve",
@@ -325,12 +417,14 @@ fn clear_drive_icon_at(key: &str) -> bool {
             "/d",
             &label.raw,
             "/f",
-        ]);
+        ])?;
     }
-    true
+    delete_reg_value_if_present(key, "TeleStashBackupIcon")?;
+    delete_reg_value_if_present(key, "TeleStashBackupLabel")?;
+    Ok(true)
 }
 
-fn cleanup_orphan_old_drive_icon(letter: char) -> bool {
+fn cleanup_orphan_old_drive_icon(letter: char) -> Result<bool, String> {
     clear_drive_icon_at(&old_drive_icon_key(letter))
 }
 
@@ -347,7 +441,7 @@ impl DriveIconControl for SystemDriveIconControl {
         if !icon.exists() {
             return Err(format!("{} not found", icon.display()));
         }
-        let orphan_changed = cleanup_orphan_old_drive_icon(letter);
+        let orphan_changed = cleanup_orphan_old_drive_icon(letter)?;
         let key = drive_icon_key(letter);
         let icon_path = icon.to_string_lossy().into_owned();
         let icon_correct = reg_value_typed(&format!("{key}\\DefaultIcon"), None)
@@ -385,7 +479,12 @@ impl DriveIconControl for SystemDriveIconControl {
                     expanded == ours
                 };
                 if !is_ours {
-                    let _ = run_reg(&[
+                    // The backup is the only copy of the
+                    // user's own icon/label once ours
+                    // overwrites it below, so a failed
+                    // backup write must stop here instead
+                    // of overwriting anyway.
+                    run_reg(&[
                         "add",
                         &key,
                         "/v",
@@ -395,7 +494,7 @@ impl DriveIconControl for SystemDriveIconControl {
                         "/d",
                         &existing.raw,
                         "/f",
-                    ]);
+                    ])?;
                 }
             }
         }
@@ -429,12 +528,20 @@ impl DriveIconControl for SystemDriveIconControl {
 
     fn clear_drive_icon(&mut self, letter: char) -> Result<(), String> {
         let letter = valid_letter(letter)?;
+        // Both keys are attempted even when the first
+        // fails, and the failure is reported: callers turn
+        // it into a warning instead of believing the icon
+        // is gone when the registry refused.
         let changed = clear_drive_icon_at(&drive_icon_key(letter));
         let orphan_changed = cleanup_orphan_old_drive_icon(letter);
-        if changed || orphan_changed {
+        if matches!(changed, Ok(true)) || matches!(orphan_changed, Ok(true)) {
             refresh_explorer_icons();
         }
-        Ok(())
+        match (changed, orphan_changed) {
+            (Ok(_), Ok(_)) => Ok(()),
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+            (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        }
     }
 }
 
@@ -577,6 +684,18 @@ pub struct LetterChange {
     pub warning: Option<String>,
 }
 
+/// Move the drive letter. `cycle_service` says the
+/// service must be stopped first because it is running
+/// (or should be, when the drive is enabled);
+/// `restart_service` says it must be started again on
+/// the new letter because the drive is enabled. The two
+/// differ when the service is running while the drive is
+/// disabled in Settings: deciding from the enabled flag
+/// alone recorded the new letter while the running
+/// service kept the old letter mounted. Now that case
+/// stops the service, records the letter, and leaves it
+/// stopped, matching the disabled choice.
+#[allow(clippy::too_many_arguments)]
 pub fn change_drive_letter(
     service: &mut impl ServiceControl,
     icon: &mut impl DriveIconControl,
@@ -584,7 +703,8 @@ pub fn change_drive_letter(
     probe: &impl LetterProbe,
     old: char,
     new: char,
-    drive_present: bool,
+    cycle_service: bool,
+    restart_service: bool,
 ) -> Result<LetterChange, String> {
     let old = valid_letter(old)?;
     let new = valid_letter(new)?;
@@ -599,7 +719,7 @@ pub fn change_drive_letter(
             "{new}: is already in use by another drive. Pick a free letter."
         ));
     }
-    if !drive_present {
+    if !cycle_service {
         store.write_letter(new)?;
         if store.read_letter() != Some(new) {
             return Err(format!(
@@ -613,9 +733,26 @@ pub fn change_drive_letter(
     }
     service.stop_service()?;
     if let Err(e) = store.write_letter(new) {
+        if !restart_service {
+            // The drive is disabled, so the stopped
+            // service is the wanted state; nothing to
+            // restart on the old letter.
+            return Err(e);
+        }
         return Err(match service.start_service() {
             Ok(()) => e,
             Err(restart) => format!("{e} (the drive could not be restarted either: {restart})"),
+        });
+    }
+    if !restart_service {
+        if store.read_letter() != Some(new) {
+            return Err(format!(
+                "Drive letter {new}: could not be recorded. It is still {old}:."
+            ));
+        }
+        return Ok(LetterChange {
+            letter: new,
+            warning: icon.clear_drive_icon(old).err(),
         });
     }
     if let Err(e) = service.start_service() {
@@ -685,6 +822,16 @@ pub trait ServiceControl {
 }
 
 pub struct SystemServiceControl;
+
+/// Whether the drive service is actually running now,
+/// as opposed to the enabled flag in Settings saying it
+/// should be. The two can disagree (service started by
+/// hand or at boot while the drive is disabled, or
+/// crashed while enabled), and letter changes must
+/// follow the real state.
+pub fn service_running() -> bool {
+    matches!(service_state(), Ok(Some(state)) if state == "RUNNING")
+}
 
 impl ServiceControl for SystemServiceControl {
     fn stop_service(&mut self) -> Result<(), String> {
@@ -1532,16 +1679,39 @@ mod tests {
     }
 
     #[test]
-    fn drive_icon_path_recognizes_new_and_old_icon_files() {
-        assert!(icon_path_is_ours(
-            r"C:\Program Files\Tele Stash\TeleStashDrive.ico"
+    fn drive_icon_path_recognizes_only_our_exact_paths() {
+        let ours = vec![
+            r"C:\Program Files\Tele Stash\TeleStashDrive.ico".to_string(),
+            // Older builds used the full logo as the drive icon.
+            r"C:\Program Files\Tele Stash\TeleStash.ico".to_string(),
+            r"C:\Users\A\AppData\Local\TeleStash\TeleStashDrive.ico".to_string(),
+        ];
+        assert!(icon_path_matches(
+            r"C:\Program Files\Tele Stash\TeleStashDrive.ico",
+            &ours
         ));
-        // Older builds used the full logo as the drive icon.
-        assert!(icon_path_is_ours(
-            r"C:\Program Files\Tele Stash\TeleStash.ico"
+        assert!(icon_path_matches(
+            r"c:\program files\tele stash\telestash.ico",
+            &ours
         ));
-        assert!(!icon_path_is_ours(r"C:\Windows\System32\imageres.dll,-30"));
-        assert!(!icon_path_is_ours(r"C:\Icons\MyTeleStashDrive.ico"));
+        assert!(icon_path_matches(
+            r"C:\Users\A\AppData\Local\TeleStash\TeleStashDrive.ico,0",
+            &ours
+        ));
+        // A user icon with our file name in their own
+        // folder is theirs: it must be backed up before
+        // overwriting and restored afterwards, never
+        // treated as ours and deleted.
+        assert!(!icon_path_matches(r"C:\Icons\TeleStash.ico", &ours));
+        assert!(!icon_path_matches(
+            r"C:\Users\A\Pictures\TeleStashDrive.ico",
+            &ours
+        ));
+        assert!(!icon_path_matches(
+            r"C:\Windows\System32\imageres.dll,-30",
+            &ours
+        ));
+        assert!(!icon_path_matches(r"C:\Icons\MyTeleStashDrive.ico", &ours));
     }
 
     #[test]
@@ -1673,6 +1843,7 @@ mod tests {
             'T',
             'x',
             true,
+            true,
         )
         .unwrap();
         assert_eq!(out.letter, 'X');
@@ -1702,6 +1873,7 @@ mod tests {
             'T',
             'D',
             true,
+            true,
         )
         .unwrap_err();
         assert!(err.contains("already in use"));
@@ -1718,6 +1890,7 @@ mod tests {
             &MockProbe(vec![]),
             'T',
             '7',
+            true,
             true,
         )
         .is_err());
@@ -1755,6 +1928,7 @@ mod tests {
             &MockProbe(vec![]),
             'T',
             'X',
+            true,
             true,
         )
         .unwrap_err();
@@ -1797,6 +1971,7 @@ mod tests {
             'T',
             'X',
             true,
+            true,
         )
         .unwrap_err();
         assert!(err.contains("restoring T: failed"), "{err}");
@@ -1824,6 +1999,7 @@ mod tests {
             'T',
             'X',
             true,
+            true,
         )
         .is_err());
         assert!(svc.running, "Restarted on the old letter");
@@ -1847,11 +2023,49 @@ mod tests {
             'T',
             'X',
             false,
+            false,
         )
         .unwrap();
         assert_eq!(out.letter, 'X');
         assert_eq!(store.letter, Some('X'));
         assert_eq!(svc.starts, 0, "A disabled drive must not start");
+        assert_eq!(icon.set_for, None, "No icon when there is no drive");
+        assert_eq!(icon.cleared_for, Some('T'));
+    }
+
+    #[test]
+    fn letter_change_running_but_disabled_stops_and_stays_off() {
+        // The service is running (started at boot or by
+        // hand) while Settings says the drive is disabled.
+        // Recording the letter alone would leave the old
+        // letter mounted; the service must stop, and must
+        // not restart, because disabled is the choice.
+        let mut svc = MockService {
+            running: true,
+            ..Default::default()
+        };
+        let mut icon = MockIcon::default();
+        let mut store = MockStore {
+            letter: Some('T'),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let out = change_drive_letter(
+            &mut svc,
+            &mut icon,
+            &mut store,
+            &MockProbe(vec![]),
+            'T',
+            'X',
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.letter, 'X');
+        assert_eq!(store.letter, Some('X'));
+        assert_eq!(svc.stops, 1, "The running service must stop");
+        assert!(!svc.running, "A disabled drive must stay off");
+        assert_eq!(svc.starts, 0);
         assert_eq!(icon.set_for, None, "No icon when there is no drive");
         assert_eq!(icon.cleared_for, Some('T'));
     }

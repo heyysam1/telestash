@@ -268,6 +268,17 @@ pub struct BackendFs<B: DriveBackend + Send + Sync> {
     detached_counter: AtomicU64,
     paths: Mutex<HashMap<u64, PathEntry>>,
     dir_snapshots: Mutex<DirSnapshots>,
+    /// Serializes path resolution against rename/remove.
+    /// Backend calls already exclude each other through the
+    /// backend RwLock, but the path snapshot before the call
+    /// and the tracked-path update after a rename did not:
+    /// a flush that snapshotted the old path while a rename
+    /// was in flight flushed a name that no longer held the
+    /// staged file and reported success without queueing it.
+    /// Rename/remove take the write side; operations that
+    /// resolve an inode to a path and act on it take the
+    /// read side for the whole resolve-and-act sequence.
+    path_serial: RwLock<()>,
 }
 
 impl<B: DriveBackend + Send + Sync> BackendFs<B> {
@@ -289,7 +300,16 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 },
             )])),
             dir_snapshots: Mutex::new(DirSnapshots::default()),
+            path_serial: RwLock::new(()),
         }
+    }
+
+    fn path_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.path_serial.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn path_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.path_serial.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn with<T>(
@@ -609,6 +629,11 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn lookup_ino_counted(&self, parent: u64, name: &str, counted: bool) -> Result<Node, VfsError> {
+        let _serial = self.path_read();
+        self.lookup_ino_inner(parent, name, counted)
+    }
+
+    fn lookup_ino_inner(&self, parent: u64, name: &str, counted: bool) -> Result<Node, VfsError> {
         self.sweep_detached();
         #[cfg(target_os = "macos")]
         if is_mac_junk(name) {
@@ -631,6 +656,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn getattr_ino(&self, ino: u64) -> Result<Node, VfsError> {
+        let _serial = self.path_read();
         let path = self.path_of(ino)?;
         let mut node = self.with_read(|b| b.lookup(&path))?;
         if let Some(name) = self
@@ -647,6 +673,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn readdir_ino(&self, ino: u64) -> Result<Vec<Node>, VfsError> {
+        let _serial = self.path_read();
         self.sweep_detached();
         let path = self.path_of(ino)?;
         let entries = self.with_read(|b| b.readdir(&path))?;
@@ -720,10 +747,20 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
 
     /// Rows to serve for one readdir call: the opendir snapshot
     /// when the handle is known, else a live listing (clients
-    /// that skip opendir, or an evicted snapshot). While locked
-    /// the live path always wins, so a pre-lock snapshot cannot
-    /// keep leaking names after the app locks.
-    fn readdir_entries(&self, ino: u64, fh: u64) -> Result<Arc<Vec<DirEntry>>, VfsError> {
+    /// that skip opendir). While locked the live path always
+    /// wins, so a pre-lock snapshot cannot keep leaking names
+    /// after the app locks. A continuation page (offset > 0)
+    /// whose snapshot was evicted or released must not fall
+    /// back to a live listing: the offset cookie indexes the
+    /// snapshot, so applying it to a changed live listing
+    /// silently skips entries. Fail the page instead; the
+    /// caller can reopen the directory and start over.
+    fn readdir_entries(
+        &self,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+    ) -> Result<Arc<Vec<DirEntry>>, VfsError> {
         if fh != 0 && !self.locked() {
             if let Some(snapshot) = self
                 .dir_snapshots
@@ -739,6 +776,8 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
                 if !self.locked() {
                     return Ok(snapshot);
                 }
+            } else if offset > 0 {
+                return Err(VfsError::Io);
             }
         }
         Ok(Arc::new(self.dir_listing(ino)?))
@@ -751,6 +790,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         directory: bool,
         mode: u32,
     ) -> Result<Node, VfsError> {
+        let _serial = self.path_read();
         if self.locked() {
             return Err(VfsError::ReadOnly);
         }
@@ -759,7 +799,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         if is_mac_junk(name) {
             return Err(VfsError::ReadOnly);
         }
-        if self.lookup_ino_counted(parent, name, false).is_ok() {
+        if self.lookup_ino_inner(parent, name, false).is_ok() {
             return Err(VfsError::AlreadyExists);
         }
         let path = join_path(&self.path_of(parent)?, name);
@@ -831,6 +871,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn remove_ino(&self, parent: u64, name: &str, directory: bool) -> Result<(), VfsError> {
+        let _serial = self.path_write();
         if self.locked() {
             return Err(VfsError::ReadOnly);
         }
@@ -879,6 +920,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
         new_name: &str,
         replace: bool,
     ) -> Result<(), VfsError> {
+        let _serial = self.path_write();
         if self.locked() {
             return Err(VfsError::ReadOnly);
         }
@@ -990,11 +1032,16 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn read_ino(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
+        let _serial = self.path_read();
         let path = self.path_of(ino)?;
         self.with_read(|b| b.read(&path, offset, size))
     }
 
     fn write_ino(&self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        let _serial = self.path_read();
+        if offset.checked_add(data.len() as u64).is_none() || data.len() > u32::MAX as usize {
+            return Err(VfsError::Io);
+        }
         if self.locked() {
             return Err(VfsError::ReadOnly);
         }
@@ -1005,6 +1052,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn truncate_ino(&self, ino: u64, size: u64) -> Result<(), VfsError> {
+        let _serial = self.path_read();
         if self.locked() {
             return Err(VfsError::ReadOnly);
         }
@@ -1134,6 +1182,7 @@ impl<B: DriveBackend + Send + Sync> BackendFs<B> {
     }
 
     fn flush_ino(&self, ino: u64) -> Result<(), VfsError> {
+        let _serial = self.path_read();
         let detached = self
             .paths
             .lock()
@@ -1433,7 +1482,7 @@ impl<B: DriveBackend + Send + Sync + 'static> Filesystem for BackendFs<B> {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let entries = match self.readdir_entries(u64::from(ino), u64::from(fh)) {
+        let entries = match self.readdir_entries(u64::from(ino), u64::from(fh), offset) {
             Ok(entries) => entries,
             Err(e) => {
                 reply.error(errno(e));
@@ -1524,6 +1573,28 @@ mod backend_tests {
     use super::*;
 
     #[derive(Default)]
+    struct RenameGate {
+        started: Mutex<bool>,
+        released: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl RenameGate {
+        fn wait_inside_rename(&self) {
+            *self.started.lock().unwrap() = true;
+            let (lock, cvar) = &self.released;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        fn release(&self) {
+            let (lock, cvar) = &self.released;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[derive(Default)]
     struct FakeBackend {
         files: HashMap<String, Vec<u8>>,
         dirs: Vec<String>,
@@ -1532,6 +1603,7 @@ mod backend_tests {
         flushed: Mutex<Vec<String>>,
         inos: Mutex<HashMap<String, u64>>,
         next_ino: AtomicU64,
+        rename_gate: Option<Arc<RenameGate>>,
     }
 
     impl FakeBackend {
@@ -1633,6 +1705,9 @@ mod backend_tests {
             }
         }
         fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
+            if let Some(gate) = self.rename_gate.clone() {
+                gate.wait_inside_rename();
+            }
             let key = self
                 .files
                 .keys()
@@ -1696,6 +1771,56 @@ mod backend_tests {
         let listed = fs.readdir_ino(ROOT_INO).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "renamed.txt");
+    }
+
+    #[test]
+    fn flush_racing_rename_flushes_the_new_path() {
+        let gate = Arc::new(RenameGate::default());
+        let backend = Arc::new(Mutex::new(FakeBackend {
+            rename_gate: Some(gate.clone()),
+            ..FakeBackend::default()
+        }));
+        let fs = Arc::new(BackendFs::new(backend.clone()));
+        let file = fs.create_ino(ROOT_INO, "note.txt", false, 0o644).unwrap();
+        fs.write_ino(file.ino, 0, b"hello").unwrap();
+        let renaming = {
+            let fs = fs.clone();
+            std::thread::spawn(move || {
+                fs.rename_ino(ROOT_INO, "note.txt", ROOT_INO, "renamed.txt", true)
+            })
+        };
+        for _ in 0..3000 {
+            if *gate.started.lock().unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            *gate.started.lock().unwrap(),
+            "rename never reached backend"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flushing = {
+            let fs = fs.clone();
+            let ino = file.ino;
+            std::thread::spawn(move || {
+                let _ = tx.send(fs.flush_ino(ino));
+            })
+        };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "flush finished while rename was in flight"
+        );
+        gate.release();
+        renaming.join().unwrap().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        flushing.join().unwrap();
+        // The flush must queue the staged file under its new
+        // name, not report success against the old path.
+        assert_eq!(
+            *backend.lock().unwrap().flushed.lock().unwrap(),
+            vec!["/renamed.txt".to_string()]
+        );
     }
 
     #[test]
@@ -2137,7 +2262,7 @@ mod backend_tests {
         }
         let fh = fs.opendir_ino(ROOT_INO).unwrap();
         assert_ne!(fh, 0);
-        let snapshot = fs.readdir_entries(ROOT_INO, fh).unwrap();
+        let snapshot = fs.readdir_entries(ROOT_INO, fh, 0).unwrap();
         assert_eq!(names(&snapshot[..2]), vec![".", ".."]);
         assert_eq!(snapshot.len(), 5);
         // Mutate between pages: remove one, add one.
@@ -2147,7 +2272,7 @@ mod backend_tests {
         let mut paged: Vec<String> = Vec::new();
         let mut offset = 0;
         loop {
-            let rows = fs.readdir_entries(ROOT_INO, fh).unwrap();
+            let rows = fs.readdir_entries(ROOT_INO, fh, 0).unwrap();
             let page: Vec<String> = rows
                 .iter()
                 .skip(offset)
@@ -2171,14 +2296,21 @@ mod backend_tests {
         assert!(!paged.iter().any(|n| n == "d.txt"));
         // Unknown / zero handles fall back to the live listing.
         for live_fh in [0, fh + 1000] {
-            let live = fs.readdir_entries(ROOT_INO, live_fh).unwrap();
+            let live = fs.readdir_entries(ROOT_INO, live_fh, 0).unwrap();
             assert!(names(&live).contains(&"d.txt"));
             assert!(!names(&live).contains(&"a.txt"));
         }
-        // Releasedir drops the snapshot; later reads go live.
+        // Releasedir drops the snapshot; a fresh page goes
+        // live, but a continuation page must fail rather than
+        // apply the snapshot offset to the changed listing
+        // and silently skip entries.
         fs.releasedir_fh(fh);
-        let live = fs.readdir_entries(ROOT_INO, fh).unwrap();
+        let live = fs.readdir_entries(ROOT_INO, fh, 0).unwrap();
         assert!(names(&live).contains(&"d.txt"));
+        assert!(matches!(
+            fs.readdir_entries(ROOT_INO, fh, 2),
+            Err(VfsError::Io)
+        ));
     }
 
     #[test]
@@ -2189,11 +2321,11 @@ mod backend_tests {
         let fh = fs.opendir_ino(ROOT_INO).unwrap();
         backend.lock().unwrap().locked = true;
         // A pre-lock snapshot must not keep serving names.
-        let rows = fs.readdir_entries(ROOT_INO, fh).unwrap();
+        let rows = fs.readdir_entries(ROOT_INO, fh, 0).unwrap();
         assert_eq!(names(&rows), vec![".", ".."]);
         // Opendir while locked captures the empty root listing.
         let locked_fh = fs.opendir_ino(ROOT_INO).unwrap();
-        let rows = fs.readdir_entries(ROOT_INO, locked_fh).unwrap();
+        let rows = fs.readdir_entries(ROOT_INO, locked_fh, 0).unwrap();
         assert_eq!(names(&rows), vec![".", ".."]);
     }
 

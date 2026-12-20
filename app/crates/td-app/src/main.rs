@@ -198,7 +198,26 @@ impl AppTransport {
     }
 }
 
-fn set_autostart(enabled: bool) {
+/// Whether a Run-key query output holds exactly this
+/// exe's autostart entry. Any other TeleStash value (an
+/// old install path, a different folder) is stale: the
+/// old code trusted its mere presence, skipped writing
+/// the per-user entry, and Start with Windows silently
+/// launched the wrong copy or nothing.
+#[cfg(any(windows, test))]
+fn autostart_entry_matches(query_output: &str, exe: &str) -> bool {
+    query_output
+        .to_lowercase()
+        .contains(&format!("\"{}\" --autostart", exe).to_lowercase())
+}
+
+/// Turn Start with Windows on or off and say what really
+/// happened. Ok(None) is clean, Ok(Some(_)) is a warning
+/// (the setting took effect but a machine entry could
+/// not be removed without admin), Err is a failure the
+/// user must see instead of a toggle that lies. Registry
+/// results were previously all ignored.
+fn set_autostart(enabled: bool) -> std::result::Result<Option<String>, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -207,51 +226,95 @@ fn set_autostart(enabled: bool) {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let reg = windir.join("System32").join("reg.exe");
-        let run_key = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-        if enabled {
-            let machine_entry = std::process::Command::new(&reg)
-                .args([
-                    "query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "TeleStash",
-                ])
+        let user_key = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        let machine_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        let run_reg = |args: &[&str]| -> (bool, String) {
+            match std::process::Command::new(&reg)
+                .args(args)
                 .creation_flags(0x0800_0000)
                 .output()
-                .map(|out| out.status.success())
-                .unwrap_or(false);
-            if !machine_entry {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(&reg)
-                        .args([
-                            "add",
-                            run_key,
-                            "/v",
-                            "TeleStash",
-                            "/t",
-                            "REG_SZ",
-                            "/d",
-                            &format!("\"{}\" --autostart", exe.to_string_lossy()),
-                            "/f",
-                        ])
-                        .creation_flags(0x0800_0000)
-                        .output();
+            {
+                Ok(out) => (
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                ),
+                Err(_) => (false, String::new()),
+            }
+        };
+        let entry_present = |key: &str| run_reg(&["query", key, "/v", "TeleStash"]).0;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Start with Windows could not be turned on: {e}"))?;
+            let exe = exe.to_string_lossy().into_owned();
+            let (machine_present, machine_output) =
+                run_reg(&["query", machine_key, "/v", "TeleStash"]);
+            if machine_present && autostart_entry_matches(&machine_output, &exe) {
+                // The installer's machine entry already
+                // launches this exe; drop any per-user
+                // duplicate so it does not launch twice.
+                if entry_present(user_key) {
+                    let _ = run_reg(&["delete", user_key, "/v", "TeleStash", "/f"]);
+                }
+                return Ok(None);
+            }
+            let (written, _) = run_reg(&[
+                "add",
+                user_key,
+                "/v",
+                "TeleStash",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{exe}\" --autostart"),
+                "/f",
+            ]);
+            if !written {
+                return Err(
+                    "Start with Windows could not be turned on. The registry refused the change."
+                        .into(),
+                );
+            }
+            if machine_present {
+                // A stale machine entry: try to remove it,
+                // and warn when admin rights refuse, instead
+                // of leaving it silently launching an old
+                // copy at every sign-in.
+                let _ = run_reg(&["delete", machine_key, "/v", "TeleStash", "/f"]);
+                if entry_present(machine_key) {
+                    return Ok(Some(
+                        "Start with Windows is on, but an old machine entry could not be removed without admin. It may try to open an old copy at sign-in."
+                            .into(),
+                    ));
                 }
             }
+            Ok(None)
         } else {
-            for key in [
-                run_key,
-                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-            ] {
-                let _ = std::process::Command::new(&reg)
-                    .args(["delete", key, "/v", "TeleStash", "/f"])
-                    .creation_flags(0x0800_0000)
-                    .output();
+            let _ = run_reg(&["delete", user_key, "/v", "TeleStash", "/f"]);
+            if entry_present(user_key) {
+                return Err(
+                    "Start with Windows could not be turned off. The registry refused the change."
+                        .into(),
+                );
             }
+            let _ = run_reg(&["delete", machine_key, "/v", "TeleStash", "/f"]);
+            if entry_present(machine_key) {
+                // The --autostart gate in main() honours the
+                // setting, so the leftover machine entry
+                // starts nothing; say so instead of
+                // pretending it was removed.
+                return Ok(Some(
+                    "Start with Windows is off in Tele Stash, but the machine entry could not be removed without admin. Tele Stash will not start from it."
+                        .into(),
+                ));
+            }
+            Ok(None)
         }
     }
     #[cfg(not(windows))]
-    let _ = enabled;
+    {
+        let _ = enabled;
+        Ok(None)
+    }
 }
 
 type AppEngine = Engine<AppTransport>;
@@ -530,6 +593,11 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
     let mut icon = td_app::install::SystemDriveIconControl;
     let mut store = td_app::install::SystemDriveStateStore;
     let probe = td_app::install::SystemLetterProbe;
+    // Follow the real service state, not only the enabled
+    // flag: running while disabled must still stop for the
+    // move (and stay off), enabled while crashed must
+    // restart on the new letter.
+    let cycle_service = drive_enabled || td_app::install::service_running();
     match td_app::install::change_drive_letter(
         &mut svc,
         &mut icon,
@@ -537,6 +605,7 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
         &probe,
         old,
         new,
+        cycle_service,
         drive_enabled,
     ) {
         Ok(outcome) => {
@@ -551,6 +620,7 @@ fn apply_letter_change(engine: &Arc<Mutex<AppEngine>>, input: &str) -> String {
                         &probe,
                         outcome.letter,
                         old,
+                        cycle_service,
                         drive_enabled,
                     );
                     return "Locked: drive letter change cancelled".into();
@@ -656,6 +726,25 @@ fn blank_sensitive(window: &MainWindow) {
     window.set_channels(slint::ModelRc::new(
         slint::VecModel::<slint::SharedString>::from(Vec::new()),
     ));
+    // Health results and storage totals are account data
+    // too; they used to survive locking on their pages.
+    window.set_health_text("".into());
+    window.set_health_status("Not checked".into());
+    window.set_health_ok(false);
+    window.set_storage_text("0 B".into());
+    window.set_uploaded_text("0 B".into());
+    window.set_downloaded_text("0 B".into());
+    window.set_folders_text("0".into());
+    window.set_files_text("0".into());
+    window.set_trash_text("0 B".into());
+    window.set_last_sync_text("Never".into());
+    window.set_progress(0.0);
+    window.set_uploading(false);
+    // The remove-drive confirmation must not sit over the
+    // lock page. The logo prompt is not cleared here: it
+    // is shown during setup, while still locked out, and
+    // refresh() clears it once the state leaves setup.
+    window.set_show_remove_warning(false);
 }
 
 /// Status line composition: the caller's status plus any
@@ -905,6 +994,8 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
             .map(|(_, _, label)| slint::SharedString::from(label.as_str()))
             .collect::<Vec<_>>(),
     )));
+    let previous_sync_text = window.get_sync_text().to_string();
+    let current_sync_input = window.get_sync_input().to_string();
     window.set_sync_text(
         engine
             .settings
@@ -915,7 +1006,12 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     );
     window.set_sync_enabled(engine.settings.sync_enabled);
     if let Some(folder) = &engine.settings.sync_folder {
-        window.set_sync_input(folder.clone().into());
+        // Refresh runs on timers and worker completions;
+        // writing the saved folder into the input every
+        // time erased a new path while it was being typed.
+        if sync_input_should_update(&current_sync_input, &previous_sync_text, folder) {
+            window.set_sync_input(folder.clone().into());
+        }
     }
     window.set_speed_text(
         match engine.settings.upload_limit_kib_per_sec {
@@ -988,9 +1084,27 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_setup_hint(hint.into());
     window.set_setup_secret(secret);
     window.set_setup_login_actions(engine.state == SetupState::NeedsCode);
+    // Overlays belong to the unlocked app: the remove
+    // confirmation never survives locking, and the setup
+    // logo prompt never survives into Ready or Locked.
+    if !engine.is_unlocked() {
+        window.set_show_remove_warning(false);
+    }
+    if matches!(engine.state, SetupState::Locked | SetupState::Ready) {
+        window.set_show_logo_prompt(false);
+    }
     if !engine.is_unlocked() && engine.state != SetupState::ShowingRecoveryCodes {
         blank_sensitive(window);
     }
+}
+
+/// Whether refresh may write the saved sync folder into
+/// the Settings input: only when the input is empty or
+/// still shows what refresh last put there. Anything
+/// else is the user typing a new path, which a timer or
+/// worker refresh must not overwrite.
+fn sync_input_should_update(current_input: &str, previous_shown: &str, folder: &str) -> bool {
+    current_input.is_empty() || current_input == previous_shown || current_input == folder
 }
 
 fn page_for_state(state: &SetupState) -> &'static str {
@@ -1686,11 +1800,576 @@ fn sweep_download_spool(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Result of a long UI operation that ran on a worker
+/// thread: everything the completion needs to put on
+/// screen, collected instead of touching the window from
+/// the worker.
+#[derive(Default)]
+struct GatedOutcome {
+    status: String,
+    page: Option<String>,
+    show_logo_prompt: Option<bool>,
+    show_remove_warning: Option<bool>,
+    clear_inputs: bool,
+    clear_report_input: bool,
+    page_for_state: bool,
+    spawn_worker: bool,
+}
+
+/// Run one long UI operation on a worker thread under
+/// the submit_running gate, the same pattern the setup
+/// submit already used. The caller acquires the gate
+/// (swap to true) before calling; this releases it in
+/// the completion, on the event loop, after the outcome
+/// is on screen. While the gate is held, actions and
+/// submits are turned away with "Still working..." and
+/// a lock request is remembered and applied here, so a
+/// slow service stop, network call or cache clear can
+/// neither freeze the window nor slip past a lock.
+/// Previously every action and non-setup submit ran
+/// synchronously on the UI thread: drive add/remove and
+/// letter changes wait up to 30 seconds on the service,
+/// and channel, admin, trash and passphrase operations
+/// wait on the network, all with the window frozen and
+/// clicks queuing up to act on stale state afterwards.
+#[allow(clippy::too_many_arguments)]
+fn spawn_gated<F>(
+    weak: slint::Weak<MainWindow>,
+    engine: Arc<Mutex<AppEngine>>,
+    dir: PathBuf,
+    gate: Arc<AtomicBool>,
+    lock_requested: Arc<AtomicBool>,
+    mount_backend: MountBackendShared,
+    worker: Arc<UploadWorkerGate>,
+    busy_label: &str,
+    work: F,
+) where
+    F: FnOnce() -> GatedOutcome + Send + 'static,
+{
+    if let Some(window) = weak.upgrade() {
+        if let Some(engine) = try_lock_engine(engine.as_ref()) {
+            refresh(&window, &engine, busy_label);
+        } else {
+            window.set_status_text(busy_label.into());
+        }
+    }
+    std::thread::spawn(move || {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+                GatedOutcome {
+                    status: "That step stopped partway through. Check the state and try again"
+                        .into(),
+                    ..Default::default()
+                }
+            });
+        let gate2 = gate.clone();
+        let invoked = slint::invoke_from_event_loop(move || {
+            gate2.store(false, Ordering::SeqCst);
+            if let Some(window) = weak.upgrade() {
+                let lock_applied = lock_requested.swap(false, Ordering::SeqCst)
+                    && apply_requested_lock(&engine, &dir, &mount_backend);
+                if outcome.clear_inputs {
+                    window.set_lock_input("".into());
+                    window.set_setup_input("".into());
+                    window.set_codes_input("".into());
+                    window.set_reset_input("".into());
+                    window.set_change_old_input("".into());
+                    window.set_change_new_input("".into());
+                    window.set_admin_input("".into());
+                }
+                if outcome.clear_report_input {
+                    window.set_report_input("".into());
+                }
+                if let Some(show) = outcome.show_logo_prompt {
+                    window.set_show_logo_prompt(show);
+                }
+                if let Some(show) = outcome.show_remove_warning {
+                    window.set_show_remove_warning(show);
+                }
+                let engine_guard = lock_engine(engine.as_ref());
+                if lock_applied {
+                    window.set_page("lock".into());
+                    window.set_show_remove_warning(false);
+                    window.set_show_logo_prompt(false);
+                } else if let Some(page) = &outcome.page {
+                    window.set_page(page.clone().into());
+                } else if outcome.page_for_state {
+                    window.set_page(page_for_state(&engine_guard.state).into());
+                }
+                refresh(&window, &engine_guard, &outcome.status);
+                let unlocked = engine_guard.is_unlocked();
+                drop(engine_guard);
+                if outcome.spawn_worker && unlocked && !lock_applied {
+                    spawn_upload_worker(&engine, &dir, window.as_weak(), &worker);
+                }
+            }
+        });
+        if invoked.is_err() {
+            gate.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+/// One action, run on the gated worker. Window effects
+/// are returned in the outcome; everything else (engine,
+/// service, registry, files, network) happens here, off
+/// the UI thread.
+#[allow(clippy::too_many_arguments)]
+fn run_action(
+    engine: &Arc<Mutex<AppEngine>>,
+    dir: &std::path::Path,
+    mount_backend: &MountBackendShared,
+    folder_mount: &FolderMountSlot,
+    action: &str,
+    purge_armed: &mut bool,
+    logo_pending_existing: &mut Option<bool>,
+) -> GatedOutcome {
+    let mut outcome = GatedOutcome::default();
+    if matches!(
+        action,
+        "drive-on" | "drive-off" | "remove-drive" | "add-drive"
+    ) {
+        let present = matches!(action, "drive-on" | "add-drive");
+        outcome.status = apply_drive_present(engine, present, mount_backend, folder_mount);
+        let mut engine = lock_engine(engine.as_ref());
+        let _ = engine.save_local_state(dir);
+        return outcome;
+    }
+    if let Some(letter) = action.strip_prefix("drive-letter-") {
+        outcome.status = apply_letter_change(engine, letter);
+        let mut engine = lock_engine(engine.as_ref());
+        let _ = engine.save_local_state(dir);
+        return outcome;
+    }
+    if matches!(action, "lock" | "log-out" | "switch-account") {
+        if let Err(message) = flush_staged_before_lock(dir, mount_backend) {
+            outcome.status = message;
+            return outcome;
+        }
+    }
+    let engine_shared = engine.clone();
+    let mut engine = lock_engine(engine.as_ref());
+    let was_unlocked = engine.is_unlocked();
+    let mut status = String::new();
+    let result: std::result::Result<(), EngineError> = (|| {
+        match action {
+            "back-to-phone" => {
+                engine.back_to_phone_login();
+                outcome.clear_inputs = true;
+                outcome.page = Some("setup-login".into());
+            }
+            "create-channel" => {
+                engine.create_channel(td_app::engine::DEFAULT_CHANNEL_NAME)?;
+                outcome.page = Some("setup-login".into());
+            }
+            "existing-channel" => {
+                let channels = engine.list_channels()?;
+                if channels.is_empty() {
+                    return Err(EngineError::State(
+                        "No channel found. Create a new one first".into(),
+                    ));
+                }
+                status = format!("{} channel(s) found. Choose one", channels.len());
+            }
+            a if a.starts_with("choose-channel-") => {
+                let index: usize = a
+                    .trim_start_matches("choose-channel-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not choose that channel".into()))?;
+                let existing = engine.choose_channel_at(index)?;
+                *logo_pending_existing = Some(existing);
+                outcome.show_logo_prompt = Some(true);
+            }
+            "logo-yes" | "logo-no" => {
+                if action == "logo-yes" {
+                    if let Err(e) = engine.apply_channel_logo() {
+                        status = format!("Logo could not be set: {e}");
+                    }
+                }
+                outcome.show_logo_prompt = Some(false);
+                if logo_pending_existing.take() == Some(true) {
+                    let _ = engine.restore_session();
+                }
+                outcome.page = Some(page_for_state(&engine.state).into());
+            }
+            a if a.starts_with("device-select-") => {
+                let index: usize = a
+                    .trim_start_matches("device-select-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not choose that device".into()))?;
+                engine.select_device_at(index)?;
+                outcome.page = Some("device".into());
+            }
+            "device-reset-identity" => {
+                engine.reset_device_identity(now_unix())?;
+                status = "This device has a new identity".into();
+            }
+            a if a.starts_with("device-limit-") => {
+                engine.cycle_selected_device_limit(
+                    a.trim_start_matches("device-limit-"),
+                    now_unix(),
+                )?;
+                status = "Device limit set".into();
+            }
+            a if a.starts_with("device-") => {
+                engine.device_control(a.trim_start_matches("device-"))?;
+                status = "Device control set".into();
+            }
+            "heat-prev" => {
+                engine.activity_month_offset = (engine.activity_month_offset - 1).max(-1200)
+            }
+            "heat-next" => engine.activity_month_offset = (engine.activity_month_offset + 1).min(0),
+            "heat-filter-0" => engine.activity_filter = ActivityFilter::All,
+            "heat-filter-1" => engine.activity_filter = ActivityFilter::Uploads,
+            "heat-filter-2" => engine.activity_filter = ActivityFilter::Downloads,
+            a if a.starts_with("heat-day-") => {
+                engine.activity_selected_day = a.trim_start_matches("heat-day-").parse().ok();
+            }
+            "lock" => {
+                engine.lock();
+                outcome.page = Some("lock".into());
+                outcome.show_remove_warning = Some(false);
+                outcome.show_logo_prompt = Some(false);
+            }
+            "pause-queue" => engine.pause_queue(),
+            "resume-queue" => {
+                engine.resume_queue();
+                if engine.queue.metered_pause {
+                    status = "Metered connection: uploads stay paused until it ends".into();
+                }
+            }
+            "remove-drive-ask" => outcome.show_remove_warning = Some(true),
+            "theme-dark" => engine.settings.dark = true,
+            "theme-light" => engine.settings.dark = false,
+            "autostart-on" => match set_autostart(true) {
+                Ok(warning) => {
+                    engine.settings.autostart = true;
+                    if let Some(warning) = warning {
+                        status = warning;
+                    }
+                }
+                Err(e) => {
+                    engine.settings.autostart = false;
+                    status = e;
+                }
+            },
+            "autostart-off" => match set_autostart(false) {
+                Ok(warning) => {
+                    engine.settings.autostart = false;
+                    if let Some(warning) = warning {
+                        status = warning;
+                    }
+                }
+                Err(e) => {
+                    // The setting stays off either way: the
+                    // --autostart gate honours it even when
+                    // a registry entry could not be removed.
+                    engine.settings.autostart = false;
+                    status = e;
+                }
+            },
+            a if a.starts_with("trash-restore-") => {
+                let index: usize = a
+                    .trim_start_matches("trash-restore-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not choose that trash item".into()))?;
+                let rows = engine.trash_rows(now_unix());
+                let (file_id, _, _) = rows
+                    .get(index)
+                    .ok_or_else(|| EngineError::State("That file is not in the trash".into()))?;
+                engine.restore_file(*file_id, now_unix())?;
+                status = "File restored".into();
+            }
+            "trash-purge" => {
+                if !*purge_armed {
+                    *purge_armed = true;
+                    status =
+                        "Press again to confirm. Files older than 30 days will be deleted forever, and only the channel owner can do this."
+                            .into();
+                } else {
+                    *purge_armed = false;
+                    let count = engine.purge_trash(now_unix(), true)?;
+                    status = format!("{count} file(s) deleted forever");
+                }
+            }
+            a if a.starts_with("version-restore-") => {
+                let index: usize = a
+                    .trim_start_matches("version-restore-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not choose that version".into()))?;
+                let rows = engine.version_rows();
+                let (file_id, revision, _) = rows
+                    .get(index)
+                    .ok_or_else(|| EngineError::State("That version does not exist".into()))?;
+                engine.restore_version(*file_id, *revision, now_unix())?;
+                status = "Previous version restored".into();
+            }
+            "cycle-lock-timeout" => {
+                engine.settings.lock_timeout_min = match engine.settings.lock_timeout_min {
+                    0 => 5,
+                    5 => 15,
+                    15 => 30,
+                    30 => 60,
+                    _ => 0,
+                };
+            }
+            "cycle-upload-speed" => {
+                engine.settings.upload_limit_kib_per_sec =
+                    match engine.settings.upload_limit_kib_per_sec {
+                        None => Some(256),
+                        Some(256) => Some(512),
+                        Some(512) => Some(1024),
+                        Some(1024) => Some(2048),
+                        _ => None,
+                    };
+            }
+            "clear-cache" => {
+                let freed = engine.clear_cache()?;
+                status = format!("Cache cleared: {}", format_bytes(freed));
+            }
+            "sync-on" => engine.settings.sync_enabled = true,
+            "sync-off" => engine.settings.sync_enabled = false,
+            "repair-journal-gap" => {
+                engine.accept_journal_gap_and_repair(now_unix())?;
+                status = "The list is repaired and writing will work again".into();
+            }
+            "add-code" => {
+                // The code itself is shown once in the
+                // recovery codes list (pending codes). It
+                // must never ride in the shared status line,
+                // which every page shows and which used to
+                // carry the new code to Main, Settings,
+                // Account and Health until the next refresh.
+                let _ = engine.add_recovery_code()?;
+                status = "New recovery code added. Write it on paper.".into();
+            }
+            "download-codes" => {
+                let codes = engine.pending_codes().to_vec();
+                if codes.is_empty() {
+                    return Err(EngineError::State(
+                        "Codes cannot be shown again; they are shown only once during setup".into(),
+                    ));
+                }
+                let path = save_recovery_codes(&codes)?;
+                status = format!(
+                    "Saved: {} — print or copy it to paper, then delete the file. Downloads may sync to cloud storage. Anyone with this file can open the drive.",
+                    path.display()
+                );
+            }
+            "copy-problem-report" => {
+                let (path, copied) = td_app::diag::save_report(
+                    dir,
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                )?;
+                status = if copied {
+                    "Problem report copied. Paste it where you report the bug.".into()
+                } else {
+                    format!("Problem report saved: {}", path.display())
+                };
+            }
+            "view-log" => {
+                let path = dir.join("activity.log");
+                let text = engine
+                    .log
+                    .iter()
+                    .map(|e| e.to_json_line())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(&path, text)?;
+                open_external(&path);
+            }
+            "log-out" | "switch-account" => {
+                let result = engine.log_out();
+                outcome.page = Some("setup-login".into());
+                outcome.show_remove_warning = Some(false);
+                outcome.show_logo_prompt = Some(false);
+                result?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    match &result {
+        Ok(()) => td_app::diag::log_event(dir, now_unix(), "action-ok", action),
+        Err(e) => {
+            td_app::diag::log_event(dir, now_unix(), "action-error", &format!("{action}: {e}"));
+            status = e.to_string();
+        }
+    }
+    let locked_now =
+        was_unlocked && !engine.is_unlocked() && matches!(engine.state, SetupState::Locked);
+    if locked_now {
+        outcome.page = Some("lock".into());
+        outcome.show_remove_warning = Some(false);
+        outcome.show_logo_prompt = Some(false);
+    }
+    let cleanup_now = action == "lock" || locked_now || (was_unlocked && !engine.is_unlocked());
+    let _ = engine.save_local_state(dir);
+    drop(engine);
+    if cleanup_now {
+        let staged = mount_backend
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_staged();
+        if let Some(message) = cleanup_failure(dir, staged, clear_plaintext(dir)) {
+            lock_engine(engine_shared.as_ref()).last_error = Some(message);
+        }
+    }
+    outcome.status = status;
+    outcome.spawn_worker = matches!(action, "resume-queue" | "sync-on");
+    outcome
+}
+
+/// One non-setup submit, run on the gated worker for the
+/// same reason as run_action: unlock, passphrase change,
+/// admin add and report sending all wait on the network
+/// or disk.
+fn run_submit(
+    engine: &Arc<Mutex<AppEngine>>,
+    dir: &std::path::Path,
+    kind: &str,
+    value: &str,
+) -> GatedOutcome {
+    let mut outcome = GatedOutcome::default();
+    if kind == "drive-letter" {
+        outcome.status = apply_letter_change(engine, value);
+        let mut engine = lock_engine(engine.as_ref());
+        let _ = engine.save_local_state(dir);
+        return outcome;
+    }
+    let mut engine = lock_engine(engine.as_ref());
+    let mut status = String::new();
+    let result: std::result::Result<(), EngineError> = (|| {
+        match kind {
+            "setup" => match engine.state.clone() {
+                SetupState::NeedsLogin => {
+                    if value.trim().is_empty() {
+                        return Err(EngineError::State("A phone number is required".into()));
+                    }
+                    engine.login_phone(value)?;
+                }
+                SetupState::NeedsCode => {
+                    engine.login_code(value)?;
+                }
+                SetupState::NeedsPassword => {
+                    engine.login_password(value)?;
+                }
+                SetupState::NeedsPassphrase { existing: true } => {
+                    engine.unlock(value)?;
+                }
+                SetupState::NeedsPassphrase { existing: false } => {
+                    engine.set_passphrase(value)?;
+                }
+                _ => {}
+            },
+            "confirm-codes" => engine.confirm_codes_written(value)?,
+            "add-admin-post" => {
+                engine.add_admin(value, AdminPreset::PostOnly)?;
+                status = "Post-only admin added".into();
+            }
+            "add-admin-full" => {
+                engine.add_admin(value, AdminPreset::Full)?;
+                status = "Full admin added".into();
+            }
+            "report-problem" => {
+                if value.trim().is_empty() {
+                    return Err(EngineError::State("First write what went wrong".into()));
+                }
+                let (path, copied, url) = td_app::diag::save_report_with_description(
+                    dir,
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    value,
+                )?;
+                let opened = open_external(&PathBuf::from(url));
+                status = match (opened, copied) {
+                    (true, true) => "Report page opened. The full report is also copied.".into(),
+                    (true, false) => {
+                        format!("Report page opened. Full report saved: {}", path.display())
+                    }
+                    (false, true) => {
+                        "Could not open the browser. The report is copied, paste it to the developer."
+                            .into()
+                    }
+                    (false, false) => {
+                        format!("Could not open the browser. Report saved: {}", path.display())
+                    }
+                };
+            }
+            "sync-folder" => {
+                if !engine.is_unlocked() {
+                    return Err(EngineError::State("Unlock first".into()));
+                }
+                let folder = value.trim().to_string();
+                if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
+                    return Err(EngineError::State(
+                        "That folder was not found. Enter the correct path".into(),
+                    ));
+                }
+                engine.settings.sync_folder = Some(folder);
+                engine.settings.sync_enabled = true;
+                status = "Auto sync folder set".into();
+            }
+            "unlock" => engine.unlock(value)?,
+            "repair-anchor" => {
+                engine.repair_known_head_anchor(value)?;
+                status = "Safety record repaired and unlocked".into();
+            }
+            "unlock-recovery" => {
+                engine.unlock_with_recovery_code(value)?;
+                status = "Unlocked with a recovery code. Set a new passphrase below.".into();
+            }
+            "reset-passphrase" => {
+                engine.reset_passphrase_after_recovery(value)?;
+                status = "New passphrase set".into();
+            }
+            "change-passphrase" => {
+                let (old, new) = value
+                    .split_once('\n')
+                    .ok_or_else(|| EngineError::State("Enter both passphrases".into()))?;
+                engine.change_passphrase(old, new)?;
+                status = "Passphrase changed".into();
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    let ok = result.is_ok();
+    if let Err(e) = result {
+        td_app::diag::log_event(dir, now_unix(), "submit-error", &format!("{kind}: {e}"));
+        status = e.to_string();
+    }
+    let _ = engine.save_local_state(dir);
+    outcome.status = status;
+    outcome.clear_inputs = ok;
+    outcome.clear_report_input = ok && kind == "report-problem";
+    outcome.page_for_state = ok
+        && !matches!(
+            kind,
+            "sync-folder"
+                | "drive-letter"
+                | "report-problem"
+                | "change-passphrase"
+                | "add-admin-post"
+                | "add-admin-full"
+        );
+    outcome.spawn_worker = engine.is_unlocked();
+    outcome
+}
+
+/// The --write-user-sid=<path> argument the installer
+/// passes, with any quotes around the path removed: the
+/// temp path can contain spaces, and how the quotes
+/// survive command-line parsing must not decide whether
+/// the owner pin works.
+fn write_user_sid_path(arg: &str) -> Option<PathBuf> {
+    arg.strip_prefix("--write-user-sid=")
+        .map(|path| PathBuf::from(path.trim().trim_matches('"')))
+}
+
 fn main() -> std::result::Result<(), slint::PlatformError> {
-    if let Some(path) = std::env::args().find_map(|a| {
-        a.strip_prefix("--write-user-sid=")
-            .map(std::path::PathBuf::from)
-    }) {
+    if let Some(path) = std::env::args().find_map(|a| write_user_sid_path(&a)) {
         #[cfg(windows)]
         {
             use std::io::Write;
@@ -1725,7 +2404,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             for letter in 'A'..='Z' {
                 let _ = icon.clear_drive_icon(letter);
             }
-            set_autostart(false);
+            let _ = set_autostart(false);
         }
         return Ok(());
     }
@@ -2149,12 +2828,32 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         });
     }
 
+    {
+        // Page navigation goes through Rust so the shared
+        // status line and overlays do not leak from one
+        // page to the next: a Settings error used to greet
+        // the user on Account, Health and Trash until the
+        // next refresh happened to replace it.
+        let weak = window.as_weak();
+        window.on_navigate(move |page| {
+            if let Some(window) = weak.upgrade() {
+                window.set_status_text("".into());
+                window.set_show_remove_warning(false);
+                if page.as_str() != "setup-channel" {
+                    window.set_show_logo_prompt(false);
+                }
+                window.set_page(page);
+            }
+        });
+    }
     let weak = window.as_weak();
     let eng = engine.clone();
     let dir2 = dir.clone();
     let worker = worker_running.clone();
-    let mut purge_armed = false;
-    let mut logo_pending_existing: Option<bool> = None;
+    // Two-step action state (trash purge arm, logo prompt
+    // origin), shared with the gated worker that now runs
+    // actions off the UI thread.
+    let action_state = Arc::new(Mutex::new((false, None::<bool>)));
     let activity = last_activity.clone();
     let mount_backend_action = mount_backend.clone();
     let folder_mount_action = folder_mount.clone();
@@ -2209,37 +2908,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 return;
             }
         }
-        if matches!(
-            action.as_str(),
-            "drive-on" | "drive-off" | "remove-drive" | "add-drive"
-        ) {
-            let present = matches!(action.as_str(), "drive-on" | "add-drive");
-            let status = apply_drive_present(
-                &eng,
-                present,
-                &mount_backend_action,
-                &folder_mount_action,
-            );
-            let mut engine = lock_engine(eng.as_ref());
-            let _ = engine.save_local_state(&dir2);
-            refresh(&window, &engine, &status);
-            return;
-        }
-        if let Some(letter) = action.as_str().strip_prefix("drive-letter-") {
-            let status = apply_letter_change(&eng, letter);
-            let mut engine = lock_engine(eng.as_ref());
-            let _ = engine.save_local_state(&dir2);
-            refresh(&window, &engine, &status);
-            return;
-        }
         if action.as_str() == "sync-now" {
-            let started = spawn_manual_sync(
-                &eng,
-                &dir2,
-                window.as_weak(),
-                &worker,
-                &sync_running_action,
-            );
+            let started =
+                spawn_manual_sync(&eng, &dir2, window.as_weak(), &worker, &sync_running_action);
             let engine = lock_engine(eng.as_ref());
             refresh(
                 &window,
@@ -2295,15 +2966,38 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak2.upgrade() {
-                        if let Some(text) = health_text {
-                            window.set_health_text(text.into());
+                        // Only show a health result while
+                        // still unlocked: it may have finished
+                        // after a lock, and setting it first
+                        // leaked the pre-lock result when the
+                        // engine was busy and refresh (which
+                        // blanks it) could not run.
+                        let locked_engine = try_lock_engine(eng2.as_ref());
+                        if locked_engine.is_none() && health_text.is_some() {
+                            window.set_health_status("Not checked".into());
+                            window.set_health_ok(false);
                         }
-                        if let Some(engine) = try_lock_engine(eng2.as_ref()) {
-                            refresh(&window, &engine, &status);
+                        if let Some(engine) = locked_engine {
+                            if engine.is_unlocked() {
+                                if let Some(text) = health_text {
+                                    window.set_health_text(text.into());
+                                    window.set_health_ok(status == "All good");
+                                    window.set_health_status(status.clone().into());
+                                }
+                            }
+                            if engine.is_unlocked() {
+                                refresh(&window, &engine, &status);
+                            } else {
+                                refresh(&window, &engine, "");
+                            }
                         }
                     }
                 });
             });
+            if health {
+                window.set_health_status("Checking...".into());
+                window.set_health_ok(false);
+            }
             let engine = lock_engine(eng.as_ref());
             refresh(
                 &window,
@@ -2343,10 +3037,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut engine = lock_engine(eng2.as_ref());
-                    let result = if setup_submit_stale(
-                        &SetupState::NeedsCode,
-                        &engine.state,
-                    ) {
+                    let result = if setup_submit_stale(&SetupState::NeedsCode, &engine.state) {
                         Err(EngineError::State(
                             "The sign-in step changed; start again".into(),
                         ))
@@ -2380,10 +3071,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         // A response for a step the user has
                         // already left must not claim a code was
                         // sent to the number now on screen.
-                        let status = if setup_submit_stale(
-                            &SetupState::NeedsCode,
-                            &engine.state,
-                        ) {
+                        let status = if setup_submit_stale(&SetupState::NeedsCode, &engine.state) {
                             String::new()
                         } else {
                             match &result {
@@ -2411,263 +3099,55 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             });
             return;
         }
-        if matches!(action.as_str(), "lock" | "log-out" | "switch-account") {
-            if let Err(message) = flush_staged_before_lock(&dir2, &mount_backend_action) {
-                let engine = lock_engine(eng.as_ref());
-                refresh(&window, &engine, &message);
-                return;
-            }
+        if action.as_str() == "remove-drive-ask" {
+            // Overlay only; no work to move off the UI thread.
+            window.set_show_remove_warning(true);
+            return;
         }
-        let mut engine = lock_engine(eng.as_ref());
-        let was_unlocked = engine.is_unlocked();
-        let mut status = String::new();
-        let result: std::result::Result<(), EngineError> = (|| {
-            match action.as_str() {
-                "back-to-phone" => {
-                    engine.back_to_phone_login();
-                    window.set_setup_input("".into());
-                    window.set_page("setup-login".into());
-                }
-                "create-channel" => {
-                    engine.create_channel(td_app::engine::DEFAULT_CHANNEL_NAME)?;
-                    window.set_page("setup-login".into());
-                }
-                "existing-channel" => {
-                    let channels = engine.list_channels()?;
-                    if channels.is_empty() {
-                        return Err(EngineError::State(
-                            "No channel found. Create a new one first".into(),
-                        ));
-                    }
-                    status = format!("{} channel(s) found. Choose one", channels.len());
-                }
-                a if a.starts_with("choose-channel-") => {
-                    let index: usize = a
-                        .trim_start_matches("choose-channel-")
-                        .parse()
-                        .map_err(|_| EngineError::State("Could not choose that channel".into()))?;
-                    let existing = engine.choose_channel_at(index)?;
-                    logo_pending_existing = Some(existing);
-                    window.set_show_logo_prompt(true);
-                }
-                "logo-yes" | "logo-no" => {
-                    if action.as_str() == "logo-yes" {
-                        if let Err(e) = engine.apply_channel_logo() {
-                            status = format!("Logo could not be set: {e}");
-                        }
-                    }
-                    window.set_show_logo_prompt(false);
-                    if logo_pending_existing.take() == Some(true) {
-                        let _ = engine.restore_session();
-                    }
-                    window.set_page(page_for_state(&engine.state).into());
-                }
-                a if a.starts_with("device-select-") => {
-                    let index: usize = a
-                        .trim_start_matches("device-select-")
-                        .parse()
-                        .map_err(|_| EngineError::State("Could not choose that device".into()))?;
-                    engine.select_device_at(index)?;
-                    window.set_page("device".into());
-                }
-                "device-reset-identity" => {
-                    engine.reset_device_identity(now_unix())?;
-                    status = "This device has a new identity".into();
-                }
-                a if a.starts_with("device-limit-") => {
-                    engine.cycle_selected_device_limit(
-                        a.trim_start_matches("device-limit-"),
-                        now_unix(),
-                    )?;
-                    status = "Device limit set".into();
-                }
-                a if a.starts_with("device-") => {
-                    engine.device_control(a.trim_start_matches("device-"))?;
-                    status = "Device control set".into();
-                }
-                "heat-prev" => engine.activity_month_offset = (engine.activity_month_offset - 1).max(-1200),
-                "heat-next" => engine.activity_month_offset = (engine.activity_month_offset + 1).min(0),
-                "heat-filter-0" => engine.activity_filter = ActivityFilter::All,
-                "heat-filter-1" => engine.activity_filter = ActivityFilter::Uploads,
-                "heat-filter-2" => engine.activity_filter = ActivityFilter::Downloads,
-                a if a.starts_with("heat-day-") => {
-                    engine.activity_selected_day = a.trim_start_matches("heat-day-").parse().ok();
-                }
-                "lock" => {
-                    engine.lock();
-                    window.set_page("lock".into());
-                }
-                "pause-queue" => engine.pause_queue(),
-                "resume-queue" => {
-                    engine.resume_queue();
-                    if engine.queue.metered_pause {
-                        status =
-                            "Metered connection: uploads stay paused until it ends".into();
-                    }
-                }
-                "remove-drive-ask" => window.set_show_remove_warning(true),
-                "theme-dark" => engine.settings.dark = true,
-                "theme-light" => engine.settings.dark = false,
-                "autostart-on" => {
-                    engine.settings.autostart = true;
-                    set_autostart(true);
-                }
-                "autostart-off" => {
-                    engine.settings.autostart = false;
-                    set_autostart(false);
-                }
-                a if a.starts_with("trash-restore-") => {
-                    let index: usize = a
-                        .trim_start_matches("trash-restore-")
-                        .parse()
-                        .map_err(|_| EngineError::State("Could not choose that trash item".into()))?;
-                    let rows = engine.trash_rows(now_unix());
-                    let (file_id, _, _) = rows
-                        .get(index)
-                        .ok_or_else(|| EngineError::State("That file is not in the trash".into()))?;
-                    engine.restore_file(*file_id, now_unix())?;
-                    status = "File restored".into();
-                }
-                "trash-purge" => {
-                    if !purge_armed {
-                        purge_armed = true;
-                        status =
-                            "Press again to confirm. Files older than 30 days will be deleted forever, and only the channel owner can do this."
-                                .into();
-                    } else {
-                        purge_armed = false;
-                        let count = engine.purge_trash(now_unix(), true)?;
-                        status = format!("{count} file(s) deleted forever");
-                    }
-                }
-                a if a.starts_with("version-restore-") => {
-                    let index: usize = a
-                        .trim_start_matches("version-restore-")
-                        .parse()
-                        .map_err(|_| EngineError::State("Could not choose that version".into()))?;
-                    let rows = engine.version_rows();
-                    let (file_id, revision, _) = rows
-                        .get(index)
-                        .ok_or_else(|| EngineError::State("That version does not exist".into()))?;
-                    engine.restore_version(*file_id, *revision, now_unix())?;
-                    status = "Previous version restored".into();
-                }
-                "cycle-lock-timeout" => {
-                    engine.settings.lock_timeout_min = match engine.settings.lock_timeout_min {
-                        0 => 5,
-                        5 => 15,
-                        15 => 30,
-                        30 => 60,
-                        _ => 0,
-                    };
-                }
-                "cycle-upload-speed" => {
-                    engine.settings.upload_limit_kib_per_sec =
-                        match engine.settings.upload_limit_kib_per_sec {
-                        None => Some(256),
-                        Some(256) => Some(512),
-                        Some(512) => Some(1024),
-                        Some(1024) => Some(2048),
-                        _ => None,
-                    };
-                }
-                "clear-cache" => {
-                    let freed = engine.clear_cache()?;
-                    status = format!("Cache cleared: {}", format_bytes(freed));
-                }
-                "sync-on" => engine.settings.sync_enabled = true,
-                "sync-off" => engine.settings.sync_enabled = false,
-                "repair-journal-gap" => {
-                    engine.accept_journal_gap_and_repair(now_unix())?;
-                    status = "The list is repaired and writing will work again".into();
-                }
-                "add-code" => {
-                    let code = engine.add_recovery_code()?;
-                    status = format!("New code: {code}");
-                }
-                "download-codes" => {
-                    let codes = engine.pending_codes().to_vec();
-                    if codes.is_empty() {
-                        return Err(EngineError::State(
-                            "Codes cannot be shown again; they are shown only once during setup".into(),
-                        ));
-                    }
-                    let path = save_recovery_codes(&codes)?;
-                    status = format!(
-                        "Saved: {} — print or copy it to paper, then delete the file. Downloads may sync to cloud storage. Anyone with this file can open the drive.",
-                        path.display()
-                    );
-                }
-                "copy-problem-report" => {
-                    let (path, copied) = td_app::diag::save_report(
-                        &dir2,
-                        env!("CARGO_PKG_VERSION"),
-                        std::env::consts::OS,
-                    )?;
-                    status = if copied {
-                        "Problem report copied. Paste it where you report the bug.".into()
-                    } else {
-                        format!("Problem report saved: {}", path.display())
-                    };
-                }
-                "view-log" => {
-                    let path = dir2.join("activity.log");
-                    let text = engine
-                        .log
-                        .iter()
-                        .map(|e| e.to_json_line())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    std::fs::write(&path, text)?;
-                    open_external(&path);
-                }
-                "log-out" | "switch-account" => {
-                    let result = engine.log_out();
-                    window.set_page("setup-login".into());
-                    result?;
-                }
-                _ => {}
-            }
-            Ok(())
-        })();
-        match &result {
-            Ok(()) => td_app::diag::log_event(&dir2, now_unix(), "action-ok", action.as_str()),
-            Err(e) => {
-                td_app::diag::log_event(
-                    &dir2,
-                    now_unix(),
-                    "action-error",
-                    &format!("{}: {e}", action.as_str()),
-                );
-                status = e.to_string();
-            }
+        // Everything else can wait on the service, the
+        // network or the disk, so it runs on the gated
+        // worker instead of freezing the window.
+        if submit_running_action.swap(true, Ordering::SeqCst) {
+            window.set_status_text("Still working...".into());
+            return;
         }
-        let locked_now = was_unlocked
-            && !engine.is_unlocked()
-            && matches!(engine.state, td_app::engine::SetupState::Locked);
-        if locked_now {
-            window.set_page("lock".into());
-        }
-        let cleanup_now = action.as_str() == "lock"
-            || locked_now
-            || (was_unlocked && !engine.is_unlocked());
-        let _ = engine.save_local_state(&dir2);
-        refresh(&window, &engine, &status);
-        drop(engine);
-        if cleanup_now {
-            let staged = mount_backend_action
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear_staged();
-            if let Some(message) = cleanup_failure(&dir2, staged, clear_plaintext(&dir2)) {
-                let mut engine = lock_engine(eng.as_ref());
-                engine.last_error = Some(message);
-                refresh(&window, &engine, &status);
-            }
-        }
-        if matches!(action.as_str(), "resume-queue" | "sync-on") {
-            spawn_upload_worker(&eng, &dir2, window.as_weak(), &worker);
-        }
+        let busy_label = match action.as_str() {
+            "lock" => "Locking...",
+            "log-out" | "switch-account" => "Signing out...",
+            "add-code" => "Adding a recovery code...",
+            "clear-cache" => "Clearing the cache...",
+            a if a.starts_with("drive-letter-") => "Moving the drive...",
+            _ => "Working...",
+        };
+        let action_owned = action.to_string();
+        let eng2 = eng.clone();
+        let dir3 = dir2.clone();
+        let mount_backend2 = mount_backend_action.clone();
+        let folder_mount2 = folder_mount_action.clone();
+        let state2 = action_state.clone();
+        spawn_gated(
+            window.as_weak(),
+            eng.clone(),
+            dir2.clone(),
+            submit_running_action.clone(),
+            lock_requested_action.clone(),
+            mount_backend_action.clone(),
+            worker.clone(),
+            busy_label,
+            move || {
+                let mut state = state2.lock().unwrap_or_else(|e| e.into_inner());
+                let (purge_armed, logo_pending_existing) = &mut *state;
+                run_action(
+                    &eng2,
+                    &dir3,
+                    &mount_backend2,
+                    &folder_mount2,
+                    &action_owned,
+                    purge_armed,
+                    logo_pending_existing,
+                )
+            },
+        );
     });
 
     let weak = window.as_weak();
@@ -2694,10 +3174,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         // passphrase unlock/create, which scan the channel)
         // runs on a worker so the window paints its busy
         // status instead of freezing for the network round
-        // trip. Other submits keep the synchronous path below;
-        // while a setup submit runs they are guarded off, as
-        // are actions, so nothing queues on the engine lock
-        // and then acts on the new state with stale input.
+        // trip. Other submits run on the same gated worker
+        // below; while any submit runs the rest are guarded
+        // off, as are actions, so nothing queues on the
+        // engine lock and then acts on the new state with
+        // stale input.
         if kind.as_str() == "setup" {
             let (busy_label, was_password_step, submitted_state) = {
                 let Some(engine) = try_lock_engine(eng.as_ref()) else {
@@ -2705,9 +3186,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                     return;
                 };
                 let label = match &engine.state {
-                    SetupState::NeedsLogin
-                    | SetupState::NeedsCode
-                    | SetupState::NeedsPassword => "Signing in...",
+                    SetupState::NeedsLogin | SetupState::NeedsCode | SetupState::NeedsPassword => {
+                        "Signing in..."
+                    }
                     SetupState::NeedsPassphrase { existing: true } => "Unlocking...",
                     SetupState::NeedsPassphrase { existing: false } => "Creating your drive...",
                     _ => "",
@@ -2747,28 +3228,28 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                                 ))
                             } else {
                                 match submitted_state.clone() {
-                                SetupState::NeedsLogin => {
-                                    if value.trim().is_empty() {
-                                        Err(EngineError::State(
-                                            "A phone number is required".into(),
-                                        ))
-                                    } else {
-                                        engine.login_phone(value.as_str()).map(|_| ())
+                                    SetupState::NeedsLogin => {
+                                        if value.trim().is_empty() {
+                                            Err(EngineError::State(
+                                                "A phone number is required".into(),
+                                            ))
+                                        } else {
+                                            engine.login_phone(value.as_str()).map(|_| ())
+                                        }
                                     }
-                                }
-                                SetupState::NeedsCode => {
-                                    engine.login_code(value.as_str()).map(|_| ())
-                                }
-                                SetupState::NeedsPassword => {
-                                    engine.login_password(value.as_str()).map(|_| ())
-                                }
-                                SetupState::NeedsPassphrase { existing: true } => {
-                                    engine.unlock(value.as_str())
-                                }
-                                SetupState::NeedsPassphrase { existing: false } => {
-                                    engine.set_passphrase(value.as_str()).map(|_| ())
-                                }
-                                _ => Ok(()),
+                                    SetupState::NeedsCode => {
+                                        engine.login_code(value.as_str()).map(|_| ())
+                                    }
+                                    SetupState::NeedsPassword => {
+                                        engine.login_password(value.as_str()).map(|_| ())
+                                    }
+                                    SetupState::NeedsPassphrase { existing: true } => {
+                                        engine.unlock(value.as_str())
+                                    }
+                                    SetupState::NeedsPassphrase { existing: false } => {
+                                        engine.set_passphrase(value.as_str()).map(|_| ())
+                                    }
+                                    _ => Ok(()),
                                 }
                             };
                         if let Err(e) = &result {
@@ -2819,9 +3300,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                                 window.set_change_new_input("".into());
                                 window.set_admin_input("".into());
                                 window.set_page(page_for_state(&engine.state).into());
-                            } else if was_password_step
-                                && engine.state == SetupState::NeedsLogin
-                            {
+                            } else if was_password_step && engine.state == SetupState::NeedsLogin {
                                 // The 2FA state changed and login
                                 // restarted at the phone step: the
                                 // typed password must not stay in
@@ -2851,10 +3330,6 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 return;
             }
         }
-        if submit_running_submit.load(Ordering::SeqCst) {
-            window.set_status_text("Still working...".into());
-            return;
-        }
         if submit_requires_unlock(kind.as_str()) {
             let engine = lock_engine(eng.as_ref());
             if !engine.is_unlocked() {
@@ -2863,149 +3338,36 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 return;
             }
         }
-        if kind.as_str() == "drive-letter" {
-            let status = apply_letter_change(&eng, value.as_str());
-            drop(value);
-            let mut engine = lock_engine(eng.as_ref());
-            let _ = engine.save_local_state(&dir2);
-            refresh(&window, &engine, &status);
+        // Non-setup submits wait on the network or disk
+        // too (unlock scans the channel, passphrase and
+        // admin changes post records), so they run on the
+        // same gated worker as the setup submit.
+        if submit_running_submit.swap(true, Ordering::SeqCst) {
+            window.set_status_text("Still working...".into());
             return;
         }
-        let mut engine = lock_engine(eng.as_ref());
-        let mut status = String::new();
-        let result: std::result::Result<(), EngineError> = (|| {
-            match kind.as_str() {
-                "setup" => match engine.state.clone() {
-                    SetupState::NeedsLogin => {
-                        if value.trim().is_empty() {
-                            return Err(EngineError::State(
-                                "A phone number is required".into(),
-                            ));
-                        }
-                        engine.login_phone(value.as_str())?;
-                    }
-                    SetupState::NeedsCode => {
-                        engine.login_code(value.as_str())?;
-                    }
-                    SetupState::NeedsPassword => {
-                        engine.login_password(value.as_str())?;
-                    }
-                    SetupState::NeedsPassphrase { existing: true } => {
-                        engine.unlock(value.as_str())?;
-                    }
-                    SetupState::NeedsPassphrase { existing: false } => {
-                        engine.set_passphrase(value.as_str())?;
-                    }
-                    _ => {}
-                },
-                "confirm-codes" => engine.confirm_codes_written(value.as_str())?,
-                "add-admin-post" => {
-                    engine.add_admin(value.as_str(), AdminPreset::PostOnly)?;
-                    status = "Post-only admin added".into();
-                }
-                "add-admin-full" => {
-                    engine.add_admin(value.as_str(), AdminPreset::Full)?;
-                    status = "Full admin added".into();
-                }
-                "report-problem" => {
-                    if value.trim().is_empty() {
-                        return Err(EngineError::State("First write what went wrong".into()));
-                    }
-                    let (path, copied, url) = td_app::diag::save_report_with_description(
-                        &dir2,
-                        env!("CARGO_PKG_VERSION"),
-                        std::env::consts::OS,
-                        value.as_str(),
-                    )?;
-                    let opened = open_external(&PathBuf::from(url));
-                    status = match (opened, copied) {
-                        (true, true) => {
-                            "Report page opened. The full report is also copied.".into()
-                        }
-                        (true, false) => {
-                            format!("Report page opened. Full report saved: {}", path.display())
-                        }
-                        (false, true) => "Could not open the browser. The report is copied, paste it to the developer.".into(),
-                        (false, false) => {
-                            format!("Could not open the browser. Report saved: {}", path.display())
-                        }
-                    };
-                }
-                "sync-folder" => {
-                    if !engine.is_unlocked() {
-                        return Err(EngineError::State("Unlock first".into()));
-                    }
-                    let folder = value.trim().to_string();
-                    if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
-                        return Err(EngineError::State(
-                            "That folder was not found. Enter the correct path".into(),
-                        ));
-                    }
-                    engine.settings.sync_folder = Some(folder);
-                    engine.settings.sync_enabled = true;
-                    status = "Auto sync folder set".into();
-                }
-                "unlock" => engine.unlock(value.as_str())?,
-                "repair-anchor" => {
-                    engine.repair_known_head_anchor(value.as_str())?;
-                    status = "Safety record repaired and unlocked".into();
-                }
-                "unlock-recovery" => {
-                    engine.unlock_with_recovery_code(value.as_str())?;
-                    status = "Unlocked with a recovery code. Set a new passphrase below.".into();
-                }
-                "reset-passphrase" => {
-                    engine.reset_passphrase_after_recovery(value.as_str())?;
-                    status = "New passphrase set".into();
-                }
-                "change-passphrase" => {
-                    let (old, new) = value
-                        .split_once('\n')
-                        .ok_or_else(|| EngineError::State("Enter both passphrases".into()))?;
-                    engine.change_passphrase(old, new)?;
-                    status = "Passphrase changed".into();
-                }
-                _ => {}
-            }
-            Ok(())
-        })();
-        drop(value);
-        match result {
-            Ok(()) => {
-                window.set_lock_input("".into());
-                window.set_setup_input("".into());
-                window.set_codes_input("".into());
-                window.set_reset_input("".into());
-                window.set_change_old_input("".into());
-                window.set_change_new_input("".into());
-                window.set_admin_input("".into());
-                if kind.as_str() == "report-problem" {
-                    window.set_report_input("".into());
-                }
-                if !matches!(
-                    kind.as_str(),
-                    "sync-folder" | "drive-letter" | "report-problem" | "change-passphrase" | "add-admin-post" | "add-admin-full"
-                ) {
-                    window.set_page(page_for_state(&engine.state).into());
-                }
-            }
-            Err(e) => {
-                td_app::diag::log_event(
-                    &dir2,
-                    now_unix(),
-                    "submit-error",
-                    &format!("{}: {e}", kind.as_str()),
-                );
-                status = e.to_string();
-            }
-        }
-        let _ = engine.save_local_state(&dir2);
-        refresh(&window, &engine, &status);
-        let unlocked = engine.is_unlocked();
-        drop(engine);
-        if unlocked {
-            spawn_upload_worker(&eng, &dir2, window.as_weak(), &worker);
-        }
+        let busy_label = match kind.as_str() {
+            "unlock" | "unlock-recovery" | "repair-anchor" => "Unlocking...",
+            "change-passphrase" | "reset-passphrase" => "Changing the passphrase...",
+            "add-admin-post" | "add-admin-full" => "Adding the admin...",
+            "report-problem" => "Sending the report...",
+            "drive-letter" => "Moving the drive...",
+            _ => "Working...",
+        };
+        let kind_owned = kind.to_string();
+        let eng2 = eng.clone();
+        let dir3 = dir2.clone();
+        spawn_gated(
+            window.as_weak(),
+            eng.clone(),
+            dir2.clone(),
+            submit_running_submit.clone(),
+            lock_requested_submit.clone(),
+            mount_backend_submit.clone(),
+            worker.clone(),
+            busy_label,
+            move || run_submit(&eng2, &dir3, &kind_owned, value.as_str()),
+        );
     });
 
     let tray = TrayIcon::new()?;
@@ -3025,6 +3387,8 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
         let folder_mount = folder_mount.clone();
         let startup_done = startup_done.clone();
         let submit_running = submit_running.clone();
+        let lock_requested = lock_requested.clone();
+        let worker = worker_running.clone();
         tray.on_toggle_drive(move || {
             // Guard before any engine lock: the startup/submit
             // worker holds it across network work.
@@ -3053,11 +3417,42 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                 return;
             }
             let present = !lock_engine(eng.as_ref()).settings.drive_enabled;
-            let status = apply_drive_present(&eng, present, &mount_backend, &folder_mount);
-            let mut engine = lock_engine(eng.as_ref());
-            let _ = engine.save_local_state(&dir2);
+            // Service stop/start waits up to 30 seconds;
+            // that belongs on the gated worker, not the
+            // UI thread the tray menu runs on.
+            if submit_running.swap(true, Ordering::SeqCst) {
+                if let Some(window) = weak.upgrade() {
+                    window.set_status_text("Still working...".into());
+                    let _ = window.show();
+                }
+                return;
+            }
+            let eng2 = eng.clone();
+            let dir3 = dir2.clone();
+            let mount_backend2 = mount_backend.clone();
+            let folder_mount2 = folder_mount.clone();
+            spawn_gated(
+                weak.clone(),
+                eng.clone(),
+                dir2.clone(),
+                submit_running.clone(),
+                lock_requested.clone(),
+                mount_backend.clone(),
+                worker.clone(),
+                "Working...",
+                move || {
+                    let status =
+                        apply_drive_present(&eng2, present, &mount_backend2, &folder_mount2);
+                    let mut engine = lock_engine(eng2.as_ref());
+                    let _ = engine.save_local_state(&dir3);
+                    GatedOutcome {
+                        status,
+                        ..Default::default()
+                    }
+                },
+            );
             if let Some(window) = weak.upgrade() {
-                refresh(&window, &engine, &status);
+                let _ = window.show();
             }
         });
     }
@@ -3414,11 +3809,12 @@ fn open_external(path: &PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        action_requires_unlock, cleanup_failure, clear_channel_sync_error, clear_plaintext,
-        compose_status, flush_force_gate, last_sync_text, lock_recover, note_channel_sync_error,
-        resolve_api_config, save_recovery_codes_to, setup_submit_stale, startup_final_status,
-        submit_requires_unlock, tray_settings_page, AppTransport, ChannelTransport, Engine,
-        SetupState, SyncRunningPanicGuard, UploadWorkerGate,
+        action_requires_unlock, autostart_entry_matches, cleanup_failure, clear_channel_sync_error,
+        clear_plaintext, compose_status, flush_force_gate, last_sync_text, lock_recover,
+        note_channel_sync_error, resolve_api_config, save_recovery_codes_to, setup_submit_stale,
+        startup_final_status, submit_requires_unlock, sync_input_should_update, tray_settings_page,
+        write_user_sid_path, AppTransport, ChannelTransport, Engine, SetupState,
+        SyncRunningPanicGuard, UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
 
@@ -3441,6 +3837,51 @@ mod tests {
         note_channel_sync_error(&mut engine, &"again");
         clear_channel_sync_error(&mut engine);
         assert_eq!(engine.last_error, None);
+    }
+
+    #[test]
+    fn refresh_never_overwrites_sync_path_being_typed() {
+        // Input still shows the saved folder: refresh may
+        // rewrite it (including when the folder changed).
+        assert!(sync_input_should_update("C:\\Old", "C:\\Old", "C:\\New"));
+        assert!(sync_input_should_update("", "No folder chosen", "C:\\New"));
+        assert!(sync_input_should_update("C:\\New", "C:\\Old", "C:\\New"));
+        // The user is typing a different path: a timer or
+        // worker refresh must leave it alone.
+        assert!(!sync_input_should_update("D:\\Typed", "C:\\Old", "C:\\Old"));
+        assert!(!sync_input_should_update(
+            "D:\\Typed",
+            "No folder chosen",
+            "C:\\Old"
+        ));
+    }
+
+    #[test]
+    fn autostart_entry_must_match_this_exe_exactly() {
+        let exe = r"C:\Program Files\Tele Stash\TeleStash.exe";
+        let good = "    TeleStash    REG_SZ    \"C:\\Program Files\\Tele Stash\\TeleStash.exe\" --autostart";
+        assert!(autostart_entry_matches(good, exe));
+        // A stale entry from an old install folder is not
+        // this exe's entry, however similar it looks.
+        let stale = "    TeleStash    REG_SZ    \"C:\\Old\\TeleStash.exe\" --autostart";
+        assert!(!autostart_entry_matches(stale, exe));
+        let no_flag = "    TeleStash    REG_SZ    \"C:\\Program Files\\Tele Stash\\TeleStash.exe\"";
+        assert!(!autostart_entry_matches(no_flag, exe));
+    }
+
+    #[test]
+    fn write_user_sid_path_survives_spaces_and_quotes() {
+        assert_eq!(
+            write_user_sid_path(r"--write-user-sid=C:\Users\John Doe\Temp\owner-sid.txt"),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\John Doe\Temp\owner-sid.txt"
+            ))
+        );
+        assert_eq!(
+            write_user_sid_path("--write-user-sid=\"C:\\Users\\John Doe\\owner-sid.txt\""),
+            Some(std::path::PathBuf::from(r"C:\Users\John Doe\owner-sid.txt"))
+        );
+        assert_eq!(write_user_sid_path("--autostart"), None);
     }
 
     #[test]

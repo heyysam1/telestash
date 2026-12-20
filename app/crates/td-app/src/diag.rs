@@ -196,6 +196,8 @@ pub fn sanitize(detail: &str) -> String {
     // "password: hunter2", "passphrase river lantern ...",
     let mut secret_words_left = 0usize;
     let mut path_words_left = 0usize;
+    let mut name_words_left = 0usize;
+    let mut name_leading = false;
     let mut i = 0;
     while i < words.len() {
         let digit_word = |w: &str| {
@@ -226,10 +228,16 @@ pub fn sanitize(detail: &str) -> String {
             .to_string();
         if secret_words_left > 0
             && i + 1 == words.len()
-            && secret_words_left < usize::MAX / 2
+            && (secret_words_left < usize::MAX / 2
+                || (secret_words_left == usize::MAX / 2
+                    && matches!(label.as_str(), "empty" | "missing" | "broken" | "stuck")))
             && matches!(
                 label.as_str(),
-                "failed"
+                "empty"
+                    | "missing"
+                    | "broken"
+                    | "stuck"
+                    | "failed"
                     | "failure"
                     | "error"
                     | "froze"
@@ -295,6 +303,366 @@ pub fn sanitize(detail: &str) -> String {
             continue;
         }
         path_words_left = 0;
+        // Lowercase names carry no capital to spot: "upload dhaka
+        // plans failed", "open my documents failed". After an action
+        // verb, following non-ordinary words are treated as a name
+        // until an ordinary/status word ends it.
+        const NAME_STOP: &[&str] = &[
+            "failed",
+            "failure",
+            "error",
+            "froze",
+            "frozen",
+            "now",
+            "then",
+            "again",
+            "opened",
+            "closed",
+            "completed",
+            "complete",
+            "success",
+            "successful",
+            "successfully",
+            "done",
+            "ok",
+            "ready",
+            "missing",
+            "empty",
+            "broken",
+            "stuck",
+            "slow",
+            "twice",
+            "once",
+            "first",
+            "last",
+            "file",
+            "files",
+            "folder",
+            "folders",
+            "channel",
+            "account",
+            "user",
+            "device",
+            "name",
+            "title",
+            "caption",
+            "windows",
+            "linux",
+            "macos",
+            "telegram",
+            "tele",
+            "stash",
+            "telestash",
+            "drive",
+            "app",
+            "version",
+            "report",
+            "problem",
+            "issue",
+            "warning",
+            "upload",
+            "download",
+            "open",
+            "sync",
+            "lock",
+            "unlock",
+            "login",
+            "setup",
+            "what",
+            "os",
+            "ui",
+            "id",
+            "pc",
+            "ram",
+            "cpu",
+            "url",
+            "api",
+            "ip",
+            "settings",
+            "page",
+            "screen",
+            "window",
+            "tab",
+            "button",
+            "menu",
+            "dialog",
+            "home",
+            "trash",
+            "of",
+            "to",
+            "for",
+            "from",
+            "at",
+            "in",
+            "on",
+            "with",
+            "and",
+            "or",
+            "but",
+            "is",
+            "was",
+            "are",
+            "were",
+            "be",
+            "been",
+            "into",
+            "onto",
+            "over",
+            "under",
+            "after",
+            "before",
+            "during",
+            "when",
+            "while",
+            "here",
+            "there",
+            "new",
+            "old",
+            "big",
+            "small",
+            "large",
+            "free",
+            "private",
+            "public",
+            "shared",
+            "local",
+            "remote",
+            "online",
+            "offline",
+            "the",
+            "a",
+            "an",
+            "this",
+            "that",
+            "it",
+            "its",
+            "can't",
+            "won't",
+            "don't",
+            "isn't",
+            "doesn't",
+            "didn't",
+            "couldn't",
+            "shouldn't",
+            "close",
+            "closes",
+            "closing",
+            "shut",
+            "stop",
+            "stops",
+            "start",
+            "starts",
+            "work",
+            "works",
+            "working",
+            "speed",
+            "size",
+            "count",
+            "total",
+            "full",
+            "fast",
+        ];
+        if name_words_left > 0 {
+            if matches!(label.as_str(), "the" | "a" | "an" | "this" | "that") {
+                result.push(word.to_string());
+                i += 1;
+                continue;
+            }
+            if NAME_STOP.contains(&label.as_str()) {
+                // A non-terminal ordinary word inside a name
+                // ("dhaka empty plans", "his empty dhaka")
+                // must not end name mode while more name
+                // follows before a terminal status word.
+                let terminal = matches!(
+                    label.as_str(),
+                    "failed"
+                        | "failure"
+                        | "error"
+                        | "froze"
+                        | "frozen"
+                        | "now"
+                        | "then"
+                        | "again"
+                        | "opened"
+                        | "closed"
+                        | "completed"
+                        | "complete"
+                        | "success"
+                        | "successful"
+                        | "successfully"
+                        | "done"
+                        | "ok"
+                        | "ready"
+                        | "twice"
+                        | "once"
+                );
+                if !terminal {
+                    let mut scan = i + 1;
+                    while let Some(w) = words.get(scan).map(|w| {
+                        w.trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_lowercase()
+                    }) {
+                        if matches!(
+                            w.as_str(),
+                            "failed"
+                                | "failure"
+                                | "error"
+                                | "froze"
+                                | "frozen"
+                                | "now"
+                                | "then"
+                                | "again"
+                                | "opened"
+                                | "closed"
+                                | "completed"
+                                | "complete"
+                                | "success"
+                                | "successful"
+                                | "successfully"
+                                | "done"
+                                | "ok"
+                                | "ready"
+                                | "twice"
+                                | "once"
+                        ) {
+                            break;
+                        }
+                        if NAME_STOP.contains(&w.as_str())
+                            || matches!(
+                                w.as_str(),
+                                "my" | "your" | "our" | "their" | "his" | "her" | "its"
+                            )
+                        {
+                            scan += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let more_name = words
+                        .get(scan)
+                        .map(|w| {
+                            w.trim_matches(|c: char| !c.is_alphanumeric())
+                                .to_lowercase()
+                        })
+                        .is_some_and(|n| !n.is_empty() && !NAME_STOP.contains(&n.as_str()));
+                    if more_name {
+                        result.push(word.to_string());
+                        i += 1;
+                        continue;
+                    }
+                }
+                if name_leading
+                    && !matches!(
+                        label.as_str(),
+                        "failed"
+                            | "failure"
+                            | "error"
+                            | "froze"
+                            | "frozen"
+                            | "now"
+                            | "then"
+                            | "again"
+                            | "opened"
+                            | "closed"
+                            | "completed"
+                            | "complete"
+                            | "success"
+                            | "successful"
+                            | "successfully"
+                            | "done"
+                            | "ok"
+                            | "ready"
+                            | "twice"
+                            | "once"
+                    )
+                {
+                    // Ordinary words before the name ("upload
+                    // the empty dhaka") stay readable; the
+                    // name behind them is still redacted.
+                    result.push(word.to_string());
+                    i += 1;
+                    continue;
+                }
+                name_words_left = 0;
+                name_leading = false;
+            } else {
+                result.push("[redacted]".into());
+                name_words_left -= 1;
+                if !matches!(label.as_str(), "my" | "your" | "our" | "their") {
+                    name_leading = false;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if matches!(
+            label.as_str(),
+            "upload"
+                | "download"
+                | "open"
+                | "delete"
+                | "rename"
+                | "move"
+                | "copy"
+                | "restore"
+                | "save"
+                | "load"
+                | "sync"
+                | "trash"
+                | "purge"
+        ) {
+            let plain_label = |w: &str| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            };
+            // Scan a run of ordinary words after the verb
+            // ("upload the empty slow dhaka"): they stay
+            // readable, but must not shield a name behind
+            // them. A terminal status word ends the scan.
+            let mut scan = i + 1;
+            while let Some(w) = words.get(scan).map(|w| plain_label(w)) {
+                if matches!(
+                    w.as_str(),
+                    "failed"
+                        | "failure"
+                        | "error"
+                        | "froze"
+                        | "frozen"
+                        | "now"
+                        | "then"
+                        | "again"
+                        | "opened"
+                        | "closed"
+                        | "completed"
+                        | "complete"
+                        | "success"
+                        | "successful"
+                        | "successfully"
+                        | "done"
+                        | "ok"
+                        | "ready"
+                        | "twice"
+                        | "once"
+                ) {
+                    break;
+                }
+                if NAME_STOP.contains(&w.as_str())
+                    || matches!(w.as_str(), "my" | "your" | "our" | "their")
+                {
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+            let name_follows = words
+                .get(scan)
+                .map(|w| plain_label(w))
+                .is_some_and(|n| !n.is_empty() && !NAME_STOP.contains(&n.as_str()));
+            if name_follows {
+                name_words_left = 512;
+                name_leading = true;
+            }
+        }
         let labelled = word.ends_with([':', '=', '|', ';', '#', '~', '+', '>', '<', '-'])
             || word.ends_with("->")
             || words.get(i + 1).is_some_and(|next| {
@@ -453,6 +821,16 @@ pub fn sanitize(detail: &str) -> String {
                         | "sessions"
                         | "2fa"
                         | "totp"
+                        | "seed"
+                        | "wifi"
+                        | "cvv"
+                        | "cvc"
+                        | "iban"
+                        | "ssn"
+                        | "passport"
+                        | "verification"
+                        | "license"
+                        | "licence"
                 ) || {
                     // Concatenated label: apihash, apitoken,
                     // otpcode, pincode, bottoken, ssidvalue
@@ -798,6 +1176,115 @@ pub fn sanitize(detail: &str) -> String {
                 continue;
             }
         }
+        let contextual_name = {
+            // "dhaka folder froze", "photo file missing",
+            // "logged in as sami": a lowercase name next to a
+            // noun label / sign-in context, with no capital.
+            let plain_label = |w: &str| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            };
+            let ordinary = label.is_empty()
+                || matches!(
+                    label.as_str(),
+                    "the"
+                        | "a"
+                        | "an"
+                        | "this"
+                        | "that"
+                        | "it"
+                        | "its"
+                        | "my"
+                        | "your"
+                        | "our"
+                        | "their"
+                        | "error"
+                        | "failed"
+                        | "failure"
+                        | "file"
+                        | "files"
+                        | "folder"
+                        | "folders"
+                        | "channel"
+                        | "account"
+                        | "user"
+                        | "device"
+                        | "name"
+                        | "title"
+                        | "caption"
+                        | "windows"
+                        | "linux"
+                        | "macos"
+                        | "telegram"
+                        | "tele"
+                        | "stash"
+                        | "telestash"
+                        | "drive"
+                        | "app"
+                        | "version"
+                        | "report"
+                        | "problem"
+                        | "upload"
+                        | "download"
+                        | "open"
+                        | "sync"
+                        | "lock"
+                        | "unlock"
+                        | "login"
+                        | "setup"
+                        | "what"
+                        | "os"
+                        | "ui"
+                        | "id"
+                        | "pc"
+                        | "ram"
+                        | "cpu"
+                        | "url"
+                        | "api"
+                        | "ip"
+                        | "new"
+                        | "old"
+                        | "private"
+                        | "public"
+                        | "shared"
+                        | "local"
+                        | "remote"
+                        | "settings"
+                        | "home"
+                );
+            !ordinary
+                && (words.get(i + 1).is_some_and(|next| {
+                    matches!(
+                        plain_label(next).as_str(),
+                        "folder"
+                            | "file"
+                            | "channel"
+                            | "account"
+                            | "user"
+                            | "device"
+                            | "title"
+                            | "caption"
+                            | "name"
+                            | "group"
+                            | "chat"
+                            | "album"
+                            | "place"
+                            | "city"
+                            | "location"
+                            | "path"
+                            | "directory"
+                            | "dir"
+                    )
+                }) || (i >= 1
+                    && plain_label(words[i - 1]) == "as"
+                    && (1..=3).any(|back| {
+                        i >= back
+                            && matches!(
+                                plain_label(words[i - back]).as_str(),
+                                "logged" | "signed" | "logging" | "signing"
+                            )
+                    })))
+        };
         let digits = word.chars().filter(|c| is_digit(*c)).count();
         let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
         let has_extension = trimmed.rsplit_once('.').is_some_and(|(name, ext)| {
@@ -817,11 +1304,17 @@ pub fn sanitize(detail: &str) -> String {
                         .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
                     && ext.chars().any(|c| c.is_ascii_alphabetic())
             });
-        let token_like = trimmed.len() >= 16
+        let token_like = trimmed.len() >= 12
             && trimmed.chars().all(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '=' | '.')
             })
-            && (trimmed.chars().any(|c| c.is_ascii_digit()) || trimmed.len() >= 20);
+            && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+            && (trimmed.len() >= 20
+                || (trimmed.len() >= 16 && trimmed.chars().any(|c| c.is_ascii_digit()))
+                || trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 2
+                || (trimmed.len() >= 12
+                    && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+                    && trimmed.chars().any(|c| c.is_ascii_digit())));
         if word.contains('/')
             || word.contains('\\')
             || word.contains('@')
@@ -961,7 +1454,10 @@ pub fn sanitize(detail: &str) -> String {
                 secret_words_left = usize::MAX / 2;
             }
             result.push("[redacted]".into());
-        } else if redact_label || proper_name_word(word, i.checked_sub(1).map(|j| words[j])) {
+        } else if redact_label
+            || proper_name_word(word, i.checked_sub(1).map(|j| words[j]))
+            || contextual_name
+        {
             if redact_label {
                 if let Some(prev) = result.last_mut() {
                     let plain = prev
@@ -1677,6 +2173,58 @@ mod tests {
             save_report_with_description(&dir, "0.1.0", "test-os", "Dhaka folder froze").unwrap();
         assert!(!url.contains("Dhaka"), "{url}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_lowercase_names_and_secret_values() {
+        for (text, leaked) in [
+            ("upload dhaka failed", "dhaka"),
+            ("upload photo plans failed", "plans"),
+            ("open my documents failed", "documents"),
+            ("dhaka folder froze", "dhaka"),
+            ("photo file missing", "photo"),
+            ("logged in as sami failed", "sami"),
+            ("signed in as sami failed", "sami"),
+            ("seed river lantern failed", "river"),
+            ("wifi hunter2 failed", "hunter2"),
+            ("cvv 123 failed", "123"),
+            ("passport hunter2 failed", "hunter2"),
+            ("verification hunter2 failed", "hunter2"),
+            ("abcdef123456 failed", "abcdef123456"),
+            ("hunter2xyz12 failed", "hunter2xyz12"),
+            ("upload empty dhaka failed", "dhaka"),
+            ("upload speed dhaka failed", "dhaka"),
+            ("open missing dhaka failed", "dhaka"),
+            ("upload empty slow dhaka failed", "dhaka"),
+            ("upload the empty dhaka failed", "dhaka"),
+            ("upload my empty dhaka failed", "dhaka"),
+            ("upload empty the dhaka failed", "dhaka"),
+            ("upload his empty dhaka failed", "dhaka"),
+            ("upload her slow dhaka failed", "dhaka"),
+            ("upload these empty dhaka failed", "dhaka"),
+            ("upload another slow dhaka failed", "dhaka"),
+            ("upload very empty dhaka failed", "dhaka"),
+            ("upload dhaka empty plans failed", "plans"),
+            ("upload dhaka old photos failed", "photos"),
+            ("PASSWORD hunter2 failed", "hunter2"),
+            ("PaSsWoRd hunter2 failed", "hunter2"),
+        ] {
+            let cleaned = sanitize(text);
+            assert!(!cleaned.contains(leaked), "{text} -> {cleaned}");
+        }
+        // Ordinary words stay readable.
+        for text in [
+            "upload failed",
+            "sync problem now",
+            "download completed successfully",
+            "open settings page now",
+            "the folder is empty",
+            "windows drive failed",
+            "author wrote this",
+            "error 4040 failed",
+        ] {
+            assert_eq!(sanitize(text), text, "{text}");
+        }
     }
 
     #[test]
