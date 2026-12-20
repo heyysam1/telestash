@@ -118,7 +118,13 @@ mod registry {
             return None;
         }
         let units = (len as usize / 2).min(buf.len());
-        let text = String::from_utf16_lossy(&buf[..units]);
+        // Strict: these values are ASCII (drive letter,
+        // SID). A lossy decode could turn a planted
+        // non-ASCII value into a different string that
+        // then parses; invalid UTF-16 is simply absent,
+        // and the owner-pin presence check still fails
+        // closed for a present-but-unreadable pin.
+        let text = String::from_utf16(&buf[..units]).ok()?;
         let text = text.trim_end_matches('\0').trim().to_string();
         if text.is_empty() {
             None
