@@ -750,8 +750,9 @@ begin
     Settings or installing WinFsp and re-running Setup
     recovers without losing anything. }
   Log('Tele Stash drive did not appear after service start.');
-  RaiseException('The Tele Stash drive did not appear.' + #13#10 +
-    'The drive letter may be in use, or drive support (WinFsp) ' +
+  RaiseException('The Tele Stash drive service did not start.' + #13#10 +
+    'The drive did not appear. The drive letter may be in use, ' +
+    'or drive support (WinFsp) ' +
     'may be missing. Open Tele Stash Settings to change the ' +
     'letter, then run Setup again.');
 end;
