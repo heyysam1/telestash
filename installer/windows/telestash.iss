@@ -1082,14 +1082,14 @@ begin
     { Fresh install with "Start with Windows" unticked must
       not leave a Run entry behind. On an upgrade neither
       the entry nor the app setting is touched (see the
-      [Registry] Run entry): the task box there remembers
+      Registry Run entry): the task box there remembers
       the previous install, not the current Settings
       toggle, and applying it re-enabled autostart for
       every user on the PC. }
     if not WasUpgrade and not WizardIsTaskSelected('startup') then
       RegDeleteValue(HKLM,
         'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'TeleStash');
-    { Same for the shortcuts: [Icons] only creates, so an
+    { Same for the shortcuts: Icons only creates, so an
       upgrade with a shortcut unticked left the old one in
       place. Only on upgrade, so a fresh install never
       deletes a shortcut the user made by hand. }
@@ -1290,7 +1290,7 @@ begin
     { Per-user HKCU icon/autostart cleanup as the original
       user: the elevated uninstaller's HKCU may be a
       different admin's hive, and runasoriginaluser is not
-      valid in [UninstallRun]. ExecAsOriginalUser is.
+      valid in the UninstallRun section. ExecAsOriginalUser is.
       Runs after service stop/delete succeeded and before
       the HKLM key and files go, so an abort above leaves
       icon/autostart/service untouched. }
@@ -1321,7 +1321,7 @@ begin
   begin
     { Refresh Explorer's icon cache only now, after the
       drive icon cleanup above and the file deletion: the
-      old [UninstallRun] entry ran before all of that, so
+      old UninstallRun entry ran before all of that, so
       it refreshed the cache the cleanup then changed.
       ie4uinit.exe lives in SysWOW64, not System32; the
       exists check keeps a missing file from ever raising
