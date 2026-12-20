@@ -2461,8 +2461,7 @@ pub fn spawn_pipe_server<T: ChannelTransport + Send + 'static>(
     staging_dir: PathBuf,
 ) -> Arc<RwLock<MountBackend<T>>> {
     let backend = Arc::new(RwLock::new(MountBackend::new(engine.clone(), staging_dir)));
-    let clear_pending = backend
-        .read()
+    let clear_pending = std::sync::RwLock::read(&backend)
         .unwrap_or_else(|e| e.into_inner())
         .clear_pending
         .clone();
