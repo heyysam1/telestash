@@ -583,16 +583,19 @@ impl<T: ChannelTransport> MountBackend<T> {
         for path in dropped {
             self.discard_staged_path(path);
         }
-        let queued: Vec<(String, u64, FileId, PathBuf)> = self
+        let queued: Vec<(String, u64, FileId, PathBuf, bool)> = self
             .staged_lock()
             .iter()
             .filter_map(|(key, staged)| {
-                if staged.dirty {
-                    return None;
-                }
-                staged
-                    .queued
-                    .map(|(job_id, file_id)| (key.clone(), job_id, file_id, staged.path.clone()))
+                staged.queued.map(|(job_id, file_id)| {
+                    (
+                        key.clone(),
+                        job_id,
+                        file_id,
+                        staged.path.clone(),
+                        staged.dirty,
+                    )
+                })
             })
             .collect();
         if queued.is_empty() {
@@ -604,9 +607,42 @@ impl<T: ChannelTransport> MountBackend<T> {
             if !engine.is_unlocked() {
                 return;
             }
-            for (key, job_id, file_id, path) in queued {
+            for (key, job_id, file_id, path, dirty) in queued {
                 let job_state = engine.queue.job(job_id).map(|j| j.state);
                 let pending = engine.pending_file_id(job_id).is_some();
+                if dirty {
+                    // Edited again after the flush that queued
+                    // this job: once the job is finished (or
+                    // pruned) it can no longer be cancelled, so
+                    // keeping it recorded wedges every later
+                    // rename/flush on a cancel that must fail.
+                    // Drop the stale reference, adopt the
+                    // finalized identity, and keep the dirty
+                    // edits for the next flush. A Done job
+                    // still awaiting finalize stays recorded:
+                    // its pending entry has not landed yet.
+                    let finished_or_missing = matches!(
+                        job_state,
+                        None | Some(
+                            td_core::queue::JobState::Done | td_core::queue::JobState::Cancelled
+                        )
+                    );
+                    let awaiting_finalize =
+                        job_state == Some(td_core::queue::JobState::Done) && pending;
+                    if finished_or_missing && !awaiting_finalize {
+                        if let Some(staged) = self.staged_lock().get_mut(&key) {
+                            if staged.queued == Some((job_id, file_id)) {
+                                staged.queued = None;
+                                if staged.existing.is_none()
+                                    && engine.index.files.contains_key(&file_id)
+                                {
+                                    staged.existing = Some(file_id);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let finalized = !pending
                     && job_state == Some(td_core::queue::JobState::Done)
                     && engine.index.files.contains_key(&file_id);
@@ -648,6 +684,49 @@ impl<T: ChannelTransport> MountBackend<T> {
         for path in discarded {
             self.discard_staged_path(path);
         }
+    }
+
+    /// Settle a staged file's queued upload before a rename
+    /// moves it. An unfinished job is cancelled and the
+    /// staged bytes stay dirty for a fresh flush. A finished
+    /// or pruned job cannot be cancelled; that is not an
+    /// error when nothing is left to apply (already
+    /// finalized into the index, or cancelled/discarded),
+    /// so the stale reference is dropped and any dirty
+    /// edits are preserved. The one blocking case is a
+    /// Done job whose finalize is still pending for a file
+    /// the index does not have yet: finalizing later would
+    /// resurrect the old name/path, so the rename waits.
+    fn settle_queued_for_rename(&self, engine: &mut Engine<T>, key: &str) -> Result<(), VfsError> {
+        let Some((job_id, file_id)) = self.staged_lock().get(key).and_then(|s| s.queued) else {
+            return Ok(());
+        };
+        let awaiting_finalize = engine
+            .queue
+            .job(job_id)
+            .is_some_and(|j| j.state == td_core::queue::JobState::Done)
+            && engine.pending_file_id(job_id).is_some();
+        if awaiting_finalize && !engine.index.files.contains_key(&file_id) {
+            return Err(VfsError::Io);
+        }
+        if engine.cancel_upload(job_id) {
+            if let Some(staged) = self.staged_lock().get_mut(key) {
+                staged.queued = None;
+                staged.dirty = true;
+            }
+        } else if let Some(staged) = self.staged_lock().get_mut(key) {
+            staged.queued = None;
+            if engine.index.files.contains_key(&file_id) {
+                if staged.existing.is_none() {
+                    staged.existing = Some(file_id);
+                }
+            } else {
+                // Cancelled or discarded before landing:
+                // the staged bytes are the only copy.
+                staged.dirty = true;
+            }
+        }
+        Ok(())
     }
 
     fn resolve(&self, engine: &Engine<T>, path: &str) -> Result<Resolved, VfsError> {
@@ -1362,20 +1441,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             if let Some(staged) = self.staged_lock().get(&staged_key(from)) {
                 Self::authorize(&engine, DeviceAction::Modify, &staged.folder)?;
             }
-            let queued = self
-                .staged_lock()
-                .get(&staged_key(from))
-                .and_then(|s| s.queued);
-            if let Some((job_id, file_id)) = queued {
-                if engine.cancel_upload(job_id) {
-                    if let Some(staged) = self.staged_lock().get_mut(&staged_key(from)) {
-                        staged.queued = None;
-                        staged.dirty = true;
-                    }
-                } else if !engine.index.files.contains_key(&file_id) {
-                    return Err(VfsError::Io);
-                }
-            }
+            self.settle_queued_for_rename(&mut engine, &staged_key(from))?;
             match self.resolve(&engine, from) {
                 Ok(Resolved::File(id)) => {
                     let current = engine
@@ -1450,30 +1516,29 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             if let Some(staged) = self.staged_lock().get(&staged_key(to)) {
                 Self::authorize(&engine, DeviceAction::Modify, &staged.folder)?;
             }
-            let queued_jobs: Vec<(String, u64)> = [staged_key(from), staged_key(to)]
-                .into_iter()
-                .filter_map(|key| {
-                    self.staged_lock()
-                        .get(&key)
-                        .and_then(|s| s.queued)
-                        .map(|(job_id, _)| (key, job_id))
-                })
-                .collect();
-            for (_, job_id) in &queued_jobs {
-                let cancellable = engine.queue.job(*job_id).is_some_and(|j| !j.is_finished());
-                if !cancellable {
+            // A new staged file whose upload finished but
+            // whose finalize is still pending must wait:
+            // this branch only moves the staged entry, so a
+            // late finalize would land the old name/path in
+            // the index beside it. Finished, cancelled, or
+            // pruned jobs with nothing left to apply settle
+            // cleanly instead of failing the rename forever.
+            if let Some((job_id, _)) = self
+                .staged_lock()
+                .get(&staged_key(from))
+                .and_then(|s| s.queued)
+            {
+                let awaiting_finalize = engine
+                    .queue
+                    .job(job_id)
+                    .is_some_and(|j| j.state == td_core::queue::JobState::Done)
+                    && engine.pending_file_id(job_id).is_some();
+                if awaiting_finalize {
                     return Err(VfsError::Io);
                 }
             }
-            for (key, job_id) in queued_jobs {
-                if !engine.cancel_upload(job_id) {
-                    return Err(VfsError::Io);
-                }
-                if let Some(staged) = self.staged_lock().get_mut(&key) {
-                    staged.queued = None;
-                    staged.dirty = true;
-                }
-            }
+            self.settle_queued_for_rename(&mut engine, &staged_key(to))?;
+            self.settle_queued_for_rename(&mut engine, &staged_key(from))?;
             let replaced_existing = if replace {
                 match destination {
                     Ok(Resolved::File(id)) => Some(id),
@@ -1563,52 +1628,16 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     return Err(VfsError::IsDirectory);
                 }
             }
-            if let Some((job_id, _)) = self
-                .staged_lock()
-                .get(&staged_key(to))
-                .and_then(|s| s.queued)
-            {
-                if !engine.cancel_upload(job_id) {
-                    return Err(VfsError::Io);
-                }
-                if let Some(staged) = self.staged_lock().get_mut(&staged_key(to)) {
-                    staged.queued = None;
-                    staged.dirty = true;
-                }
-            }
+            self.settle_queued_for_rename(&mut engine, &staged_key(to))?;
             destination_to_trash = Some(existing);
         } else if self.staged_lock().contains_key(&staged_key(to)) {
             if !replace {
                 return Err(VfsError::AlreadyExists);
             }
-            if let Some((job_id, _)) = self
-                .staged_lock()
-                .get(&staged_key(to))
-                .and_then(|s| s.queued)
-            {
-                if !engine.cancel_upload(job_id) {
-                    return Err(VfsError::Io);
-                }
-                if let Some(staged) = self.staged_lock().get_mut(&staged_key(to)) {
-                    staged.queued = None;
-                    staged.dirty = true;
-                }
-            }
+            self.settle_queued_for_rename(&mut engine, &staged_key(to))?;
         }
         if let Resolved::File(_) = from_resolved {
-            if let Some((job_id, _)) = self
-                .staged_lock()
-                .get(&staged_key(from))
-                .and_then(|s| s.queued)
-            {
-                if !engine.cancel_upload(job_id) {
-                    return Err(VfsError::Io);
-                }
-                if let Some(staged) = self.staged_lock().get_mut(&staged_key(from)) {
-                    staged.queued = None;
-                    staged.dirty = true;
-                }
-            }
+            self.settle_queued_for_rename(&mut engine, &staged_key(from))?;
         }
         let now = now_unix();
         match from_resolved {
@@ -1647,7 +1676,11 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             .cloned()
             .collect();
         for key in keys {
-            if let Some(mut staged) = self.staged_lock().remove(&key) {
+            // Bind the removed entry first: an if-let
+            // scrutinee guard would live across the insert
+            // below and deadlock on the staged mutex.
+            let removed = self.staged_lock().remove(&key);
+            if let Some(mut staged) = removed {
                 let new_key = if key == from_key {
                     staged.folder = to_parent_id;
                     staged.name = to_name.clone();
@@ -3135,6 +3168,86 @@ mod tests {
         backend.flush("/edit.txt").unwrap();
         engine.lock().unwrap().run_queue(now_unix()).unwrap();
         assert_eq!(backend.read("/edit.txt", 0, 100).unwrap(), b"unique text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_after_queued_job_finished_while_dirty() {
+        let dir =
+            std::env::temp_dir().join(format!("td-mount-rename-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine =
+            Engine::new(FakeTransport::default(), Settings::default()).with_test_params();
+        engine.cache_dir = Some(dir.join("cache"));
+        engine.spool_dir = Some(dir.join("spool"));
+        engine.check_authorized().unwrap();
+        engine.create_channel("Tele Stash").unwrap();
+        let codes = engine
+            .set_passphrase("river lantern mango bridge cloud")
+            .unwrap();
+        engine.confirm_codes_written(&codes[0]).unwrap();
+        let engine = Arc::new(Mutex::new(engine));
+        let backend = MountBackend::new(engine.clone(), dir.join("staging"));
+
+        // New file: edited again while its first upload is
+        // queued, then the job finishes and finalizes. The
+        // staged entry is dirty with a finished queued job
+        // that can no longer be cancelled; rename must
+        // still work and keep the later edits.
+        backend.create("/red.txt", false).unwrap();
+        backend.write("/red.txt", 0, b"red").unwrap();
+        backend.flush("/red.txt").unwrap();
+        backend.write("/red.txt", 3, b"-blue").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        backend.rename("/red.txt", "/green.txt", false).unwrap();
+        assert_eq!(backend.read("/green.txt", 0, 100).unwrap(), b"red-blue");
+        backend.flush("/green.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert!(backend.lookup("/red.txt").is_err());
+        assert_eq!(backend.read("/green.txt", 0, 100).unwrap(), b"red-blue");
+
+        // Existing file: a queued replace upload finishes
+        // while further edits are dirty.
+        backend.create("/count.txt", false).unwrap();
+        backend.write("/count.txt", 0, b"one").unwrap();
+        backend.flush("/count.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        backend.write("/count.txt", 3, b"-two").unwrap();
+        backend.flush("/count.txt").unwrap();
+        backend.write("/count.txt", 7, b"-three").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        backend.rename("/count.txt", "/tally.txt", false).unwrap();
+        assert_eq!(
+            backend.read("/tally.txt", 0, 100).unwrap(),
+            b"one-two-three"
+        );
+        backend.flush("/tally.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert!(backend.lookup("/count.txt").is_err());
+        assert_eq!(
+            backend.read("/tally.txt", 0, 100).unwrap(),
+            b"one-two-three"
+        );
+
+        // Cancelled queued job: also finished and
+        // uncancellable, with dirty edits on top.
+        backend.create("/cat.txt", false).unwrap();
+        backend.write("/cat.txt", 0, b"cat").unwrap();
+        backend.flush("/cat.txt").unwrap();
+        backend.write("/cat.txt", 3, b"-dog").unwrap();
+        let job_id = backend
+            .staged_lock()
+            .get(&staged_key("/cat.txt"))
+            .and_then(|s| s.queued)
+            .map(|(job_id, _)| job_id)
+            .unwrap();
+        assert!(engine.lock().unwrap().cancel_upload(job_id));
+        backend.rename("/cat.txt", "/pet.txt", false).unwrap();
+        assert_eq!(backend.read("/pet.txt", 0, 100).unwrap(), b"cat-dog");
+        backend.flush("/pet.txt").unwrap();
+        engine.lock().unwrap().run_queue(now_unix()).unwrap();
+        assert!(backend.lookup("/cat.txt").is_err());
+        assert_eq!(backend.read("/pet.txt", 0, 100).unwrap(), b"cat-dog");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
