@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::{constrained_write_len, Node, NodeKind, VfsError, ROOT_INO};
+use crate::{constrained_write_len, fold_component, Node, NodeKind, VfsError, ROOT_INO};
 
 pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\telegram-drive-app-";
 
@@ -502,6 +502,14 @@ const READDIR_PAGE_MAX_ENTRIES: usize = 8192;
 /// name when more entries remain, else None.
 pub fn entries_page(mut entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, Option<String>) {
     entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    // Names are unique per folder under case folding, but a
+    // corrupt or merged index can hand back duplicates. The
+    // name cursor cannot page past a duplicate (the next page
+    // starts strictly after the cursor name, skipping the
+    // second copy, and the client rejects equal neighbours),
+    // so serve each folded name once, first copy wins.
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|entry| seen.insert(fold_component(&entry.name)));
     let start = match after {
         None => 0,
         Some(after) => entries.partition_point(|e| e.name.as_bytes() <= after.as_bytes()),
@@ -544,8 +552,22 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     if len > MAX_FRAME {
         return Err(bad_frame());
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    // Grow only as bytes actually arrive: the length prefix
+    // is unauthenticated, so allocating the declared frame
+    // size up front lets any pipe client pin MAX_FRAME of
+    // zeroed memory per connection by sending four bytes.
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(len.min(64 * 1024))
+        .map_err(|_| bad_frame())?;
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        r.read_exact(&mut chunk[..want])?;
+        payload.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
     Ok(payload)
 }
 
@@ -897,7 +919,7 @@ impl<T: Read + Write> IpcClient<T> {
                 },
             )? {
                 Response::Written(n) if (n as usize) <= chunk.len() => {
-                    written += n;
+                    written = written.checked_add(n).ok_or(VfsError::Io)?;
                     if (n as usize) < chunk.len() {
                         break;
                     }
@@ -1735,6 +1757,36 @@ mod tests {
         let (page, next) = entries_page(vec![named("a".into())], Some("a"));
         assert!(page.is_empty());
         assert_eq!(next, None);
+        // Duplicate folded names are served once: the name
+        // cursor could never page to the second copy.
+        let dup = vec![
+            named("a.txt".into()),
+            named("B.txt".into()),
+            named("A.TXT".into()),
+            named("b.txt".into()),
+        ];
+        let (page, next) = entries_page(dup, None);
+        assert_eq!(
+            page.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["A.TXT", "B.txt"]
+        );
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn read_frame_rejects_oversize_and_truncated() {
+        let oversize = ((MAX_FRAME + 1) as u32).to_le_bytes();
+        let err = read_frame(&mut &oversize[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Declared length with no payload behind it must fail
+        // on the missing bytes, not preallocate the frame.
+        let mut truncated = (MAX_FRAME as u32).to_le_bytes().to_vec();
+        truncated.extend_from_slice(b"hi");
+        let err = read_frame(&mut &truncated[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let mut frame = Vec::new();
+        write_frame(&mut frame, b"hello").unwrap();
+        assert_eq!(read_frame(&mut &frame[..]).unwrap(), b"hello");
     }
 
     #[cfg(unix)]

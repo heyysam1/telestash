@@ -237,7 +237,25 @@ impl PendingCleanup {
 
 #[derive(Default)]
 pub struct OpenPaths {
-    entries: Vec<std::sync::Weak<std::sync::Mutex<Option<String>>>>,
+    entries: Vec<OpenPathEntry>,
+    delete_pending: Vec<(String, bool)>,
+}
+
+struct OpenPathEntry {
+    shared: std::sync::Weak<std::sync::Mutex<Option<String>>>,
+    cleaned: bool,
+}
+
+/// What a WinFsp cleanup must do with its file. Delete-on-close
+/// is only carried out by the last handle to clean up: while
+/// another handle is still open the delete is recorded as
+/// pending (blocking new opens and renames of the path) and
+/// that handle's cleanup performs it instead of flushing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupAction {
+    Flush,
+    Delete,
+    DeferDelete,
 }
 
 pub(crate) fn fold_component(name: &str) -> String {
@@ -277,10 +295,152 @@ impl OpenPaths {
     }
 
     pub fn register(&mut self, path: String) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
-        self.entries.retain(|entry| entry.strong_count() > 0);
+        self.entries.retain(|entry| entry.shared.strong_count() > 0);
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(path)));
-        self.entries.push(std::sync::Arc::downgrade(&shared));
+        self.entries.push(OpenPathEntry {
+            shared: std::sync::Arc::downgrade(&shared),
+            cleaned: false,
+        });
         shared
+    }
+
+    fn mark_cleaned(&mut self, handle: &std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        for entry in &mut self.entries {
+            if entry
+                .shared
+                .upgrade()
+                .is_some_and(|shared| std::sync::Arc::ptr_eq(&shared, handle))
+            {
+                entry.cleaned = true;
+            }
+        }
+    }
+
+    /// Record that this handle's cleanup ran without acting on
+    /// the file (for example a denied caller), so it no longer
+    /// blocks a pending delete as an open handle.
+    pub fn note_cleanup(&mut self, handle: &std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        self.mark_cleaned(handle);
+    }
+
+    pub fn mark_delete_pending(&mut self, path: &str, directory: bool) {
+        if !self.is_delete_pending(path) {
+            self.delete_pending.push((path.to_string(), directory));
+        }
+    }
+
+    pub fn clear_delete_pending(&mut self, path: &str) {
+        self.delete_pending.retain(|(pending, _)| {
+            !path_at_or_under(pending, path) || !path_at_or_under(path, pending)
+        });
+    }
+
+    /// Exact-path delete pending (a pending parent directory
+    /// does not make this path itself delete-pending).
+    pub fn is_delete_pending(&self, path: &str) -> bool {
+        self.delete_pending
+            .iter()
+            .any(|(pending, _)| path_at_or_under(pending, path) && path_at_or_under(path, pending))
+    }
+
+    /// A new open/create at `path` must fail while it, or a
+    /// parent directory, is delete-pending.
+    pub fn delete_pending_blocks(&self, path: &str) -> bool {
+        self.delete_pending
+            .iter()
+            .any(|(pending, _)| path_at_or_under(path, pending))
+    }
+
+    /// A rename of `path` must fail while it, a parent, or
+    /// anything under it is delete-pending.
+    pub fn delete_pending_blocks_rename(&self, path: &str) -> bool {
+        self.delete_pending
+            .iter()
+            .any(|(pending, _)| path_at_or_under(path, pending) || path_at_or_under(pending, path))
+    }
+
+    /// Decide one handle's cleanup atomically: mark this
+    /// handle cleaned, then delete only when no other
+    /// not-yet-cleaned handle has the path (or a child of it)
+    /// open. A deferred or proceeding delete stays recorded
+    /// as pending until the caller reports the remove done
+    /// via `clear_delete_pending`, so opens and renames stay
+    /// blocked while the remove is in flight or queued for
+    /// retry.
+    /// A recorded pending delete whose last open handle has
+    /// cleaned up, ready to be carried out or queued for
+    /// retry by whoever notices first.
+    pub fn pending_delete_ready(&self, path: &str) -> bool {
+        self.is_delete_pending(path)
+            && !self.entries.iter().any(|entry| {
+                !entry.cleaned
+                    && entry.shared.upgrade().is_some_and(|shared| {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref()
+                            .is_some_and(|current| path_at_or_under(current, path))
+                    })
+            })
+    }
+
+    /// A pending delete of `path` or a parent directory that
+    /// became ready when the last handle under it cleaned
+    /// up, so the caller can queue the remove even though
+    /// this cleanup was for a child path.
+    pub fn ready_pending_delete(&self, path: &str) -> Option<(String, bool)> {
+        self.delete_pending
+            .iter()
+            .find(|(pending, _)| {
+                path_at_or_under(path, pending) && self.pending_delete_ready(pending)
+            })
+            .cloned()
+    }
+
+    /// Every pending delete whose last open handle has
+    /// cleaned up, for cleanups that do not know their own
+    /// path any more (detached handle) or only know a child
+    /// path (parent directory waiting on its last child).
+    pub fn any_ready_pending_deletes(&self) -> Vec<(String, bool)> {
+        self.delete_pending
+            .iter()
+            .filter(|(pending, _)| self.pending_delete_ready(pending))
+            .cloned()
+            .collect()
+    }
+
+    pub fn cleanup_action(
+        &mut self,
+        path: &str,
+        handle: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        own_delete_pending: bool,
+        directory: bool,
+    ) -> CleanupAction {
+        self.mark_cleaned(handle);
+        if !own_delete_pending && !self.is_delete_pending(path) {
+            return CleanupAction::Flush;
+        }
+        self.mark_delete_pending(path, directory);
+        let other_open = self.entries.iter().any(|entry| {
+            if entry.cleaned {
+                return false;
+            }
+            let Some(shared) = entry.shared.upgrade() else {
+                return false;
+            };
+            if std::sync::Arc::ptr_eq(&shared, handle) {
+                return false;
+            }
+            let current = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            current
+                .as_deref()
+                .is_some_and(|current| path_at_or_under(current, path))
+        });
+        if other_open {
+            CleanupAction::DeferDelete
+        } else {
+            CleanupAction::Delete
+        }
     }
 
     pub fn rename(&mut self, from: &str, to: &str, replace: bool) {
@@ -291,9 +451,9 @@ impl OpenPaths {
         if from_depth == 0 {
             return;
         }
-        self.entries.retain(|entry| entry.strong_count() > 0);
+        self.entries.retain(|entry| entry.shared.strong_count() > 0);
         for entry in &self.entries {
-            let Some(shared) = entry.upgrade() else {
+            let Some(shared) = entry.shared.upgrade() else {
                 continue;
             };
             let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,9 +482,9 @@ impl OpenPaths {
         path: &str,
         except: Option<&std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     ) {
-        self.entries.retain(|entry| entry.strong_count() > 0);
+        self.entries.retain(|entry| entry.shared.strong_count() > 0);
         for entry in &self.entries {
-            let Some(shared) = entry.upgrade() else {
+            let Some(shared) = entry.shared.upgrade() else {
                 continue;
             };
             if except.is_some_and(|keep| std::sync::Arc::ptr_eq(keep, &shared)) {
@@ -480,5 +640,94 @@ mod tests {
         drop(other);
         open.rename("/Papers", "/Docs", false);
         assert_eq!(child.lock().unwrap().as_deref(), Some("/Docs/sub/c.txt"));
+    }
+
+    #[test]
+    fn delete_on_close_waits_for_last_cleanup() {
+        let mut open = OpenPaths::new();
+        let writer = open.register("/Docs/a.txt".into());
+        let deleter = open.register("/docs/A.TXT".into());
+        // First cleanup asks for delete while the writer is
+        // still open: defer, and block new opens/renames.
+        assert_eq!(
+            open.cleanup_action("/docs/A.TXT", &deleter, true, false),
+            CleanupAction::DeferDelete
+        );
+        assert!(open.is_delete_pending("/Docs/a.txt"));
+        assert!(open.delete_pending_blocks("/Docs/a.txt"));
+        assert!(open.delete_pending_blocks_rename("/Docs"));
+        assert!(!open.delete_pending_blocks("/Docs/other.txt"));
+        // The writer's cleanup is the last one: it deletes
+        // instead of flushing, even though it never asked.
+        assert_eq!(
+            open.cleanup_action("/Docs/a.txt", &writer, false, false),
+            CleanupAction::Delete
+        );
+        // Still recorded until the remove is reported done.
+        assert!(open.is_delete_pending("/Docs/a.txt"));
+        open.clear_delete_pending("/Docs/a.txt");
+        assert!(!open.is_delete_pending("/Docs/a.txt"));
+
+        // A handle that already cleaned up (flush) does not
+        // block a later delete cleanup.
+        let first = open.register("/b.txt".into());
+        let second = open.register("/b.txt".into());
+        assert_eq!(
+            open.cleanup_action("/b.txt", &first, false, false),
+            CleanupAction::Flush
+        );
+        assert_eq!(
+            open.cleanup_action("/b.txt", &second, true, false),
+            CleanupAction::Delete
+        );
+        open.clear_delete_pending("/b.txt");
+
+        // A pending parent blocks children but is not itself
+        // the child's exact pending delete.
+        open.mark_delete_pending("/Docs", true);
+        assert!(open.delete_pending_blocks("/Docs/new.txt"));
+        assert!(!open.is_delete_pending("/Docs/new.txt"));
+        open.clear_delete_pending("/Docs");
+        assert!(!open.delete_pending_blocks("/Docs/new.txt"));
+
+        // A directory delete deferred by an open child
+        // becomes ready at the child's cleanup.
+        let dir = open.register("/Dir".into());
+        let child = open.register("/Dir/a.txt".into());
+        assert_eq!(
+            open.cleanup_action("/Dir", &dir, true, true),
+            CleanupAction::DeferDelete
+        );
+        assert_eq!(open.ready_pending_delete("/Dir/a.txt"), None);
+        assert_eq!(
+            open.cleanup_action("/Dir/a.txt", &child, true, false),
+            CleanupAction::Delete
+        );
+        assert_eq!(
+            open.ready_pending_delete("/Dir/a.txt"),
+            Some(("/Dir".to_string(), true))
+        );
+        open.clear_delete_pending("/Dir");
+        open.clear_delete_pending("/Dir/a.txt");
+
+        // The last child closing normally (plain flush, no
+        // delete of its own) also makes the pending parent
+        // ready; the caller queues it from this scan.
+        let dir = open.register("/Dir2".into());
+        let child = open.register("/Dir2/a.txt".into());
+        assert_eq!(
+            open.cleanup_action("/Dir2", &dir, true, true),
+            CleanupAction::DeferDelete
+        );
+        assert!(open.any_ready_pending_deletes().is_empty());
+        assert_eq!(
+            open.cleanup_action("/Dir2/a.txt", &child, false, false),
+            CleanupAction::Flush
+        );
+        assert_eq!(
+            open.any_ready_pending_deletes(),
+            vec![("/Dir2".to_string(), true)]
+        );
+        open.clear_delete_pending("/Dir2");
     }
 }

@@ -283,13 +283,17 @@ component CheckRow inherits VerticalLayout {
     in property <string> label;
     in property <string> value: "";
     in property <bool> last: false;
+    // Only a real "All good" result earns the green
+    // check; not-checked, checking and problem states
+    // used to show it too, over an empty or error value.
+    in property <bool> ok: false;
     HorizontalLayout {
         padding-top: 12px;
         padding-bottom: 12px;
         spacing: 12px;
         Text {
-            text: "✓";
-            color: #22c55e;
+            text: root.ok ? "✓" : "•";
+            color: root.ok ? #22c55e : Theme.muted;
             font-size: 18px;
             font-weight: 700;
             vertical-alignment: center;
@@ -912,12 +916,6 @@ component AccountPage inherits VerticalLayout {
                         font-weight: 700;
                         horizontal-alignment: center;
                     }
-                    Text {
-                        text: "—";
-                        color: Theme.muted;
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                    }
                 }
             }
             Card {
@@ -926,9 +924,7 @@ component AccountPage inherits VerticalLayout {
                     padding-right: 16px;
                     padding-top: 8px;
                     padding-bottom: 8px;
-                    KVRow { muted-key: true; k: "Plan"; v: "—"; }
                     KVRow { muted-key: true; k: "Channel"; v: root.channel-text; }
-                    KVRow { muted-key: true; k: "Role"; v: "—"; }
                     KVRow { muted-key: true; k: "Devices"; v: root.devices-count + " connected"; chevron: true; clicked => { root.navigate("devices"); } }
                     KVRow { muted-key: true; k: "Storage"; v: root.storage-text; }
                     HorizontalLayout {
@@ -962,8 +958,6 @@ component AccountPage inherits VerticalLayout {
                             TouchArea { clicked => { root.show-pass = !root.show-pass; } }
                         }
                     }
-                    Rectangle { height: 1px; background: Theme.border; }
-                    KVRow { muted-key: true; k: "Last login"; v: "Never"; last: true; }
                 }
             }
             NavPill {
@@ -1512,7 +1506,8 @@ component SettingsPage inherits VerticalLayout {
 // ---- Health check ----
 
 component HealthPage inherits VerticalLayout {
-    in property <string> status-text: "Not checked";
+    in property <string> health-status: "Not checked";
+    in property <bool> health-ok: false;
     in property <string> health-text: "";
     callback navigate(string);
     callback action(string);
@@ -1534,7 +1529,7 @@ component HealthPage inherits VerticalLayout {
             padding-right: 16px;
             padding-top: 8px;
             padding-bottom: 8px;
-            CheckRow { label: "Result"; value: root.status-text; last: root.health-text == ""; }
+            CheckRow { label: "Result"; value: root.health-status; ok: root.health-ok; last: root.health-text == ""; }
             if root.health-text != "": Text {
                 text: root.health-text;
                 color: Theme.text;
@@ -2010,8 +2005,10 @@ export component TrayIcon inherits SystemTrayIcon {
 
 
 export component MainWindow inherits Window {
-    width: 440px;
-    height: 640px;
+    preferred-width: 440px;
+    preferred-height: 640px;
+    min-width: 440px;
+    min-height: 640px;
     title: "Tele Stash";
     icon: @image-url("icon.png");
     background: Theme.bg;
@@ -2091,12 +2088,17 @@ export component MainWindow inherits Window {
     in property <[string]> trash-items;
     in property <[string]> version-items;
     in property <string> health-text: "";
+    in property <string> health-status: "Not checked";
+    in property <bool> health-ok: false;
     in property <string> sync-text: "No folder chosen";
     in property <bool> sync-enabled: false;
     in-out property <string> sync-input;
     in-out property <string> report-input;
     callback action(string);
     callback submit(string, string);
+    // Navigation is handled in Rust so the shared status
+    // line and overlays are cleared between pages.
+    callback navigate(string);
 
     if root.page == "main": MainPage {
         uploading: root.uploading;
@@ -2112,7 +2114,7 @@ export component MainWindow inherits Window {
         journal-gap: root.journal-gap;
         status-text: root.status-text;
         reset-input <=> root.reset-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
     }
@@ -2124,7 +2126,7 @@ export component MainWindow inherits Window {
         files-text: root.files-text;
         trash-text: root.trash-text;
         last-sync-text: root.last-sync-text;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
     }
     if root.page == "activity": ActivityPage {
         levels: root.heat-levels;
@@ -2134,14 +2136,14 @@ export component MainWindow inherits Window {
         selected-text: root.heat-selected;
         filter: root.heat-filter;
         selected-day: root.heat-selected-day;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "queue": QueuePage {
         queue-text: root.queue-text;
         done-text: root.done-text;
         progress: root.progress;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "account": AccountPage {
@@ -2156,13 +2158,13 @@ export component MainWindow inherits Window {
         reset-input <=> root.reset-input;
         change-old-input <=> root.change-old-input;
         change-new-input <=> root.change-new-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "devices": DevicesPage {
         devices: root.devices;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "device": DevicePage {
@@ -2176,7 +2178,7 @@ export component MainWindow inherits Window {
         upload-limit: root.device-upload-limit;
         download-limit: root.device-download-limit;
         monthly-limit: root.device-monthly-limit;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "channel": ChannelPage {
@@ -2184,14 +2186,14 @@ export component MainWindow inherits Window {
         status-text: root.status-text;
         admins-text: root.admins-text;
         admin-input <=> root.admin-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "codes": CodesPage {
         codes-text: root.codes-text;
         status-text: root.codes-status;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "settings": SettingsPage {
@@ -2207,33 +2209,34 @@ export component MainWindow inherits Window {
         status-text: root.status-text;
         sync-input <=> root.sync-input;
         report-input <=> root.report-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "health": HealthPage {
-        status-text: root.status-text;
+        health-status: root.health-status;
+        health-ok: root.health-ok;
         health-text: root.health-text;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "trash": TrashPage {
         items: root.trash-items;
         status-text: root.status-text;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "versions": VersionsPage {
         items: root.version-items;
         status-text: root.status-text;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "lock": LockPage {
         status-text: root.status-text;
         anchor-repair: root.anchor-repair;
         input-text <=> root.lock-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "setup-login": SetupLoginPage {
@@ -2248,25 +2251,25 @@ export component MainWindow inherits Window {
         show-login-actions: root.setup-login-actions;
         action(a) => { root.action(a); }
         input-text <=> root.setup-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         submit(kind, value) => { root.submit(kind, value); }
     }
     if root.page == "setup-channel": SetupChannelPage {
         status-text: root.status-text;
         channels: root.channels;
         show-logo-prompt: root.show-logo-prompt;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
     }
     if root.page == "setup-codes": SetupCodesPage {
         codes-text: root.codes-text;
         status-text: root.status-text;
         input-text <=> root.codes-input;
-        navigate(p) => { root.page = p; }
+        navigate(p) => { root.navigate(p); }
         action(a) => { root.action(a); }
         submit(kind, value) => { root.submit(kind, value); }
     }
-    if root.show-remove-warning: Rectangle {
+    if root.show-remove-warning && root.page == "settings": Rectangle {
         x: 0px;
         y: 0px;
         width: root.width;

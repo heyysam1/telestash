@@ -54,6 +54,11 @@ enum WriteGate {
     ClosedLocked,
 }
 
+/// Largest staged file the mount will build. Writes and
+/// truncates that would extend a file past this fail instead
+/// of building an unbounded sparse staged copy.
+const MAX_STAGED_FILE_LEN: u64 = 32 * 1024 * 1024 * 1024;
+
 type ChildCache = (
     (usize, usize, u64, u64),
     HashMap<(FolderId, String), Resolved>,
@@ -722,13 +727,23 @@ impl<T: ChannelTransport> MountBackend<T> {
         let mut staged_map = self.staged_lock();
         let staged = staged_map.get_mut(&staged_key(path)).ok_or(VfsError::Io)?;
         let offset = offset.unwrap_or(staged.expected_len);
-        if offset > 32 * 1024 * 1024 * 1024 {
+        if offset > MAX_STAGED_FILE_LEN {
             return Err(VfsError::Io);
         }
         let data =
             &data[..constrained_write_len(offset, data.len(), staged.expected_len, constrained)];
         if data.is_empty() {
             return Ok(0);
+        }
+        // The end of the write must not overflow or extend
+        // the staged file past the cap: checking the offset
+        // alone let a write at the cap grow the file beyond
+        // it, and a wrapping end would corrupt expected_len.
+        let end = offset.checked_add(data.len() as u64).ok_or(VfsError::Io)?;
+        if data.len() > u32::MAX as usize
+            || (end > MAX_STAGED_FILE_LEN && end > staged.expected_len)
+        {
+            return Err(VfsError::Io);
         }
         if !staged_path_intact(&staged.path) {
             return Err(VfsError::Io);
@@ -738,9 +753,7 @@ impl<T: ChannelTransport> MountBackend<T> {
         let result = write_all_at(&file, offset, data);
         match result {
             Ok(()) => {
-                staged.expected_len = staged
-                    .expected_len
-                    .max(offset.saturating_add(data.len() as u64));
+                staged.expected_len = staged.expected_len.max(end);
                 Ok(data.len() as u32)
             }
             Err(_) => {
@@ -1548,7 +1561,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
     }
 
     fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
-        if size > 32 * 1024 * 1024 * 1024 {
+        if size > MAX_STAGED_FILE_LEN {
             return Err(VfsError::Io);
         }
         self.ensure_ready()?;
@@ -1570,16 +1583,29 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                 return Err(VfsError::Io);
             }
         };
-        match file.set_len(size) {
-            Ok(()) => {
-                staged.expected_len = size;
-                Ok(())
-            }
-            Err(_) => {
-                staged.write_failed = true;
-                Err(VfsError::Io)
-            }
+        if file.set_len(size).is_err() {
+            staged.write_failed = true;
+            return Err(VfsError::Io);
         }
+        staged.expected_len = size;
+        let staging_path = staged.path.clone();
+        drop(staged_map);
+        drop(_engine);
+        // Sync before reporting success: the staged file is
+        // the only copy of the truncated content until the
+        // flush queues it, so its new length must be durable
+        // on disk, not just in the page cache. Done outside
+        // the locks so the fsync does not stall other work;
+        // a flush racing it syncs again before queueing.
+        if file.sync_all().is_err() {
+            if let Some(staged) = self.staged_lock().get_mut(&staged_key(path)) {
+                if staged.path == staging_path {
+                    staged.write_failed = true;
+                }
+            }
+            return Err(VfsError::Io);
+        }
+        Ok(())
     }
 
     fn flush(&self, path: &str) -> Result<(), VfsError> {
@@ -1587,7 +1613,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         self.prune_queued();
         let _serial = self.flush_serial.lock().unwrap_or_else(|e| e.into_inner());
         let key = staged_key(path);
-        let (staging_file, folder, mut existing, name, queued, expected_len, _claim) = loop {
+        let (staging_file, staging_path, folder, mut existing, name, queued, expected_len, _claim) = loop {
             let mut staged_map = self.staged_lock();
             match staged_map.get_mut(&key) {
                 None => return Ok(()),
@@ -1615,6 +1641,7 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
                     staged.flushing = true;
                     break (
                         staging_file,
+                        staged.path.clone(),
                         staged.folder,
                         staged.existing,
                         staged.name.clone(),
@@ -1632,6 +1659,10 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
         if staging_file.metadata().map(|m| m.len()).ok() != Some(expected_len) {
             return Err(VfsError::Io);
         }
+        // The staged bytes are the only copy until the queue
+        // takes them; make them durable before hashing and
+        // enqueueing so a crash cannot queue a torn file.
+        staging_file.sync_all().map_err(|_| VfsError::Io)?;
         let result = (|| -> Result<u64, EngineError> {
             let prepared = {
                 let mut engine = Self::lock_ready_engine(&self.engine)
@@ -1670,43 +1701,71 @@ impl<T: ChannelTransport> DriveBackend for MountBackend<T> {
             let mut engine = Self::lock_engine(&self.engine);
             engine.finish_enqueue(spool, now_unix())
         })();
+        // Completion must only touch the staged file this
+        // flush claimed. If the key now holds a different
+        // staged file (renamed away and recreated while the
+        // enqueue ran), marking it clean or removing it
+        // would silently discard its unflushed edits; report
+        // the flush as failed instead so the caller retries
+        // against the file now at the path.
+        let take_claimed = |backend: &Self| -> Option<StagedFile> {
+            let mut staged_map = backend.staged_lock();
+            if staged_map
+                .get(&key)
+                .is_some_and(|staged| staged.path == staging_path)
+            {
+                staged_map.remove(&key)
+            } else {
+                None
+            }
+        };
         match result {
             Ok(job_id) => {
                 let file_id =
                     existing.or_else(|| Self::lock_engine(&self.engine).pending_file_id(job_id));
-                match file_id {
+                let claimed = match file_id {
                     Some(file_id) => {
-                        if let Some(staged) = self.staged_lock().get_mut(&staged_key(path)) {
-                            staged.dirty = false;
-                            staged.queued = Some((job_id, file_id));
-                            if existing.is_some() {
-                                staged.existing = existing;
+                        let mut staged_map = self.staged_lock();
+                        match staged_map.get_mut(&key) {
+                            Some(staged) if staged.path == staging_path => {
+                                staged.dirty = false;
+                                staged.queued = Some((job_id, file_id));
+                                if existing.is_some() {
+                                    staged.existing = existing;
+                                }
+                                true
                             }
+                            _ => false,
                         }
                     }
-                    None => {
-                        let removed = self.staged_lock().remove(&staged_key(path));
-                        if let Some(staged) = removed {
+                    None => match take_claimed(self) {
+                        Some(staged) => {
                             let StagedFile { path, file, .. } = staged;
                             drop(file);
                             self.discard_staged_path(path);
+                            true
                         }
-                    }
-                }
+                        None => false,
+                    },
+                };
                 if let Some(wake) = &self.on_flush_enqueued {
                     wake();
                 }
-                Ok(())
+                if claimed {
+                    Ok(())
+                } else {
+                    Err(VfsError::Io)
+                }
             }
-            Err(EngineError::Unchanged(_)) => {
-                let removed = self.staged_lock().remove(&staged_key(path));
-                if let Some(staged) = removed {
+            Err(EngineError::Unchanged(_)) => match take_claimed(self) {
+                Some(staged) => {
                     let StagedFile { path, file, .. } = staged;
                     drop(file);
                     self.discard_staged_path(path);
+                    Ok(())
                 }
-                Ok(())
-            }
+                None => Err(VfsError::Io),
+            },
             Err(EngineError::Duplicate(_)) => Err(VfsError::AlreadyExists),
             Err(_) => Err(VfsError::Io),
         }
@@ -3303,6 +3362,18 @@ mod tests {
         assert_eq!(backend.read("/note.txt", 0, 100).unwrap(), b"hel01");
         assert_eq!(backend.write_constrained("/note.txt", 5, b"x").unwrap(), 0);
         assert_eq!(backend.lookup("/note.txt").unwrap().size, 5);
+        // A write at the staged-size cap must not extend the
+        // file past it, and a wrapping offset must fail
+        // without changing the file.
+        assert!(backend
+            .write("/note.txt", MAX_STAGED_FILE_LEN, b"x")
+            .is_err());
+        assert!(backend.write("/note.txt", u64::MAX, b"x").is_err());
+        assert!(backend
+            .truncate("/note.txt", MAX_STAGED_FILE_LEN + 1)
+            .is_err());
+        assert_eq!(backend.lookup("/note.txt").unwrap().size, 5);
+        assert_eq!(backend.read("/note.txt", 0, 100).unwrap(), b"hel01");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

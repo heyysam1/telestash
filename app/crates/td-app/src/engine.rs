@@ -67,7 +67,7 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
-type SyncFileLookup = HashMap<(FolderId, String), (FileId, [u8; 32], u64)>;
+type SyncFileLookup = HashMap<(FolderId, String), (FileId, [u8; 32], u64, bool)>;
 type SyncNameLookup = std::collections::HashSet<(FolderId, String)>;
 type SyncFolderLookup = HashMap<(FolderId, String), FolderId>;
 
@@ -1976,6 +1976,42 @@ struct CheckpointSeed {
     pending_purges: std::collections::BTreeMap<FileId, u64>,
 }
 
+fn part_addresses_complete(
+    manifest: &td_core::parts::Manifest,
+    part_addresses: &[(u32, i64)],
+) -> bool {
+    if manifest.validate().is_err() {
+        return false;
+    }
+    let mut indexes = std::collections::BTreeSet::new();
+    let mut message_ids = std::collections::BTreeSet::new();
+    for (index, message_id) in part_addresses {
+        if *message_id <= 0
+            || *message_id > i64::from(i32::MAX)
+            || !indexes.insert(*index)
+            || !message_ids.insert(*message_id)
+        {
+            return false;
+        }
+    }
+    indexes
+        == manifest
+            .parts
+            .iter()
+            .map(|part| part.index)
+            .collect::<std::collections::BTreeSet<_>>()
+}
+
+fn entry_is_complete(entry: &FileEntry) -> bool {
+    entry.missing_parts.is_empty()
+        && part_addresses_complete(&entry.manifest, &entry.part_addresses)
+}
+
+fn version_is_complete(version: &FileVersion) -> bool {
+    version.manifest.file_id == version.file_id
+        && part_addresses_complete(&version.manifest, &version.part_addresses)
+}
+
 /// (devices, removed, allowed_folders, index files,
 fn encode_checkpoint(
     devices: &DeviceRegistry,
@@ -2037,10 +2073,23 @@ fn encode_checkpoint(
         }
         None => out.push(0),
     }
+    // An incomplete version can never be restored; checkpointing it
+    // would also block a complete rebuild of the same revision
+    // (record_current keeps the first copy), so it is left out and
+    // the journal/caption history remains the source for it.
     let version_files: Vec<(&FileId, Vec<&FileVersion>)> = index
         .files
         .keys()
-        .map(|id| (id, versions.versions_of(id)))
+        .map(|id| {
+            (
+                id,
+                versions
+                    .versions_of(id)
+                    .into_iter()
+                    .filter(|version| version_is_complete(version))
+                    .collect::<Vec<_>>(),
+            )
+        })
         .filter(|(_, list)| !list.is_empty())
         .collect();
     u32b(&mut out, version_files.len() as u32);
@@ -2267,7 +2316,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<CheckpointSeed> {
                 }
                 part_addresses.push((part_index, message_id));
             }
-            versions.push(FileVersion {
+            let version = FileVersion {
                 file_id,
                 revision,
                 manifest,
@@ -2276,7 +2325,13 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<CheckpointSeed> {
                 created_unix: r.i64()?,
                 superseded_unix: r.i64()?,
                 device_id: r.arr16()?,
-            });
+            };
+            // Drop incomplete versions from older checkpoints: they
+            // cannot be restored and would block a complete rebuild
+            // of the same revision from journal history.
+            if version_is_complete(&version) {
+                versions.push(version);
+            }
         }
     }
     let mut pending_purges = std::collections::BTreeMap::new();
@@ -2472,10 +2527,26 @@ pub struct PreparedSnapshot<T: ChannelTransport> {
 
 impl<T: ChannelTransport> PreparedSnapshot<T> {
     pub fn execute(&self) -> Result<i64> {
-        self.transport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .post_record(self.channel_id, "snapshot", &self.blob)
+        let mut transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        match transport.post_record(self.channel_id, "snapshot", &self.blob) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                // A lost response must not make the caller reuse this
+                // sequence for a different snapshot blob (same
+                // sequence, different hash blocks later loads), so
+                // verify by scan exactly like journal/descriptor
+                // posts do in post_record_verified.
+                let caption = format!("{RECORD_CAPTION_PREFIX}snapshot");
+                if let Ok(messages) = transport.scan_channel(self.channel_id) {
+                    if let Some(found) = messages.iter().find(|m| {
+                        m.caption == caption && m.document.as_deref() == Some(&self.blob[..])
+                    }) {
+                        return Ok(found.message_id);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -6369,7 +6440,7 @@ impl<T: ChannelTransport> Engine<T> {
                 }
             }
             self.devices = seed.devices;
-            for version in seed.versions {
+            for version in seed.versions.into_iter().filter(version_is_complete) {
                 let dummy = FileEntry {
                     id: version.file_id,
                     folder: sim_index
@@ -6457,12 +6528,14 @@ impl<T: ChannelTransport> Engine<T> {
                 }
                 JournalRecord::FileUpdated { entry, .. } => {
                     if let Some((old, created)) = current.get(&entry.id) {
-                        self.versions.record_current(
-                            old,
-                            *created,
-                            env.timestamp_unix,
-                            env.device_id,
-                        );
+                        if entry_is_complete(old) {
+                            self.versions.record_current(
+                                old,
+                                *created,
+                                env.timestamp_unix,
+                                env.device_id,
+                            );
+                        }
                     }
                     current.insert(entry.id, ((**entry).clone(), env.timestamp_unix));
                 }
@@ -6703,6 +6776,15 @@ impl<T: ChannelTransport> Engine<T> {
             && self.descriptor.as_ref().map(|d| d.drive_id) == Some(prepared.drive_id)
             && self.channel.as_ref().map(|c| c.id) == Some(prepared.channel_id);
         if !identity_ok {
+            // The snapshot is in the channel even though the session
+            // changed before commit; remember its head for that drive
+            // so a later snapshot does not reuse the sequence with a
+            // different blob.
+            let head = self.known_heads.entry(prepared.drive_id).or_default();
+            if prepared.sequence > head.snapshot_sequence {
+                head.snapshot_sequence = prepared.sequence;
+                head.snapshot_hash = prepared.hash;
+            }
             return Ok(());
         }
         let expected = self
@@ -7041,11 +7123,80 @@ impl<T: ChannelTransport> Engine<T> {
     }
 
     fn check_folder_usable(&self, folder: &FolderId) -> Result<()> {
-        match self.index.folders.get(folder) {
-            Some(f) if !f.trashed => Ok(()),
-            Some(_) => Err(EngineError::NotFound("The folder is in the trash".into())),
-            None => Err(EngineError::NotFound("Folder not found".into())),
+        // The whole ancestor chain must be live and reach the root:
+        // a live folder under a trashed/missing ancestor is an
+        // orphan nothing can reach, so it is not usable either.
+        let mut cursor = Some(*folder);
+        let mut hops = 0usize;
+        while let Some(current) = cursor {
+            hops += 1;
+            if hops > self.index.folders.len() + 1 {
+                return Err(state_err("The folder structure is corrupt"));
+            }
+            match self.index.folders.get(&current) {
+                Some(f) if f.trashed => {
+                    return Err(EngineError::NotFound("The folder is in the trash".into()));
+                }
+                Some(f) => {
+                    if current == ROOT_FOLDER_ID {
+                        return Ok(());
+                    }
+                    match f.parent {
+                        Some(parent) => cursor = Some(parent),
+                        None => {
+                            return Err(EngineError::NotFound(
+                                "The folder has no parent folder".into(),
+                            ));
+                        }
+                    }
+                }
+                None => return Err(EngineError::NotFound("Folder not found".into())),
+            }
         }
+        Err(EngineError::NotFound("Folder not found".into()))
+    }
+
+    fn unique_name_in(
+        &self,
+        folder: &FolderId,
+        base: &str,
+        exclude_file: Option<&FileId>,
+        exclude_folder: Option<&FolderId>,
+    ) -> String {
+        if self
+            .check_name_available(folder, base, exclude_file, exclude_folder)
+            .is_ok()
+        {
+            return base.to_string();
+        }
+        for attempt in 1..=1000u32 {
+            let suffix = if attempt == 1 {
+                " (restored)".to_string()
+            } else {
+                format!(" (restored {attempt})")
+            };
+            let (stem, ext) = match base.rfind('.') {
+                Some(dot) if dot > 0 => (&base[..dot], &base[dot..]),
+                _ => (base, ""),
+            };
+            let mut stem = stem.to_string();
+            while stem.encode_utf16().count()
+                + suffix.encode_utf16().count()
+                + ext.encode_utf16().count()
+                > 255
+                && !stem.is_empty()
+            {
+                stem.pop();
+            }
+            let candidate = format!("{stem}{suffix}{ext}");
+            if self
+                .check_name_available(folder, &candidate, exclude_file, exclude_folder)
+                .is_ok()
+            {
+                return candidate;
+            }
+        }
+        format!("restored-{}", hex(&random_id()[..8]))
     }
 
     pub fn create_folder(&mut self, parent: FolderId, name: &str, now: i64) -> Result<FolderId> {
@@ -7107,16 +7258,52 @@ impl<T: ChannelTransport> Engine<T> {
         if !file.trashed {
             return Err(state_err("The file is not in the trash"));
         }
-        let (base, folder) = (file.revision, file.folder);
-        self.check_folder_usable(&folder)?;
+        let (base, folder, name) = (file.revision, file.folder, file.name.clone());
+        if self.check_folder_usable(&folder).is_ok() {
+            self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
+            return self.journal(
+                JournalRecord::FileRestored {
+                    id,
+                    base_revision: base,
+                },
+                now,
+            );
+        }
+        // The parent folder is trashed, missing or orphaned:
+        // restoring in place would leave the file unreachable, so
+        // move it to the root and restore it in one journal batch.
+        // Authorize the source folder even when it is missing
+        // from the index: the recovery-folder and restriction
+        // checks key off the id, and skipping them would let a
+        // root-only device extract a recovery file.
         self.authorize_self(DeviceAction::Modify, Some(&folder), now)?;
-        self.journal(
-            JournalRecord::FileRestored {
+        self.authorize_self(DeviceAction::Modify, Some(&ROOT_FOLDER_ID), now)?;
+        let mut records = Vec::new();
+        let mut revision = base;
+        let root_name = self.unique_name_in(&ROOT_FOLDER_ID, &name, Some(&id), None);
+        if root_name != name {
+            records.push(JournalRecord::FileRenamed {
                 id,
-                base_revision: base,
-            },
-            now,
-        )
+                name: root_name,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("The revision has reached its limit"))?;
+        }
+        records.push(JournalRecord::FileMoved {
+            id,
+            folder: ROOT_FOLDER_ID,
+            base_revision: revision,
+        });
+        revision = revision
+            .checked_add(1)
+            .ok_or_else(|| state_err("The revision has reached its limit"))?;
+        records.push(JournalRecord::FileRestored {
+            id,
+            base_revision: revision,
+        });
+        self.journal_batch(records, now)
     }
 
     pub fn rename_file(&mut self, id: FileId, name: &str, now: i64) -> Result<()> {
@@ -7195,8 +7382,9 @@ impl<T: ChannelTransport> Engine<T> {
         if let Some(parent) = parent {
             self.check_name_available(&parent, name, None, Some(&id))?;
         } else {
-            validate_name(name)
-                .map_err(|_| EngineError::InvalidName("That name cannot be used".into()))?;
+            return Err(state_err(
+                "The folder has no parent folder; restore or move it first",
+            ));
         }
         self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
         self.journal(
@@ -7222,16 +7410,63 @@ impl<T: ChannelTransport> Engine<T> {
         if folder.trashed {
             return Err(state_err("The folder is already in the trash"));
         }
-        let (base, parent) = (folder.revision, folder.parent);
+        let parent = folder.parent;
         self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
-        self.journal(
-            JournalRecord::FolderTrashed {
-                id,
+        // Collect the whole live subtree first, then trash it in a
+        // single journal batch: a failure part-way (journal post,
+        // authorization) leaves the tree untouched instead of a
+        // half-deleted folder. Children go before their parents so
+        // each FolderTrashed applies with no live descendants.
+        let mut subtree: Vec<FolderId> = vec![id];
+        let mut subtree_set: std::collections::HashSet<FolderId> = [id].into_iter().collect();
+        let mut cursor = 0;
+        while cursor < subtree.len() {
+            let current = subtree[cursor];
+            cursor += 1;
+            if cursor > self.index.folders.len() + 1 {
+                return Err(state_err("The folder structure is corrupt"));
+            }
+            for child in self.index.folders.values() {
+                if !child.trashed && child.parent == Some(current) && subtree_set.insert(child.id) {
+                    subtree.push(child.id);
+                }
+            }
+        }
+        if self
+            .pending
+            .values()
+            .any(|pending| subtree_set.contains(&pending.entry.folder))
+        {
+            return Err(state_err(
+                "An upload into this folder is still in progress; wait for it or cancel it first",
+            ));
+        }
+        for folder_id in &subtree {
+            self.authorize_self(DeviceAction::Modify, Some(folder_id), now)?;
+        }
+        let mut records: Vec<JournalRecord> = Vec::new();
+        for file in self.index.files.values() {
+            if !file.trashed && subtree_set.contains(&file.folder) {
+                records.push(JournalRecord::FileTrashed {
+                    id: file.id,
+                    at_unix: now,
+                    base_revision: file.revision,
+                });
+            }
+        }
+        for folder_id in subtree.iter().rev() {
+            let entry = self
+                .index
+                .folders
+                .get(folder_id)
+                .ok_or_else(|| EngineError::NotFound("Folder not found".into()))?;
+            records.push(JournalRecord::FolderTrashed {
+                id: *folder_id,
                 at_unix: now,
-                base_revision: base,
-            },
-            now,
-        )
+                base_revision: entry.revision,
+            });
+        }
+        self.journal_batch(records, now)
     }
 
     pub fn restore_folder(&mut self, id: FolderId, now: i64) -> Result<()> {
@@ -7244,18 +7479,49 @@ impl<T: ChannelTransport> Engine<T> {
         if !folder.trashed {
             return Err(state_err("The folder is not in the trash"));
         }
-        let (base, parent) = (folder.revision, folder.parent);
-        if let Some(parent) = parent {
-            self.check_folder_usable(&parent)?;
+        let (base, parent, name) = (folder.revision, folder.parent, folder.name.clone());
+        let parent_usable = parent.is_some_and(|parent| self.check_folder_usable(&parent).is_ok());
+        if parent_usable {
+            self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
+            return self.journal(
+                JournalRecord::FolderRestored {
+                    id,
+                    base_revision: base,
+                },
+                now,
+            );
         }
+        // Parent trashed, missing or orphaned: restore at the root
+        // in one journal batch instead of leaving the folder
+        // unreachable inside a trashed/missing parent.
         self.authorize_folder_own_and_parent(&id, parent.as_ref(), now)?;
-        self.journal(
-            JournalRecord::FolderRestored {
+        self.authorize_self(DeviceAction::Modify, Some(&ROOT_FOLDER_ID), now)?;
+        let mut records = Vec::new();
+        let mut revision = base;
+        let root_name = self.unique_name_in(&ROOT_FOLDER_ID, &name, None, Some(&id));
+        if root_name != name {
+            records.push(JournalRecord::FolderRenamed {
                 id,
-                base_revision: base,
-            },
-            now,
-        )
+                name: root_name,
+                base_revision: revision,
+            });
+            revision = revision
+                .checked_add(1)
+                .ok_or_else(|| state_err("The revision has reached its limit"))?;
+        }
+        records.push(JournalRecord::FolderMoved {
+            id,
+            parent: ROOT_FOLDER_ID,
+            base_revision: revision,
+        });
+        revision = revision
+            .checked_add(1)
+            .ok_or_else(|| state_err("The revision has reached its limit"))?;
+        records.push(JournalRecord::FolderRestored {
+            id,
+            base_revision: revision,
+        });
+        self.journal_batch(records, now)
     }
 
     pub fn move_folder(&mut self, id: FolderId, parent: FolderId, now: i64) -> Result<()> {
@@ -7866,8 +8132,12 @@ impl<T: ChannelTransport> Engine<T> {
         len: u64,
     ) -> Result<()> {
         if let Some(current) = replacing {
+            // Same content only means "unchanged" when the stored
+            // copy is complete; an incomplete entry must be repaired
+            // by re-uploading the same content.
             if &current.manifest.plaintext_blake3 == hash
                 && current.manifest.total_plaintext_len == len
+                && entry_is_complete(current)
             {
                 return Err(EngineError::Unchanged(
                     "The content is the same; no new version needs to be uploaded".into(),
@@ -7893,10 +8163,23 @@ impl<T: ChannelTransport> Engine<T> {
             && self.pending.values().any(|p| {
                 &p.entry.manifest.plaintext_blake3 == hash
                     && p.entry.manifest.total_plaintext_len == len
+                    && Some(p.entry.id) != replacing.map(|current| current.id)
             })
         {
             return Err(EngineError::Duplicate(
                 "The same file is already in the queue; it was not uploaded again".into(),
+            ));
+        }
+        // A queued upload already owns its folder+name even though it
+        // is not in the index yet; checking only the index lets two
+        // same-name uploads race and the loser fail at finalize.
+        if self.pending.values().any(|p| {
+            p.entry.folder == folder
+                && names_collide(&p.entry.name, name)
+                && Some(p.entry.id) != replacing.map(|current| current.id)
+        }) {
+            return Err(EngineError::AlreadyExists(
+                "A file with that name is already in the upload queue".into(),
             ));
         }
         Ok(())
@@ -8631,6 +8914,32 @@ impl<T: ChannelTransport> Engine<T> {
                 return Ok(());
             }
         }
+        if !self.index.files.contains_key(&file_id) {
+            // The index may have gained the same name/content from
+            // another device while this upload was queued.
+            let name_taken = self.index.files.values().any(|f| {
+                !f.trashed && f.folder == entry.folder && names_collide(&f.name, &entry.name)
+            }) || self.index.folders.values().any(|f| {
+                !f.trashed && f.parent == Some(entry.folder) && names_collide(&f.name, &entry.name)
+            });
+            if name_taken {
+                let message = "A file with that name already exists; the upload was not applied";
+                self.fail_finalize(job_id, message);
+                return Err(EngineError::AlreadyExists(message.into()));
+            }
+            if entry.manifest.total_plaintext_len > 0
+                && self.index.files.values().any(|f| {
+                    !f.trashed
+                        && entry_is_complete(f)
+                        && f.manifest.plaintext_blake3 == entry.manifest.plaintext_blake3
+                        && f.manifest.total_plaintext_len == entry.manifest.total_plaintext_len
+                })
+            {
+                let message = "The same file already exists; the upload was not applied again";
+                self.fail_finalize(job_id, message);
+                return Err(EngineError::Duplicate(message.into()));
+            }
+        }
         let journal_result = if let Some(old) = self.index.files.get(&file_id).cloned() {
             if old.trashed {
                 let message = "The file went to the trash; the upload was not applied";
@@ -8658,7 +8967,7 @@ impl<T: ChannelTransport> Engine<T> {
                 },
                 now,
             );
-            if result.is_ok() {
+            if result.is_ok() && entry_is_complete(&old) {
                 self.versions.record_current(&old, now, now, self.device_id);
             }
             result
@@ -9117,8 +9426,10 @@ impl<T: ChannelTransport> Engine<T> {
             },
             now,
         )?;
-        self.versions
-            .record_current(&current, now, now, self.device_id);
+        if entry_is_complete(&current) {
+            self.versions
+                .record_current(&current, now, now, self.device_id);
+        }
         self.log.push(LogEntry {
             at_unix: now,
             device_id: self.device_id,
@@ -9938,6 +10249,7 @@ impl<T: ChannelTransport> Engine<T> {
                     f.id,
                     f.manifest.plaintext_blake3,
                     f.manifest.total_plaintext_len,
+                    entry_is_complete(f),
                 ));
             }
         }
@@ -10039,13 +10351,15 @@ impl<T: ChannelTransport> Engine<T> {
                         continue;
                     }
                 };
-                if let Some((_, hash, len)) = existing {
+                if let Some((_, hash, len, complete)) = existing {
                     match file
                         .try_clone()
                         .map_err(EngineError::from)
                         .and_then(hash_reader)
                     {
-                        Ok((file_hash, file_len)) if file_hash == hash && file_len == len => {
+                        Ok((file_hash, file_len))
+                            if complete && file_hash == hash && file_len == len =>
+                        {
                             continue;
                         }
                         Ok(_) => {}
@@ -10059,7 +10373,7 @@ impl<T: ChannelTransport> Engine<T> {
                     continue;
                 }
                 let result = match existing {
-                    Some((id, _, _)) => self.enqueue_replace_upload_file_handle(id, file, now),
+                    Some((id, _, _, _)) => self.enqueue_replace_upload_file_handle(id, file, now),
                     None => self.enqueue_upload_file_handle(folder, file, &name, now),
                 };
                 match result {
@@ -10220,13 +10534,15 @@ impl<T: ChannelTransport> Engine<T> {
                         continue;
                     }
                 };
-                if let Some((_, hash, len)) = existing {
+                if let Some((_, hash, len, complete)) = existing {
                     match file
                         .try_clone()
                         .map_err(EngineError::from)
                         .and_then(hash_reader)
                     {
-                        Ok((file_hash, file_len)) if file_hash == hash && file_len == len => {
+                        Ok((file_hash, file_len))
+                            if complete && file_hash == hash && file_len == len =>
+                        {
                             continue;
                         }
                         Ok(_) => {}
@@ -10243,7 +10559,7 @@ impl<T: ChannelTransport> Engine<T> {
                     let prepared = {
                         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
                         match existing {
-                            Some((id, _, _)) => {
+                            Some((id, _, _, _)) => {
                                 engine.prepare_enqueue_replace_upload_file_handle(id, file, now)?
                             }
                             None => engine
@@ -11507,6 +11823,7 @@ mod tests {
         password_wrong_ok: bool,
         password_state_changed: bool,
         fail_deletes: bool,
+        fail_snapshot_after_post: bool,
         fail_sign_out: bool,
         scan_failures_remaining: usize,
         fail_scans_after_descriptor_post: usize,
@@ -11632,6 +11949,15 @@ mod tests {
         fn post_record(&mut self, channel_id: i64, kind: &str, bytes: &[u8]) -> Result<i64> {
             if self.fail_records {
                 return Err(EngineError::Transport("The record was not sent".into()));
+            }
+            if kind == "snapshot" && self.fail_snapshot_after_post {
+                self.fail_snapshot_after_post = false;
+                self.post(
+                    channel_id,
+                    format!("{RECORD_CAPTION_PREFIX}{kind}"),
+                    bytes.to_vec(),
+                );
+                return Err(EngineError::Transport("The response was lost".into()));
             }
             let id = self.post(
                 channel_id,
@@ -15040,6 +15366,246 @@ mod tests {
         engine
             .create_folder(ROOT_FOLDER_ID, "StillWritable", 100)
             .unwrap();
+    }
+
+    #[test]
+    fn trash_folder_cascades_in_one_atomic_batch() {
+        let (mut engine, _codes) = setup_engine();
+        let photos = engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        let child = engine.create_folder(photos, "Child", 101).unwrap();
+        engine
+            .enqueue_upload(child, "a.bin", b"child data", 102)
+            .unwrap();
+        engine
+            .enqueue_upload(photos, "b.bin", b"parent data", 102)
+            .unwrap();
+        engine.run_queue(103).unwrap();
+        let journals_before = engine
+            .transport()
+            .messages
+            .iter()
+            .filter(|(_, _, caption, _)| caption.ends_with("journal"))
+            .count();
+        engine.trash_folder(photos, 200).unwrap();
+        assert!(engine.index.folders[&photos].trashed);
+        assert!(engine.index.folders[&child].trashed);
+        assert!(engine.index.files.values().all(|f| f.trashed));
+        let journals_after = engine
+            .transport()
+            .messages
+            .iter()
+            .filter(|(_, _, caption, _)| caption.ends_with("journal"))
+            .count();
+        assert_eq!(journals_after, journals_before + 1);
+
+        // A journal failure leaves the whole tree untouched.
+        let docs = engine.create_folder(ROOT_FOLDER_ID, "Docs", 300).unwrap();
+        let inner = engine.create_folder(docs, "Inner", 301).unwrap();
+        engine
+            .enqueue_upload(inner, "c.bin", b"inner data", 302)
+            .unwrap();
+        engine.run_queue(303).unwrap();
+        engine.transport().fail_records = true;
+        assert!(engine.trash_folder(docs, 400).is_err());
+        engine.transport().fail_records = false;
+        assert!(!engine.index.folders[&docs].trashed);
+        assert!(!engine.index.folders[&inner].trashed);
+        assert!(engine
+            .index
+            .files
+            .values()
+            .filter(|f| f.folder == inner)
+            .all(|f| !f.trashed));
+        engine.trash_folder(docs, 401).unwrap();
+        assert!(engine.index.folders[&docs].trashed);
+        assert!(engine.index.folders[&inner].trashed);
+    }
+
+    #[test]
+    fn restore_from_trashed_parent_lands_at_root() {
+        let (mut engine, _codes) = setup_engine();
+        let photos = engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        engine
+            .enqueue_upload(photos, "a.bin", b"photo data", 101)
+            .unwrap();
+        engine.run_queue(102).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        engine.trash_file(file_id, 200).unwrap();
+        engine.trash_folder(photos, 201).unwrap();
+        engine.restore_file(file_id, 202).unwrap();
+        let file = &engine.index.files[&file_id];
+        assert!(!file.trashed);
+        assert_eq!(file.folder, ROOT_FOLDER_ID);
+
+        let parent = engine.create_folder(ROOT_FOLDER_ID, "Parent", 300).unwrap();
+        let child = engine.create_folder(parent, "Child", 301).unwrap();
+        let _root_child = engine.create_folder(ROOT_FOLDER_ID, "Child", 302).unwrap();
+        engine.trash_folder(child, 303).unwrap();
+        engine.trash_folder(parent, 304).unwrap();
+        engine.restore_folder(child, 305).unwrap();
+        let restored = &engine.index.folders[&child];
+        assert!(!restored.trashed);
+        assert_eq!(restored.parent, Some(ROOT_FOLDER_ID));
+        assert_eq!(restored.name, "Child (restored)");
+    }
+
+    #[test]
+    fn rename_folder_case_only_and_sibling_collision() {
+        let (mut engine, _codes) = setup_engine();
+        let photos = engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        let videos = engine.create_folder(ROOT_FOLDER_ID, "Videos", 101).unwrap();
+        engine.rename_folder(photos, "PHOTOS", 102).unwrap();
+        assert_eq!(engine.index.folders[&photos].name, "PHOTOS");
+        assert!(engine.rename_folder(photos, "videos", 103).is_err());
+        assert!(engine.rename_folder(videos, "PHOTOS", 103).is_err());
+        engine.rename_folder(videos, "VIDEOS", 104).unwrap();
+        assert_eq!(engine.index.folders[&videos].name, "VIDEOS");
+    }
+
+    #[test]
+    fn duplicate_pending_name_and_finalize_recheck() {
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"first data", 100)
+            .unwrap();
+        // Same folder+name (case-insensitive) already queued, even
+        // though neither upload is in the index yet.
+        assert!(matches!(
+            engine.enqueue_upload(ROOT_FOLDER_ID, "A.BIN", b"second data", 101),
+            Err(EngineError::AlreadyExists(_))
+        ));
+        engine.run_queue(102).unwrap();
+        assert_eq!(engine.index.files.len(), 1);
+
+        // Same content arriving from elsewhere while queued is
+        // caught at finalize, and the staged upload is retained.
+        let job = engine
+            .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"shared data", 200)
+            .unwrap();
+        let mut other = engine.pending[&job].entry.clone();
+        other.id = [7u8; 16];
+        other.name = "other.bin".to_string();
+        other.part_addresses = vec![(0, 999)];
+        engine.index.files.insert(other.id, other);
+        engine.run_queue(201).unwrap();
+        assert_eq!(engine.index.files.len(), 2);
+        assert!(engine.pending.contains_key(&job));
+        assert_eq!(
+            engine.queue.job(job).unwrap().state,
+            td_core::queue::JobState::Failed
+        );
+    }
+
+    #[test]
+    fn same_content_replace_and_sync_repair_incomplete() {
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"repair me please", 100)
+            .unwrap();
+        engine.run_queue(101).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        // Complete same-content replace is still "unchanged".
+        assert!(matches!(
+            engine.enqueue_replace_upload(file_id, b"repair me please", 102),
+            Err(EngineError::Unchanged(_))
+        ));
+        // Incomplete stored copy: same content must repair it.
+        {
+            let entry = engine.index.files.get_mut(&file_id).unwrap();
+            entry.missing_parts = vec![0];
+            entry.part_addresses.clear();
+        }
+        engine
+            .enqueue_replace_upload(file_id, b"repair me please", 103)
+            .unwrap();
+        engine.run_queue(104).unwrap();
+        assert!(entry_is_complete(&engine.index.files[&file_id]));
+
+        // Sync also re-queues same-content files whose stored copy
+        // is incomplete instead of skipping them as unchanged.
+        {
+            let entry = engine.index.files.get_mut(&file_id).unwrap();
+            entry.missing_parts = vec![0];
+            entry.part_addresses.clear();
+        }
+        let dir = std::env::temp_dir().join(format!("td-sync-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), b"repair me please").unwrap();
+        let queued = engine.sync_folder_once(ROOT_FOLDER_ID, &dir, 200).unwrap();
+        assert_eq!(queued, 1);
+        engine.run_queue(201).unwrap();
+        assert!(entry_is_complete(&engine.index.files[&file_id]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_versions_are_not_checkpointed_or_seeded() {
+        let (mut engine, _codes) = setup_engine();
+        engine
+            .enqueue_upload(ROOT_FOLDER_ID, "a.bin", b"version one", 100)
+            .unwrap();
+        engine.run_queue(101).unwrap();
+        let file_id = *engine.index.files.keys().next().unwrap();
+        engine
+            .enqueue_replace_upload(file_id, b"version two", 102)
+            .unwrap();
+        engine.run_queue(103).unwrap();
+        assert_eq!(engine.versions.versions_of(&file_id).len(), 1);
+
+        let entry = engine.index.files[&file_id].clone();
+        let incomplete = FileVersion {
+            file_id,
+            revision: 50,
+            manifest: entry.manifest.clone(),
+            wrapped_file_key: entry.wrapped_file_key.clone(),
+            part_addresses: Vec::new(),
+            created_unix: 104,
+            superseded_unix: 105,
+            device_id: engine.device_id,
+        };
+        let mut dummy = entry.clone();
+        dummy.revision = 50;
+        dummy.part_addresses.clear();
+        dummy.missing_parts = vec![0];
+        engine
+            .versions
+            .record_current(&dummy, 104, 105, engine.device_id);
+        let checkpoint = encode_checkpoint(
+            &engine.devices,
+            &engine.versions,
+            &engine.index,
+            &engine.pending_purges,
+        );
+        let seed = decode_checkpoint(&checkpoint).unwrap();
+        assert!(seed.versions.iter().all(version_is_complete));
+        assert!(seed.versions.iter().all(|v| v.revision != 50));
+        assert_eq!(seed.versions.len(), 1);
+
+        // A poisoned seed from an older checkpoint does not block
+        // the version store either.
+        let poisoned = CheckpointSeed {
+            devices: engine.devices.clone(),
+            versions: vec![incomplete],
+            pending_purges: Default::default(),
+        };
+        let sim_index = engine.index.clone();
+        engine.rebuild_versions_and_devices(&[], Some((poisoned, sim_index, 200)));
+        assert!(engine.versions.versions_of(&file_id).is_empty());
+    }
+
+    #[test]
+    fn snapshot_lost_response_is_verified_not_reused() {
+        let (mut engine, _codes) = setup_engine();
+        engine.create_folder(ROOT_FOLDER_ID, "Photos", 100).unwrap();
+        let sequence_before = engine.snapshot_sequence;
+        engine.transport().fail_snapshot_after_post = true;
+        engine.post_snapshot(1_700_000_000).unwrap();
+        assert_eq!(engine.snapshot_sequence, sequence_before + 1);
+        engine.post_snapshot(1_700_000_100).unwrap();
+        assert_eq!(engine.snapshot_sequence, sequence_before + 2);
+        engine.sync_from_channel().unwrap();
+        assert!(!engine.index_incomplete, "{:?}", engine.last_error);
     }
 
     #[test]

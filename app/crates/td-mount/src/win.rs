@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
@@ -18,7 +18,7 @@ use crate::ipc::{
 };
 use crate::{
     continuation_allowed, fold_component, volume_capacity, volume_free, wildcard_match,
-    CallerCache, CallerGate, Node, NodeKind, OpenPaths, PendingCleanup, VfsError,
+    CallerCache, CallerGate, CleanupAction, Node, NodeKind, OpenPaths, PendingCleanup, VfsError,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -476,6 +476,16 @@ pub struct WinFs {
     sd_cache: Mutex<Option<(String, Vec<u8>)>>,
     caller_cache: Mutex<CallerCache>,
     open_paths: Mutex<OpenPaths>,
+    /// Serializes path resolution against rename and
+    /// delete-on-close, mirroring the FUSE adapter: a flush
+    /// or write that snapshotted the old path while a rename
+    /// was in flight would act on a name that no longer
+    /// holds the staged file. Rename and the deleting
+    /// cleanup take the write side; operations that resolve
+    /// a handle to a path and act on it take the read side,
+    /// so parallel writes and cleanup flushes still run
+    /// through the pooled pipe clients concurrently.
+    path_serial: RwLock<()>,
 }
 
 fn build_security_descriptor(owner_sid: Option<&str>) -> Vec<u8> {
@@ -535,6 +545,7 @@ impl WinFs {
             sd_cache: Mutex::new(None),
             caller_cache: Mutex::new(CallerCache::new()),
             open_paths: Mutex::new(OpenPaths::new()),
+            path_serial: RwLock::new(()),
         }
     }
 
@@ -807,7 +818,12 @@ impl WinFs {
         let mut backend = client.clone();
         let mut removed = Vec::new();
         pending.retry_deletes(|path, directory| {
-            let ok = backend.remove(path, directory).is_ok();
+            // Already gone is the goal state, not a failure
+            // to retry forever while the path stays blocked.
+            let ok = matches!(
+                backend.remove(path, directory),
+                Ok(()) | Err(VfsError::NotFound)
+            );
             if ok {
                 removed.push(path.to_string());
             }
@@ -816,11 +832,87 @@ impl WinFs {
         pending.retry_flushes(|path| backend.flush(path).is_ok());
         drop(pending);
         if !removed.is_empty() {
-            let mut open = self.open_paths.lock().unwrap_or_else(|e| e.into_inner());
-            for path in &removed {
-                open.detach(path);
+            let mut ready_parents = Vec::new();
+            {
+                let mut open = self.open_paths.lock().unwrap_or_else(|e| e.into_inner());
+                for path in &removed {
+                    open.detach(path);
+                    open.clear_delete_pending(path);
+                }
+                // Removing the last child can make pending
+                // parent (and grandparent) deletes ready.
+                ready_parents = open.any_ready_pending_deletes();
+            }
+            if !ready_parents.is_empty() {
+                let mut pending = self
+                    .pending_cleanup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (parent, directory) in ready_parents {
+                    pending.enqueue_delete(parent, directory);
+                }
             }
         }
+    }
+
+    fn path_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.path_serial.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn path_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.path_serial.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue every pending delete that became ready, e.g. a
+    /// parent directory whose last child handle just closed
+    /// normally. Without this the parent stays delete-pending
+    /// (and blocked) until the service restarts, because the
+    /// child's own cleanup is a plain flush.
+    fn enqueue_ready_pending_deletes(&self, own: Option<(&str, bool)>) {
+        let ready = self
+            .open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .any_ready_pending_deletes();
+        if ready.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .pending_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = own;
+        for (path, directory) in ready {
+            pending.enqueue_delete(path, directory);
+        }
+    }
+
+    /// A delete-pending path stays blocked until its queued
+    /// remove succeeds; give that remove a chance to run
+    /// before refusing an open/create/rename on it.
+    fn try_retry_pending_cleanup(&self) {
+        if !self.caller_gate().may_enqueue_cleanup() {
+            return;
+        }
+        if let BackendSnapshot::App(client) = self.ensure_backend() {
+            self.retry_pending_cleanup(&client, false);
+        }
+    }
+
+    fn delete_pending_blocks(&self, path: &str) -> bool {
+        let blocked = self
+            .open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_pending_blocks(path);
+        if !blocked {
+            return false;
+        }
+        self.try_retry_pending_cleanup();
+        self.open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_pending_blocks(path)
     }
 
     fn security_descriptor(&self) -> Vec<u8> {
@@ -1011,7 +1103,18 @@ fn set_dir_name(info: &mut DirInfo<255>, name: &str) -> Result<()> {
     info.set_name_raw(wide.as_slice())
 }
 
+fn delete_pending_error() -> FspError {
+    // STATUS_DELETE_PENDING
+    FspError::NTSTATUS(0xC000_0056u32 as i32)
+}
+
 fn fsp_error(err: VfsError) -> FspError {
+    // The winfsp crate's IO mapping has no DirectoryNotEmpty
+    // arm and falls back to STATUS_UNEXPECTED_IO_ERROR, so
+    // report STATUS_DIRECTORY_NOT_EMPTY directly.
+    if err == VfsError::DirectoryNotEmpty {
+        return FspError::NTSTATUS(0xC000_0101u32 as i32);
+    }
     let kind = match err {
         VfsError::NotFound => io::ErrorKind::NotFound,
         VfsError::NotDirectory => io::ErrorKind::NotADirectory,
@@ -1035,7 +1138,16 @@ impl FileSystemContext for WinFs {
         sd_buffer: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        let _serial = self.path_read();
         let path = to_path(file_name);
+        if self
+            .open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_pending_blocks(&path)
+        {
+            return Err(delete_pending_error());
+        }
         let node = self
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
@@ -1068,7 +1180,11 @@ impl FileSystemContext for WinFs {
         _granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> Result<Self::FileContext> {
+        let _serial = self.path_read();
         let path = to_path(file_name);
+        if self.delete_pending_blocks(&path) {
+            return Err(delete_pending_error());
+        }
         let node = self
             .read_op(|backend| backend.lookup(&path))
             .map_err(fsp_error)?;
@@ -1099,7 +1215,11 @@ impl FileSystemContext for WinFs {
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut OpenFileInfo,
     ) -> Result<Self::FileContext> {
+        let _serial = self.path_read();
         let path = to_path(file_name);
+        if self.delete_pending_blocks(&path) {
+            return Err(delete_pending_error());
+        }
         let directory = create_options & FILE_DIRECTORY_FILE != 0;
         let node = self
             .write_op(|backend| backend.create(&path, directory))
@@ -1118,45 +1238,102 @@ impl FileSystemContext for WinFs {
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        if !self.caller_gate().may_enqueue_cleanup() {
-            return;
-        }
-        let pending = *context
+        let own_pending = *context
             .delete_pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if pending || FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
-            let Ok(path) = context.path() else {
-                return;
-            };
-            if self
-                .write_op(|backend| backend.remove(&path, context.directory))
-                .is_err()
-            {
+            .unwrap_or_else(|e| e.into_inner())
+            || FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
+        let Ok(path) = context.path() else {
+            self.open_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_cleanup(&context.path);
+            self.enqueue_ready_pending_deletes(None);
+            return;
+        };
+        if !self.caller_gate().may_enqueue_cleanup() {
+            // A denied caller must not act on the file, but
+            // its handle is closing: record that so it does
+            // not block a pending delete forever, and queue
+            // the delete if this was the last handle.
+            self.open_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_cleanup(&context.path);
+            self.enqueue_ready_pending_deletes(Some((&path, context.directory)));
+            return;
+        }
+        // Decide under the read side so a racing rename
+        // cannot move the file between the path snapshot and
+        // the decision. Delete-on-close only runs at the
+        // last handle's cleanup; earlier cleanups record it
+        // pending and leave the staged file for the handles
+        // still using it.
+        let action = {
+            let _serial = self.path_read();
+            let action = self
+                .open_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cleanup_action(
+                    &path,
+                    &context.path,
+                    own_pending && path != "/",
+                    context.directory,
+                );
+            if action == CleanupAction::Flush && !context.directory {
+                if self.write_op(|backend| backend.flush(&path)).is_err() {
+                    self.pending_cleanup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .enqueue_flush(path.clone());
+                }
+            }
+            action
+        };
+        if action != CleanupAction::Delete {
+            self.enqueue_ready_pending_deletes(Some((&path, context.directory)));
+            return;
+        }
+        // The pending record blocks opens and renames of the
+        // path while the read side is dropped, so the path
+        // is stable until the write side is held. Re-decide
+        // there in case another handle appeared meanwhile.
+        let _serial = self.path_write();
+        let action = self
+            .open_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleanup_action(&path, &context.path, true, context.directory);
+        if action != CleanupAction::Delete {
+            return;
+        }
+        match self.write_op(|backend| backend.remove(&path, context.directory)) {
+            Ok(()) | Err(VfsError::NotFound) => {
+                {
+                    let mut open = self.open_paths.lock().unwrap_or_else(|e| e.into_inner());
+                    open.detach_except(&path, Some(&context.path));
+                    open.clear_delete_pending(&path);
+                }
+                // Removing the last child can make pending
+                // parent (and grandparent) deletes ready;
+                // queue every one, not just the first, or
+                // the outer remove wedges on the inner.
+                self.enqueue_ready_pending_deletes(None);
+            }
+            Err(_) => {
+                // Keep the pending record: the path stays
+                // blocked until the queued remove succeeds.
                 self.pending_cleanup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .enqueue_delete(path, context.directory);
-            } else {
-                self.open_paths
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .detach_except(&path, Some(&context.path));
-            }
-        } else if !context.directory {
-            let Ok(path) = context.path() else {
-                return;
-            };
-            if self.write_op(|backend| backend.flush(&path)).is_err() {
-                self.pending_cleanup
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .enqueue_flush(path);
             }
         }
     }
 
     fn flush(&self, context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> Result<()> {
+        let _serial = self.path_read();
         if let Some(context) = context {
             let path = context.path()?;
             if !context.directory {
@@ -1172,6 +1349,7 @@ impl FileSystemContext for WinFs {
     }
 
     fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> Result<()> {
+        let _serial = self.path_read();
         let path = context.path()?;
         let node = self
             .read_op(|backend| backend.lookup(&path))
@@ -1190,6 +1368,7 @@ impl FileSystemContext for WinFs {
         file_info: &mut FileInfo,
     ) -> Result<()> {
         let _ = allocation_size;
+        let _serial = self.path_read();
         let path = context.path()?;
         self.write_op(|backend| backend.truncate(&path, 0))
             .map_err(fsp_error)?;
@@ -1207,6 +1386,7 @@ impl FileSystemContext for WinFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> Result<u32> {
+        let _serial = self.path_read();
         if !marker.is_none() {
             // Continuation page: entries are cached from the
             // first page, so re-check locked/caller now; a lock
@@ -1267,6 +1447,16 @@ impl FileSystemContext for WinFs {
     ) -> Result<()> {
         let from = to_path(file_name);
         let to = to_path(new_file_name);
+        if self.delete_pending_blocks(&from) || self.delete_pending_blocks(&to) {
+            return Err(delete_pending_error());
+        }
+        let _serial = self.path_write();
+        {
+            let open = self.open_paths.lock().unwrap_or_else(|e| e.into_inner());
+            if open.delete_pending_blocks_rename(&from) || open.delete_pending_blocks(&to) {
+                return Err(delete_pending_error());
+            }
+        }
         self.write_op(|backend| backend.rename(&from, &to, replace_if_exists))
             .map_err(fsp_error)?;
         // handle detached.
@@ -1287,6 +1477,7 @@ impl FileSystemContext for WinFs {
         _last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> Result<()> {
+        let _serial = self.path_read();
         let path = context.path()?;
         let node = self
             .read_op(|backend| backend.lookup(&path))
@@ -1301,6 +1492,7 @@ impl FileSystemContext for WinFs {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> Result<()> {
+        let _serial = self.path_read();
         let path = context.path()?;
         if delete_file && path == "/" {
             return Err(fsp_error(VfsError::InvalidName));
@@ -1336,6 +1528,7 @@ impl FileSystemContext for WinFs {
         set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> Result<()> {
+        let _serial = self.path_read();
         let path = context.path()?;
         let target = if set_allocation_size {
             let node = self
@@ -1355,6 +1548,7 @@ impl FileSystemContext for WinFs {
     }
 
     fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<u32> {
+        let _serial = self.path_read();
         let size = buffer.len().min(u32::MAX as usize) as u32;
         let path = context.path()?;
         let data = self
@@ -1374,6 +1568,7 @@ impl FileSystemContext for WinFs {
         constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> Result<u32> {
+        let _serial = self.path_read();
         let path = context.path()?;
         let written = self
             .write_op(|backend| {
