@@ -12,13 +12,14 @@ use winfsp::{FspError, Result, U16CStr};
 use winfsp_sys::FspFileSystemOperationProcessIdF;
 
 use crate::ipc::{
-    normalize_path, owner_pipe_candidates, pipe_sid_from_name, pipe_wait_timeout_ms, AppOffBackend,
-    AppState, DriveBackend, IpcClient, OwnerPin, PIPE_CONNECT_TIMEOUT, PIPE_HANDSHAKE_TIMEOUT,
-    PIPE_NAME_PREFIX,
+    deadline_remaining_ms, normalize_path, owner_pipe_candidates, pipe_sid_from_name,
+    pipe_wait_timeout_ms, wide_path_eq_ignore_ascii_case, AppOffBackend, AppState, DriveBackend,
+    IpcClient, OwnerPin, PIPE_CONNECT_TIMEOUT, PIPE_HANDSHAKE_TIMEOUT, PIPE_NAME_PREFIX,
 };
 use crate::{
-    continuation_allowed, fold_component, volume_capacity, volume_free, wildcard_match,
-    CallerCache, CallerGate, CleanupAction, Node, NodeKind, OpenPaths, PendingCleanup, VfsError,
+    continuation_allowed, fold_component, unix_to_filetime, volume_capacity, volume_free,
+    wildcard_match, CallerCache, CallerGate, CleanupAction, Node, NodeKind, OpenPaths,
+    PendingCleanup, VfsError,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -29,7 +30,19 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 struct PipeStream {
     handle: *mut c_void,
     event: *mut c_void,
-    timeout_ms: Arc<AtomicU64>,
+    /// Epoch-millis deadline for the current request
+    /// frame. The timeout setter arms it once per frame;
+    /// every chunk wait spends from the same budget, so
+    /// a peer dripping bytes cannot stretch the timeout
+    /// chunk by chunk while holding the client lock.
+    deadline_ms: Arc<AtomicU64>,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 unsafe impl Send for PipeStream {}
@@ -48,15 +61,20 @@ impl PipeStream {
             Ok(Self {
                 handle,
                 event,
-                timeout_ms: Arc::new(AtomicU64::new(PIPE_HANDSHAKE_TIMEOUT.as_millis() as u64)),
+                deadline_ms: Arc::new(AtomicU64::new(
+                    now_epoch_ms() + PIPE_HANDSHAKE_TIMEOUT.as_millis() as u64,
+                )),
             })
         }
     }
 
     fn timeout_setter(&self) -> Arc<dyn Fn(std::time::Duration) + Send + Sync> {
-        let timeout_ms = self.timeout_ms.clone();
+        let deadline_ms = self.deadline_ms.clone();
         Arc::new(move |timeout| {
-            timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
+            deadline_ms.store(
+                now_epoch_ms() + timeout.as_millis() as u64,
+                Ordering::Relaxed,
+            );
         })
     }
 
@@ -90,8 +108,17 @@ impl PipeStream {
             if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(err);
             }
-            let timeout_ms = self.timeout_ms.load(Ordering::Relaxed);
-            let timeout_ms = u32::try_from(timeout_ms).unwrap_or(u32::MAX - 1);
+            let Some(timeout_ms) =
+                deadline_remaining_ms(self.deadline_ms.load(Ordering::Relaxed), now_epoch_ms())
+            else {
+                CancelIoEx(self.handle, &overlapped);
+                let mut ignored: u32 = 0;
+                GetOverlappedResult(self.handle, &overlapped, &mut ignored, 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Tele Stash app pipe did not respond",
+                ));
+            };
             match WaitForSingleObject(self.event, timeout_ms) {
                 WAIT_OBJECT_0 => {
                     if GetOverlappedResult(self.handle, &overlapped, &mut transferred, 0) == 0 {
@@ -200,9 +227,9 @@ fn process_handle_user_sid(process: *mut c_void) -> Option<String> {
         while *sid_string.add(len) != 0 {
             len += 1;
         }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
+        let sid = String::from_utf16(std::slice::from_raw_parts(sid_string, len)).ok();
         LocalFree(sid_string as _);
-        Some(sid)
+        sid
     }
 }
 
@@ -385,12 +412,18 @@ fn connect_one_pipe(
                 "pipe server could not be verified",
             ));
         }
-        let server_exe = String::from_utf16_lossy(&buf[..len as usize]);
-        let expected = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("TeleStash.exe")));
-        let matches =
-            expected.is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(&server_exe));
+        let expected: Option<Vec<u16>> = std::env::current_exe().ok().and_then(|e| {
+            e.parent().map(|dir| {
+                use std::os::windows::ffi::OsStrExt;
+                dir.join("TeleStash.exe")
+                    .as_os_str()
+                    .encode_wide()
+                    .collect()
+            })
+        });
+        let matches = expected.is_some_and(|expected| {
+            wide_path_eq_ignore_ascii_case(&buf[..len as usize], &expected)
+        });
         if !matches {
             CloseHandle(process);
             return Err(io::Error::new(
@@ -566,7 +599,7 @@ impl WinFs {
 
     fn ensure_backend_inner(&self, force_state_refresh: bool) -> BackendSnapshot {
         let primary = {
-            let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            let backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
             if backend.is_off() {
                 if self.owner_pin_invalid {
                     return backend.snapshot();
@@ -578,15 +611,33 @@ impl WinFs {
                 let due = last
                     .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
                     .unwrap_or(true);
-                if due {
-                    *last = Some(std::time::Instant::now());
-                    drop(last);
-                    let preferred = self
-                        .owner_sid
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Ok((file, claimed_sid)) = connect_verified_pipe(preferred.as_deref()) {
+                if !due {
+                    return backend.snapshot();
+                }
+                // Claim this attempt, then drop every lock
+                // before connecting: the pipe connect plus
+                // Hello handshake can take seconds, and
+                // holding the backend mutex through it
+                // stalled every other operation (and the
+                // teardown path) behind one reconnect.
+                // Other callers see the claim in
+                // last_connect_try and serve the off
+                // snapshot instead of queueing.
+                *last = Some(std::time::Instant::now());
+                drop(last);
+                let preferred = self
+                    .owner_sid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                drop(backend);
+                if let Ok((file, claimed_sid)) = connect_verified_pipe(preferred.as_deref()) {
+                    // Handshake first, pin second: the
+                    // owner pin is permanent, so it is only
+                    // written once the claimant has proved
+                    // it speaks the protocol, not merely
+                    // that a verified exe owns the pipe.
+                    if let Ok(client) = connect_client(file) {
                         let claim_ok = match &preferred {
                             Some(owner) => owner == &claimed_sid,
                             None => self
@@ -607,7 +658,9 @@ impl WinFs {
                                 }
                                 *owner = Some(claimed_sid);
                             }
-                            if let Ok(client) = connect_client(file) {
+                            let mut backend =
+                                self.backend.lock().unwrap_or_else(|e| e.into_inner());
+                            if backend.is_off() {
                                 *backend = match client.state() {
                                     AppState::Ready => Backend::App(Arc::new(client)),
                                     AppState::Locked => {
@@ -616,10 +669,15 @@ impl WinFs {
                                 };
                                 self.clear_client_pool();
                             }
+                            return backend.snapshot();
                         }
                     }
                 }
-                return backend.snapshot();
+                return self
+                    .backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot();
             }
             match &*backend {
                 Backend::App(client) => client.clone(),
@@ -735,19 +793,26 @@ impl WinFs {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let connected = owner.as_deref().and_then(|owner| {
+            // A few quick retries cover the accept-loop
+            // race (previous instance not yet replaced).
+            // A connect that already burned its full busy
+            // timeout, or a handshake that failed, will
+            // not succeed by repeating it five times while
+            // this operation stalls; fall back to the
+            // primary client instead.
             for attempt in 0..5 {
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                let Some((file, claimed_sid)) = connect_verified_pipe(Some(owner)).ok() else {
-                    continue;
+                let (file, claimed_sid) = match connect_verified_pipe(Some(owner)) {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => return None,
+                    Err(_) => continue,
                 };
                 if claimed_sid != owner {
                     return None;
                 }
-                if let Ok(client) = connect_client(file) {
-                    return Some(client);
-                }
+                return connect_client(file).ok();
             }
             None
         });
@@ -801,21 +866,28 @@ impl WinFs {
     }
 
     fn retry_pending_cleanup(&self, client: &Arc<IpcClient<PipeStream>>, try_only: bool) {
-        let mut pending = if try_only {
-            match self.pending_cleanup.try_lock() {
-                Ok(pending) => pending,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
+        // Take the queue and drop its lock before the IPC
+        // calls: holding it through removes/flushes (each
+        // up to the IO timeout) stalled every enqueue
+        // behind this retry. Failures merge back after.
+        let mut pending = {
+            let mut queue = if try_only {
+                match self.pending_cleanup.try_lock() {
+                    Ok(queue) => queue,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return,
+                }
+            } else {
+                self.pending_cleanup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            };
+            if queue.is_empty() {
+                return;
             }
-        } else {
-            self.pending_cleanup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            queue.take_all()
         };
-        if pending.is_empty() {
-            return;
-        }
-        let mut backend = client.clone();
+        let backend = client.clone();
         let mut removed = Vec::new();
         pending.retry_deletes(|path, directory| {
             // Already gone is the goal state, not a failure
@@ -830,7 +902,12 @@ impl WinFs {
             ok
         });
         pending.retry_flushes(|path| backend.flush(path).is_ok());
-        drop(pending);
+        if !pending.is_empty() {
+            self.pending_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .merge(pending);
+        }
         if !removed.is_empty() {
             let mut ready_parents = Vec::new();
             {
@@ -844,12 +921,12 @@ impl WinFs {
                 ready_parents = open.any_ready_pending_deletes();
             }
             if !ready_parents.is_empty() {
-                let mut pending = self
+                let mut queue = self
                     .pending_cleanup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 for (parent, directory) in ready_parents {
-                    pending.enqueue_delete(parent, directory);
+                    queue.enqueue_delete(parent, directory);
                 }
             }
         }
@@ -996,21 +1073,21 @@ impl WinFs {
 
     fn read_op<T>(
         &self,
-        op: impl Fn(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
+        op: impl Fn(&dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         self.run_op(op, false)
     }
 
     fn write_op<T>(
         &self,
-        op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
+        op: impl FnOnce(&dyn DriveBackend) -> std::result::Result<T, VfsError>,
     ) -> std::result::Result<T, VfsError> {
         self.run_op(op, true)
     }
 
     fn run_op<T>(
         &self,
-        op: impl FnOnce(&mut dyn DriveBackend) -> std::result::Result<T, VfsError>,
+        op: impl FnOnce(&dyn DriveBackend) -> std::result::Result<T, VfsError>,
         write: bool,
     ) -> std::result::Result<T, VfsError> {
         let snapshot = self.ensure_backend();
@@ -1018,20 +1095,20 @@ impl WinFs {
             return Err(VfsError::ReadOnly);
         }
         match snapshot {
-            BackendSnapshot::Off(mut off) => op(&mut off),
+            BackendSnapshot::Off(off) => op(&off),
             BackendSnapshot::App(primary) => {
                 let checked = match self.checkout_client(&primary) {
                     Checkout::Locked => {
-                        let mut off = AppOffBackend { locked: true };
-                        return op(&mut off);
+                        let off = AppOffBackend { locked: true };
+                        return op(&off);
                     }
                     Checkout::Client(checked) => checked,
                 };
                 if write || checked.pooled {
                     self.retry_pending_cleanup(&checked.client, !write);
                 }
-                let mut backend = checked.client.clone();
-                let result = op(&mut backend);
+                let backend = checked.client.clone();
+                let result = op(&backend);
                 if result.is_err() && checked.client.disconnected() {
                     self.transition_off(false, Some(&primary));
                 }
@@ -1059,8 +1136,14 @@ impl WinFileContext {
     }
 }
 
-fn to_path(file_name: &U16CStr) -> String {
-    normalize_path(&file_name.to_string_lossy())
+fn to_path(file_name: &U16CStr) -> Result<String> {
+    // Strict, never lossy: an unpaired surrogate in a
+    // Win32 name would become U+FFFD, and two different
+    // names could collide onto the same stored file.
+    let text = file_name
+        .to_string()
+        .map_err(|_| fsp_error(VfsError::InvalidName))?;
+    Ok(normalize_path(&text))
 }
 
 fn attributes(node: &Node, read_only: bool) -> u32 {
@@ -1074,15 +1157,6 @@ fn attributes(node: &Node, read_only: bool) -> u32 {
             }
         }
     }
-}
-
-fn unix_to_filetime(unix: i64) -> u64 {
-    if unix <= 0 {
-        return 0;
-    }
-    (unix as u64)
-        .saturating_add(11_644_473_600)
-        .saturating_mul(10_000_000)
 }
 
 fn fill_info(info: &mut FileInfo, node: &Node, read_only: bool) {
@@ -1139,7 +1213,7 @@ impl FileSystemContext for WinFs {
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
         let _serial = self.path_read();
-        let path = to_path(file_name);
+        let path = to_path(file_name)?;
         if self
             .open_paths
             .lock()
@@ -1181,7 +1255,7 @@ impl FileSystemContext for WinFs {
         file_info: &mut OpenFileInfo,
     ) -> Result<Self::FileContext> {
         let _serial = self.path_read();
-        let path = to_path(file_name);
+        let path = to_path(file_name)?;
         if self.delete_pending_blocks(&path) {
             return Err(delete_pending_error());
         }
@@ -1216,7 +1290,7 @@ impl FileSystemContext for WinFs {
         file_info: &mut OpenFileInfo,
     ) -> Result<Self::FileContext> {
         let _serial = self.path_read();
-        let path = to_path(file_name);
+        let path = to_path(file_name)?;
         if self.delete_pending_blocks(&path) {
             return Err(delete_pending_error());
         }
@@ -1400,7 +1474,14 @@ impl FileSystemContext for WinFs {
             }
         }
         if marker.is_none() {
-            let pattern = pattern.map(|p| p.to_string_lossy());
+            let pattern = match pattern {
+                Some(pattern) => Some(
+                    pattern
+                        .to_string()
+                        .map_err(|_| fsp_error(VfsError::InvalidName))?,
+                ),
+                None => None,
+            };
             let matches = |name: &str| match &pattern {
                 None => true,
                 Some(pattern) => wildcard_match(pattern, name),
@@ -1445,8 +1526,8 @@ impl FileSystemContext for WinFs {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> Result<()> {
-        let from = to_path(file_name);
-        let to = to_path(new_file_name);
+        let from = to_path(file_name)?;
+        let to = to_path(new_file_name)?;
         if self.delete_pending_blocks(&from) || self.delete_pending_blocks(&to) {
             return Err(delete_pending_error());
         }

@@ -10,8 +10,16 @@ pub fn pipe_name_for_sid(sid: &str) -> Option<String> {
     let valid = sid.strip_prefix("S-").is_some_and(|rest| {
         let parts: Vec<&str> = rest.split('-').collect();
         let number = |part: &str, max: u64| {
+            // Canonical SIDs (ConvertSidToStringSidW output)
+            // never carry leading zeros. Accepting them let
+            // a pipe name or stored pin spell the same SID
+            // a second way that exact string compares
+            // against the canonical form then never match:
+            // the drive silently never connects, or an
+            // impostor pipe squats the variant name.
             !part.is_empty()
                 && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
                 && part.parse::<u64>().is_ok_and(|value| value <= max)
         };
         (3..=17).contains(&parts.len())
@@ -76,11 +84,42 @@ pub fn pipe_wait_timeout_ms(remaining: std::time::Duration) -> Option<u32> {
 pub const PIPE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// Milliseconds left until an epoch-millis deadline, for
+/// the pipe transport: one deadline covers a whole frame,
+/// so a peer dripping a byte at a time cannot stretch a
+/// 180s timeout forever chunk by chunk. None once the
+/// deadline has passed.
+pub fn deadline_remaining_ms(deadline_ms: u64, now_ms: u64) -> Option<u32> {
+    let remaining = deadline_ms.checked_sub(now_ms)?;
+    if remaining == 0 {
+        return None;
+    }
+    Some(remaining.min(u32::MAX as u64 - 1) as u32)
+}
+
+/// Case-insensitive (ASCII) equality of two UTF-16 paths
+/// without a lossy conversion: `to_string_lossy` maps
+/// every unpaired surrogate to U+FFFD, so two different
+/// exe paths could compare equal after conversion.
+pub fn wide_path_eq_ignore_ascii_case(a: &[u16], b: &[u16]) -> bool {
+    let fold = |unit: u16| {
+        if (0x41..=0x5a).contains(&unit) {
+            unit + 0x20
+        } else {
+            unit
+        }
+    };
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| fold(*x) == fold(*y))
+}
+
 pub fn pipe_sid_from_name(name: &str) -> Option<&str> {
     let sid = name.strip_prefix(PIPE_NAME_PREFIX)?;
     pipe_name_for_sid(sid).map(|_| sid)
 }
-pub const PROTOCOL_VERSION: u16 = 6;
+/// Version 7 carries each node's inode on the wire;
+/// before that the service saw ino 0 for every file, so
+/// WinFsp index numbers all collided.
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,6 +422,7 @@ fn put_node(out: &mut Vec<u8>, node: &Node) {
     });
     out.extend_from_slice(&node.size.to_le_bytes());
     out.extend_from_slice(&node.modified_unix.to_le_bytes());
+    out.extend_from_slice(&node.ino.to_le_bytes());
     put_str(out, &node.name);
 }
 
@@ -394,9 +434,10 @@ fn get_node(r: &mut Reader) -> io::Result<Node> {
     };
     let size = r.u64()?;
     let modified_unix = r.i64()?;
+    let ino = r.u64()?;
     let name = r.string()?;
     Ok(Node {
-        ino: 0,
+        ino,
         kind,
         size,
         name,
@@ -467,7 +508,7 @@ pub fn decode_response(payload: &[u8]) -> io::Result<Response> {
         2 => Response::Node(get_node(&mut r)?),
         3 => {
             let count = r.u32()? as usize;
-            if count > (payload.len() - r.pos) / 21 + 1 {
+            if count > (payload.len() - r.pos) / 29 + 1 {
                 return Err(bad_frame());
             }
             let mut entries = Vec::with_capacity(count.min(4096));
@@ -500,7 +541,17 @@ const READDIR_PAGE_MAX_ENTRIES: usize = 8192;
 /// returned whenever any remain, even if its name alone
 /// exceeds the page budget. The returned cursor is the last
 /// name when more entries remain, else None.
-pub fn entries_page(mut entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, Option<String>) {
+pub fn entries_page(entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, Option<String>) {
+    entries_page_from_sorted(&sort_entries(entries), after)
+}
+
+/// Sort a listing into paging order once. A client paging a
+/// huge folder asks page after page; re-sorting and
+/// re-folding every name for each page made the whole
+/// listing quadratic in the folder size, so the server
+/// caches this sorted form per connection and slices pages
+/// out of it with `entries_page_from_sorted`.
+pub fn sort_entries(mut entries: Vec<Node>) -> Vec<Node> {
     entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     // Names are unique per folder under case folding, but a
     // corrupt or merged index can hand back duplicates. The
@@ -510,6 +561,14 @@ pub fn entries_page(mut entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, 
     // so serve each folded name once, first copy wins.
     let mut seen = std::collections::HashSet::new();
     entries.retain(|entry| seen.insert(fold_component(&entry.name)));
+    entries
+}
+
+/// One page out of a `sort_entries` listing.
+pub fn entries_page_from_sorted(
+    entries: &[Node],
+    after: Option<&str>,
+) -> (Vec<Node>, Option<String>) {
     let start = match after {
         None => 0,
         Some(after) => entries.partition_point(|e| e.name.as_bytes() <= after.as_bytes()),
@@ -517,10 +576,11 @@ pub fn entries_page(mut entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, 
     let mut page = Vec::new();
     // Frame header plus the trailing cursor field.
     let mut est = 1 + 4 + 1 + 4;
-    for entry in entries.into_iter().skip(start) {
-        // Node encoding: kind + size + mtime + name length + name,
-        // plus room for this name repeated as the cursor.
-        let cost = 21 + entry.name.len() * 2;
+    for entry in &entries[start..] {
+        // Node encoding: kind + size + mtime + ino + name
+        // length + name, plus room for this name repeated
+        // as the cursor.
+        let cost = 29 + entry.name.len() * 2;
         if !page.is_empty()
             && (page.len() >= READDIR_PAGE_MAX_ENTRIES || est + cost > READDIR_PAGE_BYTES)
         {
@@ -528,7 +588,7 @@ pub fn entries_page(mut entries: Vec<Node>, after: Option<&str>) -> (Vec<Node>, 
             return (page, next);
         }
         est += cost;
-        page.push(entry);
+        page.push(entry.clone());
     }
     (page, None)
 }
@@ -571,12 +631,15 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     Ok(payload)
 }
 
+/// All methods take `&self`: implementations synchronize
+/// internally, so a long write never holds a lock that
+/// blocks lookups or the Hello state refresh behind it.
 pub trait DriveBackend {
     fn lookup(&self, path: &str) -> Result<Node, VfsError>;
     fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError>;
     fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError>;
-    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
-    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
+    fn write_constrained(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         let size = self.lookup(path)?.size;
         let len = constrained_write_len(offset, data.len(), size, true);
         if len == 0 {
@@ -584,14 +647,14 @@ pub trait DriveBackend {
         }
         self.write(path, offset, &data[..len])
     }
-    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_append(&self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
         let size = self.lookup(path)?.size;
         self.write(path, size, data)
     }
-    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError>;
-    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError>;
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
-    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError>;
+    fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError>;
+    fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError>;
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError>;
+    fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError>;
     fn flush(&self, _path: &str) -> Result<(), VfsError> {
         Ok(())
     }
@@ -603,7 +666,7 @@ pub trait DriveBackend {
     fn used_bytes(&self) -> u64 {
         0
     }
-    fn prune(&mut self) {}
+    fn prune(&self) {}
 }
 
 impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
@@ -618,37 +681,37 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .read(path, offset, size)
     }
-    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .write(path, offset, data)
     }
-    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_constrained(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_constrained(path, offset, data)
     }
-    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_append(&self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_append(path, data)
     }
-    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+    fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .create(path, directory)
     }
-    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+    fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(path, directory)
     }
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .rename(from, to, replace)
     }
-    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+    fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())
             .truncate(path, size)
@@ -662,7 +725,7 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::Mutex<B>> {
     fn used_bytes(&self) -> u64 {
         self.lock().unwrap_or_else(|e| e.into_inner()).used_bytes()
     }
-    fn prune(&mut self) {
+    fn prune(&self) {
         self.lock().unwrap_or_else(|e| e.into_inner()).prune()
     }
 }
@@ -683,38 +746,38 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::RwLock<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .read(path, offset, size)
     }
-    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        std::sync::RwLock::write(self)
+    fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .write(path, offset, data)
     }
-    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-        std::sync::RwLock::write(self)
+    fn write_constrained(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .write_constrained(path, offset, data)
     }
-    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
-        std::sync::RwLock::write(self)
+    fn write_append(&self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .write_append(path, data)
     }
-    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
-        std::sync::RwLock::write(self)
+    fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .create(path, directory)
     }
-    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
-        std::sync::RwLock::write(self)
+    fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .remove(path, directory)
     }
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
-        std::sync::RwLock::write(self)
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .rename(from, to, replace)
     }
-    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
-        std::sync::RwLock::write(self)
+    fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
+        std::sync::RwLock::read(self)
             .unwrap_or_else(|e| e.into_inner())
             .truncate(path, size)
     }
@@ -733,8 +796,8 @@ impl<B: DriveBackend> DriveBackend for std::sync::Arc<std::sync::RwLock<B>> {
             .unwrap_or_else(|e| e.into_inner())
             .used_bytes()
     }
-    fn prune(&mut self) {
-        if let Ok(mut backend) = std::sync::RwLock::try_write(self) {
+    fn prune(&self) {
+        if let Ok(backend) = std::sync::RwLock::try_write(self) {
             backend.prune();
         }
     }
@@ -834,14 +897,13 @@ impl<T: Read + Write> IpcClient<T> {
     }
 
     fn refresh_state_locked(&self, stream: &mut T) -> AppState {
-        self.apply_timeout(PIPE_HANDSHAKE_TIMEOUT);
         let reply = self.call_locked(
             stream,
             &Request::Hello {
                 version: PROTOCOL_VERSION,
             },
+            PIPE_HANDSHAKE_TIMEOUT,
         );
-        self.apply_timeout(PIPE_IO_TIMEOUT);
         match reply {
             Ok(Response::Hello {
                 version,
@@ -867,11 +929,20 @@ impl<T: Read + Write> IpcClient<T> {
 
     fn call(&self, req: &Request) -> Result<Response, VfsError> {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        self.apply_timeout(PIPE_IO_TIMEOUT);
-        self.call_locked(&mut stream, req)
+        self.call_locked(&mut stream, req, PIPE_IO_TIMEOUT)
     }
 
-    fn call_locked(&self, stream: &mut T, req: &Request) -> Result<Response, VfsError> {
+    fn call_locked(
+        &self,
+        stream: &mut T,
+        req: &Request,
+        timeout: std::time::Duration,
+    ) -> Result<Response, VfsError> {
+        // One deadline per request frame, reset here and
+        // nowhere else: a multi-chunk write gets a fresh
+        // budget per chunk frame, while a peer dripping
+        // bytes inside one frame cannot stretch it.
+        self.apply_timeout(timeout);
         if write_frame(stream, &encode_request(req)).is_err() {
             self.disconnected.store(true, Ordering::Relaxed);
             return Err(VfsError::Io);
@@ -904,7 +975,6 @@ impl<T: Read + Write> IpcClient<T> {
         append: bool,
     ) -> Result<u32, VfsError> {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        self.apply_timeout(PIPE_IO_TIMEOUT);
         let mut written = 0u32;
         for chunk in data.chunks(MAX_FRAME / 2) {
             let chunk_offset = offset.checked_add(written as u64).ok_or(VfsError::Io)?;
@@ -917,6 +987,7 @@ impl<T: Read + Write> IpcClient<T> {
                     constrained,
                     append,
                 },
+                PIPE_IO_TIMEOUT,
             )? {
                 Response::Written(n) if (n as usize) <= chunk.len() => {
                     written = written.checked_add(n).ok_or(VfsError::Io)?;
@@ -1041,25 +1112,25 @@ impl<T: Read + Write> DriveBackend for IpcClient<T> {
             }
         }
     }
-    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, offset, data, false, false)
     }
-    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_constrained(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, offset, data, true, false)
     }
-    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_append(&self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, 0, data, false, true)
     }
-    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+    fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.create_inner(path, directory)
     }
-    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+    fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
         self.remove_inner(path, directory)
     }
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
         self.rename_inner(from, to, replace)
     }
-    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+    fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
         self.truncate_inner(path, size)
     }
     fn flush(&self, path: &str) -> Result<(), VfsError> {
@@ -1083,25 +1154,25 @@ impl<T: Read + Write> DriveBackend for std::sync::Arc<IpcClient<T>> {
     fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
         (**self).read(path, offset, size)
     }
-    fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, offset, data, false, false)
     }
-    fn write_constrained(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_constrained(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, offset, data, true, false)
     }
-    fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
+    fn write_append(&self, path: &str, data: &[u8]) -> Result<u32, VfsError> {
         self.write_inner(path, 0, data, false, true)
     }
-    fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+    fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
         self.create_inner(path, directory)
     }
-    fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+    fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
         self.remove_inner(path, directory)
     }
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), VfsError> {
         self.rename_inner(from, to, replace)
     }
-    fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
+    fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
         self.truncate_inner(path, size)
     }
     fn flush(&self, path: &str) -> Result<(), VfsError> {
@@ -1142,30 +1213,25 @@ impl DriveBackend for AppOffBackend {
     fn read(&self, _path: &str, _offset: u64, _size: u32) -> Result<Vec<u8>, VfsError> {
         Err(VfsError::NotFound)
     }
-    fn write(&mut self, _path: &str, _offset: u64, _data: &[u8]) -> Result<u32, VfsError> {
+    fn write(&self, _path: &str, _offset: u64, _data: &[u8]) -> Result<u32, VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn write_constrained(
-        &mut self,
-        _path: &str,
-        _offset: u64,
-        _data: &[u8],
-    ) -> Result<u32, VfsError> {
+    fn write_constrained(&self, _path: &str, _offset: u64, _data: &[u8]) -> Result<u32, VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn write_append(&mut self, _path: &str, _data: &[u8]) -> Result<u32, VfsError> {
+    fn write_append(&self, _path: &str, _data: &[u8]) -> Result<u32, VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn create(&mut self, _path: &str, _directory: bool) -> Result<Node, VfsError> {
+    fn create(&self, _path: &str, _directory: bool) -> Result<Node, VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn remove(&mut self, _path: &str, _directory: bool) -> Result<(), VfsError> {
+    fn remove(&self, _path: &str, _directory: bool) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn rename(&mut self, _from: &str, _to: &str, _replace: bool) -> Result<(), VfsError> {
+    fn rename(&self, _from: &str, _to: &str, _replace: bool) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
-    fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), VfsError> {
+    fn truncate(&self, _path: &str, _size: u64) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
     fn flush(&self, path: &str) -> Result<(), VfsError> {
@@ -1262,7 +1328,7 @@ mod tests {
                 used_bytes: 123_456_789,
             },
             Response::Node(Node {
-                ino: 0,
+                ino: 4242,
                 kind: NodeKind::RegularFile,
                 size: 7,
                 name: "a.txt".into(),
@@ -1274,7 +1340,7 @@ mod tests {
             },
             Response::Entries {
                 entries: vec![Node {
-                    ino: 0,
+                    ino: 777,
                     kind: NodeKind::Directory,
                     size: 0,
                     name: "sub".into(),
@@ -1387,7 +1453,6 @@ mod tests {
                 PIPE_IO_TIMEOUT,
                 PIPE_HANDSHAKE_TIMEOUT,
                 PIPE_IO_TIMEOUT,
-                PIPE_IO_TIMEOUT,
             ]
         );
         assert!(PIPE_CONNECT_TIMEOUT < PIPE_HANDSHAKE_TIMEOUT);
@@ -1407,18 +1472,44 @@ mod tests {
     }
 
     #[test]
+    fn deadline_and_wide_path_helpers() {
+        assert_eq!(deadline_remaining_ms(1_000, 250), Some(750));
+        assert_eq!(deadline_remaining_ms(1_000, 1_000), None);
+        assert_eq!(deadline_remaining_ms(1_000, 2_000), None);
+        let a: Vec<u16> = "C:\\App\\TeleStash.exe".encode_utf16().collect();
+        let b: Vec<u16> = "c:\\app\\telestash.EXE".encode_utf16().collect();
+        assert!(wide_path_eq_ignore_ascii_case(&a, &b));
+        // Distinct unpaired surrogates must not collide
+        // the way to_string_lossy would make them.
+        assert!(!wide_path_eq_ignore_ascii_case(&[0xD800], &[0xD801]));
+        assert!(!wide_path_eq_ignore_ascii_case(&a, &b[..b.len() - 1]));
+    }
+
+    #[test]
     fn pipe_name_carries_owner_sid() {
         let name = pipe_name_for_sid("S-1-5-21-111-222-333-1001").unwrap();
         assert_eq!(pipe_sid_from_name(&name), Some("S-1-5-21-111-222-333-1001"));
         assert!(pipe_name_for_sid("S-1-5-21\\..\\evil").is_none());
         assert!(pipe_name_for_sid("telegram-drive-app").is_none());
+        // Leading-zero spellings of a real SID are not
+        // canonical and must not validate.
+        for variant in [
+            "S-01-5-21-1001",
+            "S-1-05-21-1001",
+            "S-1-5-021-1001",
+            "S-1-5-21-01001",
+            "S-1-5-21-00",
+        ] {
+            assert!(pipe_name_for_sid(variant).is_none(), "{variant}");
+        }
+        assert!(pipe_name_for_sid("S-1-5-21-0").is_some());
         assert!(pipe_sid_from_name(r"\\.\pipe\telegram-drive-app").is_none());
     }
 
     #[test]
     fn app_off_is_empty_and_read_only() {
         for locked in [false, true] {
-            let mut off = AppOffBackend { locked };
+            let off = AppOffBackend { locked };
             let root = off.lookup("/").unwrap();
             assert_eq!(root.ino, ROOT_INO);
             assert_eq!(root.kind, NodeKind::Directory);
@@ -1499,7 +1590,7 @@ mod tests {
             )
             .unwrap();
         });
-        let mut client = IpcClient::connect(client_stream).unwrap();
+        let client = IpcClient::connect(client_stream).unwrap();
         assert_eq!(client.write("/a.txt", 0, b"hi"), Err(VfsError::Io));
         assert!(client.disconnected());
         server.join().unwrap();
@@ -1507,16 +1598,22 @@ mod tests {
 
     #[cfg(unix)]
     #[derive(Default)]
-    struct FakeBackend {
+    struct FakeInner {
         files: std::collections::HashMap<String, Vec<u8>>,
         dirs: Vec<String>,
     }
 
     #[cfg(unix)]
+    #[derive(Default)]
+    struct FakeBackend {
+        inner: Mutex<FakeInner>,
+    }
+
+    #[cfg(unix)]
     impl FakeBackend {
-        fn node(&self, path: &str) -> Result<Node, VfsError> {
+        fn node(inner: &FakeInner, path: &str) -> Result<Node, VfsError> {
             let name = path.rsplit('/').next().unwrap_or("").to_string();
-            if path == "/" || self.dirs.iter().any(|d| d == path) {
+            if path == "/" || inner.dirs.iter().any(|d| d == path) {
                 return Ok(Node {
                     ino: 0,
                     kind: NodeKind::Directory,
@@ -1525,7 +1622,7 @@ mod tests {
                     modified_unix: 0,
                 });
             }
-            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let data = inner.files.get(path).ok_or(VfsError::NotFound)?;
             Ok(Node {
                 ino: 0,
                 kind: NodeKind::RegularFile,
@@ -1539,36 +1636,39 @@ mod tests {
     #[cfg(unix)]
     impl DriveBackend for FakeBackend {
         fn lookup(&self, path: &str) -> Result<Node, VfsError> {
-            self.node(path)
+            Self::node(&self.inner.lock().unwrap(), path)
         }
         fn readdir(&self, path: &str) -> Result<Vec<Node>, VfsError> {
+            let inner = self.inner.lock().unwrap();
             let prefix = if path == "/" {
                 "/".to_string()
             } else {
                 format!("{path}/")
             };
             let mut out = Vec::new();
-            for dir in &self.dirs {
+            for dir in &inner.dirs {
                 if dir.starts_with(&prefix) && !dir[prefix.len()..].contains('/') {
-                    out.push(self.node(dir)?);
+                    out.push(Self::node(&inner, dir)?);
                 }
             }
-            let files: Vec<String> = self.files.keys().cloned().collect();
+            let files: Vec<String> = inner.files.keys().cloned().collect();
             for file in files {
                 if file.starts_with(&prefix) && !file[prefix.len()..].contains('/') {
-                    out.push(self.node(&file)?);
+                    out.push(Self::node(&inner, &file)?);
                 }
             }
             Ok(out)
         }
         fn read(&self, path: &str, offset: u64, size: u32) -> Result<Vec<u8>, VfsError> {
-            let data = self.files.get(path).ok_or(VfsError::NotFound)?;
+            let inner = self.inner.lock().unwrap();
+            let data = inner.files.get(path).ok_or(VfsError::NotFound)?;
             let start = (offset as usize).min(data.len());
             let end = data.len().min(start + size as usize);
             Ok(data[start..end].to_vec())
         }
-        fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
-            let buf = self.files.entry(path.to_string()).or_default();
+        fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+            let mut inner = self.inner.lock().unwrap();
+            let buf = inner.files.entry(path.to_string()).or_default();
             let end = offset as usize + data.len();
             if buf.len() < end {
                 buf.resize(end, 0);
@@ -1576,32 +1676,37 @@ mod tests {
             buf[offset as usize..end].copy_from_slice(data);
             Ok(data.len() as u32)
         }
-        fn create(&mut self, path: &str, directory: bool) -> Result<Node, VfsError> {
+        fn create(&self, path: &str, directory: bool) -> Result<Node, VfsError> {
+            let mut inner = self.inner.lock().unwrap();
             if directory {
-                self.dirs.push(path.to_string());
+                inner.dirs.push(path.to_string());
             } else {
-                self.files.entry(path.to_string()).or_default();
+                inner.files.entry(path.to_string()).or_default();
             }
-            self.node(path)
+            Self::node(&inner, path)
         }
-        fn remove(&mut self, path: &str, directory: bool) -> Result<(), VfsError> {
+        fn remove(&self, path: &str, directory: bool) -> Result<(), VfsError> {
+            let mut inner = self.inner.lock().unwrap();
             if directory {
-                self.dirs.retain(|d| d != path);
+                inner.dirs.retain(|d| d != path);
                 Ok(())
             } else {
-                self.files
+                inner
+                    .files
                     .remove(path)
                     .map(|_| ())
                     .ok_or(VfsError::NotFound)
             }
         }
-        fn rename(&mut self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
-            let data = self.files.remove(from).ok_or(VfsError::NotFound)?;
-            self.files.insert(to.to_string(), data);
+        fn rename(&self, from: &str, to: &str, _replace: bool) -> Result<(), VfsError> {
+            let mut inner = self.inner.lock().unwrap();
+            let data = inner.files.remove(from).ok_or(VfsError::NotFound)?;
+            inner.files.insert(to.to_string(), data);
             Ok(())
         }
-        fn truncate(&mut self, path: &str, size: u64) -> Result<(), VfsError> {
-            let buf = self.files.entry(path.to_string()).or_default();
+        fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
+            let mut inner = self.inner.lock().unwrap();
+            let buf = inner.files.entry(path.to_string()).or_default();
             buf.resize(size as usize, 0);
             Ok(())
         }
@@ -1613,7 +1718,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
-            let mut backend = FakeBackend::default();
+            let backend = FakeBackend::default();
             loop {
                 let payload = match read_frame(&mut server_stream) {
                     Ok(payload) => payload,
@@ -1688,7 +1793,7 @@ mod tests {
                 write_frame(&mut server_stream, &encode_response(&resp)).unwrap();
             }
         });
-        let mut client = std::sync::Arc::new(IpcClient::connect(client_stream).unwrap());
+        let client = std::sync::Arc::new(IpcClient::connect(client_stream).unwrap());
         assert_eq!(client.state(), AppState::Ready);
 
         client.create("/Docs", true).unwrap();
@@ -1793,11 +1898,16 @@ mod tests {
     #[test]
     fn client_readdir_paginates_many_long_names() {
         use std::os::unix::net::UnixStream;
-        let mut backend = FakeBackend::default();
+        let backend = FakeBackend::default();
         let mut expected: Vec<String> = Vec::new();
         for i in 0..20_000 {
             let name = format!("f{i:05}-{}", "x".repeat(200));
-            backend.files.insert(format!("/{name}"), Vec::new());
+            backend
+                .inner
+                .lock()
+                .unwrap()
+                .files
+                .insert(format!("/{name}"), Vec::new());
             expected.push(name);
         }
         expected.sort();
