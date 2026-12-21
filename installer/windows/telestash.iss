@@ -43,7 +43,7 @@
 ; keep the existing letter/enabled values.
 
 #define AppName "Tele Stash"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define ServiceName "TeleStashService"
 
 [Setup]
@@ -83,7 +83,7 @@ ArchitecturesInstallIn64BitMode=x64os
 ; below. Silent installs skip every wizard page, the
 ; agreement included; that is standard Inno Setup
 ; behaviour and the deployer running Setup silently is
-; the one accepting it. Nothing in [Code] pre-accepts
+; the one accepting it. Nothing in the Code section pre-accepts
 ; the agreement for an interactive install.
 LicenseFile=agreement.txt
 WizardStyle=modern
@@ -144,9 +144,9 @@ Source: "winfsp-installer.msi"; DestDir: "{tmp}"; Flags: dontcopy
 ; get modify on this one key so Settings can change the letter
 ; or remove the drive without admin. The DriveLetter and
 ; DriveEnabled values themselves are written by
-; EnsureDriveStateDefaults in [Code], only when missing, so an
+; EnsureDriveStateDefaults in the Code section, only when missing, so an
 ; upgrade keeps the user's letter/on-off choice. (There is no
-; [Registry] flag for that in the Inno Setup version CI uses,
+; Registry flag for that in the Inno Setup version CI uses,
 ; and a plain value entry here would overwrite on upgrade.)
 ; Uninstall deletes the whole key in CurUninstallStepChanged.
 Root: HKLM; Subkey: "SOFTWARE\TeleStash"; ValueType: none; Permissions: users-modify; Flags: uninsdeletekey
@@ -204,7 +204,7 @@ Filename: "{syswow64}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowai
 ; write and break Explorer drag-and-drop into the window.
 Filename: "{app}\TeleStash.exe"; Description: "Open Tele Stash"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
-; No [UninstallRun] section: it runs before
+; No UninstallRun section: it runs before
 ; CurUninstallStepChanged, so the icon-cache refresh that
 ; used to live there ran before the drive icon was cleaned
 ; up and refreshed nothing. The refresh now runs at
@@ -1290,7 +1290,7 @@ begin
     { Per-user HKCU icon/autostart cleanup as the original
       user: the elevated uninstaller's HKCU may be a
       different admin's hive, and runasoriginaluser is not
-      valid in the UninstallRun section. ExecAsOriginalUser is.
+      valid in UninstallRun. ExecAsOriginalUser is.
       Runs after service stop/delete succeeded and before
       the HKLM key and files go, so an abort above leaves
       icon/autostart/service untouched. }
