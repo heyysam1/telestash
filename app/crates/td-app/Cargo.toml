@@ -1,6 +1,6 @@
 [package]
 name = "td-app"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -35,6 +35,12 @@ getrandom.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 blake3.workspace = true
 zeroize.workspace = true
+# In-app update (update.rs): parse the GitHub release JSON and
+# verify the installer SHA-256. Both already in Cargo.lock as
+# transitive deps, so this adds no new download or TLS stack;
+# HTTPS itself goes through the system curl.
+serde_json = "1"
+sha2 = "0.10"
 
 # Session secret in the OS store: Windows Credential Manager
 # (DPAPI), Mac Keychain, Linux Secret Service. MIT OR Apache-2.0.
