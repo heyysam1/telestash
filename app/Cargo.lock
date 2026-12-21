@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "td-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -5488,6 +5488,8 @@ dependencies = [
  "grammers-session",
  "keyring",
  "libc",
+ "serde_json",
+ "sha2 0.10.9",
  "slint",
  "slint-build",
  "td-app",
@@ -5502,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "td-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -5516,7 +5518,7 @@ dependencies = [
 
 [[package]]
 name = "td-mount"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fuser",
  "libc",
@@ -5528,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "td-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "td-mount",
  "windows-sys 0.59.0",
