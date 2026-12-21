@@ -527,11 +527,26 @@ fn build_security_descriptor(owner_sid: Option<&str>) -> Vec<u8> {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::GetSecurityDescriptorLength;
-    let (trustee, rights) = match owner_sid {
-        Some(sid) => (sid, "FRFWFXSD"),
-        None => ("IU", "FRFX"),
+    // The pinned owner gets full access to their own
+    // drive: the narrower FRFWFXSD set lacks DELETE_CHILD
+    // and WRITE_DAC, which Explorer requests when copying
+    // into the drive root, so every paste failed with
+    // "Destination Folder Access Denied" even though the
+    // backend was ready. Access stays owner-only.
+    // Unpinned (installer pin declined / first claim not yet
+    // persisted): granting Interactive Users only FRFX made
+    // every Explorer paste fail with Access Denied before the
+    // backend was even asked, although the drive was ON and
+    // unlocked. The backend still refuses writes while locked
+    // and the IPC pipe still verifies the app owner, so the
+    // SD must not be the thing denying the signed-in user.
+    // Unpinned means the app has not claimed the drive yet
+    // (backend off/locked); no interactive user gets an ACE
+    // until the verified owner SID is pinned in memory.
+    let sddl_text = match owner_sid {
+        Some(sid) => format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})\0"),
+        None => "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)\0".to_string(),
     };
-    let sddl_text = format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;{rights};;;{trustee})\0");
     let sddl: Vec<u16> = sddl_text.encode_utf16().collect();
     unsafe {
         let mut descriptor: *mut c_void = std::ptr::null_mut();
