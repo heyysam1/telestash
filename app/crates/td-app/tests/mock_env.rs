@@ -1025,15 +1025,22 @@ fn device_pause_readonly_block_revoke_cycle() {
     let (_server, mut engine, _codes, _channel) = setup_owner();
     upload(&mut engine, "a.bin", b"data");
     let file_id = *engine.index.files.keys().next().unwrap();
-    engine.select_device_at(0).unwrap();
+    // Seed another unrestricted device so the only-device
+    // self-lockout guard legitimately allows tightening.
+    {
+        let self_id = engine.device_id();
+        let mut other = engine.devices.devices[&self_id].clone();
+        other.id = [7u8; 16];
+        engine.devices.devices.insert(other.id, other);
+        engine.selected_device = Some(self_id);
+    }
     engine.device_control("pause").unwrap();
     assert!(engine
         .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", NOW)
         .is_err());
     assert!(engine.download_file(file_id, NOW).is_err());
-    assert!(engine.device_control("resume").is_err());
-    let self_id = engine.device_id();
-    assert!(engine.devices.resume(&self_id));
+    // Self-loosening after unlock is the recovery path.
+    engine.device_control("resume").unwrap();
     assert!(engine.download_file(file_id, NOW).is_ok());
     engine.device_control("read-only-on").unwrap();
     assert!(engine.download_file(file_id, NOW).is_ok());
@@ -1042,16 +1049,15 @@ fn device_pause_readonly_block_revoke_cycle() {
         .is_err());
     assert!(engine.rename_file(file_id, "z.bin", NOW).is_err());
     assert!(engine.trash_file(file_id, NOW).is_err());
-    assert!(engine.device_control("read-only-off").is_err());
-    engine.devices.devices.get_mut(&self_id).unwrap().read_only = false;
+    engine.device_control("read-only-off").unwrap();
     assert!(engine.device_control("explode").is_err());
-    engine.select_device_at(0).unwrap();
+    engine.selected_device = Some(engine.device_id());
     engine.device_control("revoke").unwrap();
     assert!(!engine.is_unlocked());
     assert!(engine.download_file(file_id, NOW).is_err());
     engine.unlock(PASSPHRASE).unwrap();
     assert!(engine.download_file(file_id, NOW).is_ok());
-    engine.select_device_at(0).unwrap();
+    engine.selected_device = Some(engine.device_id());
     engine.device_control("block").unwrap();
     assert!(!engine.is_unlocked());
     assert!(engine.download_file(file_id, NOW).is_err());
