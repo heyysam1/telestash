@@ -65,6 +65,51 @@ pub enum EngineError {
     Unchanged(String),
 }
 
+impl EngineError {
+    /// Stable, secret-free code for the problem report.
+    /// The free-text message cannot go in the report: the
+    /// sanitizer redacts everything after words like
+    /// "code" or "phone", which left reports unreadable
+    /// ("submit-error setup: [redacted] [redacted] is
+    /// [redacted]"). The variant plus io kind is safe and
+    /// still tells apart the failure classes.
+    pub fn diag_code(&self) -> String {
+        match self {
+            EngineError::Core(e) => format!("core-{}", core_diag_code(e)),
+            EngineError::Io(e) => format!("io-{:?}", e.kind()).to_lowercase(),
+            EngineError::Transport(_) => "transport".into(),
+            EngineError::State(_) => "state".into(),
+            EngineError::AlreadyExists(_) => "already-exists".into(),
+            EngineError::NotFound(_) => "not-found".into(),
+            EngineError::InvalidName(_) => "invalid-name".into(),
+            EngineError::Locked(_) => "locked".into(),
+            EngineError::Duplicate(_) => "duplicate".into(),
+            EngineError::Unchanged(_) => "unchanged".into(),
+        }
+    }
+}
+
+fn core_diag_code(e: &td_core::Error) -> &'static str {
+    match e {
+        td_core::Error::Io(_) => "io",
+        td_core::Error::Decrypt => "decrypt",
+        td_core::Error::PartChecksum { .. } => "part-checksum",
+        td_core::Error::FileChecksum => "file-checksum",
+        td_core::Error::MissingPart { .. } => "missing-part",
+        td_core::Error::DuplicatePart { .. } => "duplicate-part",
+        td_core::Error::PartLength { .. } => "part-length",
+        td_core::Error::Malformed(_) => "malformed",
+        td_core::Error::RecoveryCodeNotFound => "recovery-not-found",
+        td_core::Error::RecoveryCodeUsed => "recovery-used",
+        td_core::Error::RecoveryDeleteNeedsConfirm => "recovery-delete-confirm",
+        td_core::Error::Kdf => "kdf",
+        td_core::Error::Random => "random",
+        td_core::Error::CaptionTooLong { .. } => "caption-too-long",
+        td_core::Error::SnapshotCorrupt => "snapshot-corrupt",
+        td_core::Error::SnapshotChainMismatch => "snapshot-chain",
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EngineError>;
 
 type SyncFileLookup = HashMap<(FolderId, String), (FileId, [u8; 32], u64, bool)>;
@@ -4144,9 +4189,49 @@ impl<T: ChannelTransport> Engine<T> {
         let id = self
             .selected_device
             .ok_or_else(|| state_err("No device selected"))?;
+        // Self-lockout guard: tightening your ONLY device
+        // (pause/block/revoke/remove/read-only) left no way
+        // back in-app and forced a full re-setup. Refuse it
+        // here, not just in the UI; another device can still
+        // do it, and loosening (resume/unblock/read-only-off)
+        // always stays allowed.
+        if id == self.device_id
+            && matches!(
+                control,
+                "block" | "revoke" | "pause" | "remove" | "read-only-on"
+            )
+            && !self.devices.devices.values().any(|d| {
+                d.id != self.device_id && self.devices.authorize_owner(&d.id) == Decision::Allow
+            })
+        {
+            return Err(state_err(
+                "This is your only device, so it cannot be paused, blocked, revoked, removed or made read-only. Add another device first.",
+            ));
+        }
+        // Tightening another device, or any control of
+        // another device, needs owner authorization.
+        // Loosening THIS device (resume/unblock/
+        // read-only-off/reactivate) must stay possible
+        // after passphrase unlock, or a device paused
+        // before the self-lockout guard existed could
+        // never recover in-app.
+        // A folder-restricted, blocked or revoked device
+        // must not loosen itself: those are owner-imposed.
+        let own = self.devices.devices.get(&self.device_id);
+        let self_loosening = id == self.device_id
+            && !self.restrictions_unknown
+            && own.is_some_and(|d| {
+                d.allowed_folders.is_none()
+                    && matches!(
+                        d.state,
+                        td_core::devices::DeviceState::Active
+                            | td_core::devices::DeviceState::Paused
+                    )
+            })
+            && matches!(control, "resume" | "read-only-off");
         let self_tightening = id == self.device_id
             && matches!(control, "block" | "revoke" | "pause" | "read-only-on");
-        if !self_tightening {
+        if !self_tightening && !self_loosening {
             self.authorize_owner_self()?;
         }
         let before = self.devices.clone();
@@ -4645,6 +4730,9 @@ impl<T: ChannelTransport> Engine<T> {
         let selected = self
             .activity_selected_day
             .filter(|d| *d >= 1 && *d <= days_in_month(year, month))
+            // A future day in the current month has no
+            // activity to show; selecting it only confused.
+            .filter(|d| !(year == today.year && month == today.month && *d > today.day))
             .unwrap_or(if year == today.year && month == today.month {
                 today.day
             } else {
@@ -14887,6 +14975,28 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_future_day_not_selected_and_diag_code() {
+        let (mut engine, _codes) = setup_engine();
+        // 2026-12-21 12:00 UTC; in any timezone the local
+        // day is 21 or 22, so day 28 is in the future.
+        let now = 1_797_854_400;
+        engine.activity_selected_day = Some(28);
+        let (_month, _levels, _totals, _busiest, selected, _day) = engine.heatmap(now);
+        assert!(
+            !selected.contains(" 28 "),
+            "future day selected: {selected}"
+        );
+        assert_eq!(
+            EngineError::State("the code for +880 is wrong".into()).diag_code(),
+            "state"
+        );
+        assert_eq!(
+            EngineError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).diag_code(),
+            "io-permissiondenied"
+        );
+    }
+
+    #[test]
     fn device_control_blocks_self_and_heatmap_real_data() {
         let (mut engine, _codes) = setup_engine();
         let now = 1_700_000_000;
@@ -14900,33 +15010,19 @@ mod tests {
         assert_ne!(busiest, "—");
         assert_eq!(engine.device_rows().len(), 1);
         engine.select_device_at(0).unwrap();
-        engine.device_control("read-only-on").unwrap();
-        assert!(engine
-            .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", now)
-            .is_err());
-        assert!(engine.device_control("read-only-off").is_err());
-        engine
-            .devices
-            .devices
-            .get_mut(&engine.device_id)
-            .unwrap()
-            .read_only = false;
+        // Only-device self-lockout guard refuses tightening.
+        assert!(engine.device_control("read-only-on").is_err());
+        assert!(engine.device_control("pause").is_err());
         assert!(engine
             .enqueue_upload(ROOT_FOLDER_ID, "b.bin", b"x", now)
             .is_ok());
         engine.run_queue(now).unwrap();
         engine.select_device_at(0).unwrap();
-        engine.device_control("revoke").unwrap();
-        assert!(!engine.is_unlocked());
-        engine.unlock("river lantern mango bridge cloud").unwrap();
+        assert!(engine.device_control("revoke").is_err());
         assert!(engine.is_unlocked());
-        engine.select_device_at(0).unwrap();
-        engine.device_control("block").unwrap();
-        assert!(!engine.is_unlocked());
-        assert!(engine
-            .enqueue_upload(ROOT_FOLDER_ID, "c.bin", b"x", now)
-            .is_err());
-        assert!(engine.unlock("river lantern mango bridge cloud").is_err());
+        assert!(engine.device_control("block").is_err());
+        assert!(engine.device_control("remove").is_err());
+        assert!(engine.is_unlocked());
     }
 
     #[test]
@@ -16067,7 +16163,12 @@ mod tests {
     #[test]
     fn device_control_self_block_locks_even_if_anchor_fails() {
         let (mut engine, _codes) = setup_engine();
-        engine.select_device_at(0).unwrap();
+        {
+            let mut other = engine.devices.devices[&engine.device_id].clone();
+            other.id = [7u8; 16];
+            engine.devices.devices.insert(other.id, other);
+        }
+        engine.selected_device = Some(engine.device_id);
         engine.descriptor.as_mut().unwrap().generation = td_core::index::MAX_REVISION;
         assert!(engine.device_control("block").is_err());
         assert!(
@@ -16125,7 +16226,12 @@ mod tests {
     #[test]
     fn device_anchor_does_not_snapshot_unknown_restrictions() {
         let (mut engine, _codes) = setup_engine();
-        engine.select_device_at(0).unwrap();
+        {
+            let mut other = engine.devices.devices[&engine.device_id].clone();
+            other.id = [7u8; 16];
+            engine.devices.devices.insert(other.id, other);
+        }
+        engine.selected_device = Some(engine.device_id);
         let generation_before = engine.descriptor.as_ref().unwrap().generation;
         let snapshots_before = engine
             .transport()

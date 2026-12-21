@@ -658,7 +658,9 @@ fn account_initials(name: Option<&str>) -> String {
         }
     }
     if initials.is_empty() {
-        "?".to_string()
+        // Signed out / name not synced yet: the app mark,
+        // not a bare "?" that looked like a broken avatar.
+        "TS".to_string()
     } else {
         initials
     }
@@ -685,6 +687,288 @@ fn last_sync_text(last_sync_unix: Option<i64>, now_unix: i64) -> String {
     }
 }
 
+/// Normalize a phone typed at sign-in. The UI sends
+/// "<country entry>|<typed number>" (entry like
+/// "+880 Bangladesh"); a bare number without the separator
+/// is also accepted. A typed leading + or 00 wins over the
+/// picked country code; otherwise leading trunk zeros are
+/// dropped and the picked code is prefixed, so typing
+/// 01XXX-XXXXXX with +880 picked sends +8801XXXXXXXXX
+/// instead of failing PHONE_NUMBER_INVALID.
+fn normalize_phone(value: &str) -> std::result::Result<String, String> {
+    let (picked, typed) = match value.split_once('|') {
+        Some((picked, typed)) => (picked.trim(), typed.trim()),
+        None => ("", value.trim()),
+    };
+    if typed.chars().any(|c| c.is_alphabetic()) {
+        return Err(
+            "That number has letters in it. Type digits only, with the country code.".into(),
+        );
+    }
+    let digits: String = typed.chars().filter(|c| c.is_ascii_digit()).collect();
+    let international = if typed.starts_with('+') {
+        digits.clone()
+    } else if let Some(rest) = digits.strip_prefix("00") {
+        rest.to_string()
+    } else {
+        let code: String = picked
+            .trim_start_matches('+')
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if code.is_empty() {
+            return Err(
+                "Enter your number with its country code, for example +880 1XXX-XXXXXX".into(),
+            );
+        }
+        // Already typed with the picked code (8801...)
+        // must not get the code twice (+8808801...).
+        if digits.starts_with(&code) && digits.len() > code.len() + 6 {
+            digits.clone()
+        } else {
+            format!("{code}{}", digits.trim_start_matches('0'))
+        }
+    };
+    if !(7..=15).contains(&international.len()) {
+        return Err(
+            "That number looks incomplete. Include the country code, for example +880 1XXX-XXXXXX"
+                .into(),
+        );
+    }
+    Ok(format!("+{international}"))
+}
+
+/// Human date for a unix timestamp, local time. Raw epoch
+/// numbers ("Last active: 1797846705") told the user
+/// nothing and made problem reports unreadable.
+fn human_epoch(ts: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(ts, 0).single() {
+        Some(dt) => dt.format("%d %b %Y, %H:%M").to_string(),
+        None => ts.to_string(),
+    }
+}
+
+/// Replace standalone 10-digit epoch numbers in a line of
+/// UI text with human dates. Only plausible timestamps
+/// (2001..2100) are touched; shorter ids stay as they are.
+fn humanize_epochs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() == 10 {
+            if let Ok(ts) = run.parse::<i64>() {
+                if (978_307_200..4_102_444_800).contains(&ts) {
+                    out.push_str(&human_epoch(ts));
+                    run.clear();
+                    return;
+                }
+            }
+        }
+        out.push_str(run);
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Device "last active": relative for recent, dated after.
+fn last_active_text(raw: &str, now: i64) -> String {
+    let Ok(ts) = raw.trim().parse::<i64>() else {
+        return humanize_epochs(raw);
+    };
+    if ts <= 0 {
+        return "Never".into();
+    }
+    let age = now.saturating_sub(ts).max(0);
+    let relative = if age < 60 {
+        "just now".to_string()
+    } else if age < 3600 {
+        format!("{} min ago", age / 60)
+    } else if age < 86_400 {
+        format!("{} h ago", age / 3600)
+    } else if age < 2 * 86_400 {
+        "1 day ago".to_string()
+    } else {
+        format!("{} days ago", age / 86_400)
+    };
+    format!("{} ({relative})", human_epoch(ts))
+}
+
+/// Copy text to the system clipboard with the platform
+/// helper (same absolute-path helpers diag uses). Used for
+/// recovery codes, which could previously only be
+/// hand-typed or downloaded.
+fn copy_text_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    let candidates: Vec<(PathBuf, &[&str])> = {
+        #[cfg(windows)]
+        {
+            let windir = std::env::var_os("WINDIR")
+                .or_else(|| std::env::var_os("SystemRoot"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            vec![(windir.join("System32").join("clip.exe"), &[][..])]
+        }
+        #[cfg(target_os = "macos")]
+        {
+            vec![(PathBuf::from("/usr/bin/pbcopy"), &[][..])]
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut out = Vec::new();
+            for (name, args) in [
+                ("wl-copy", &[][..]),
+                ("xclip", &["-selection", "clipboard"][..]),
+                ("xsel", &["--clipboard", "--input"][..]),
+            ] {
+                for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+                    let path = PathBuf::from(dir).join(name);
+                    if path.is_file() {
+                        out.push((path, args));
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Vec::new()
+        }
+    };
+    for (program, args) in candidates {
+        let mut command = std::process::Command::new(&program);
+        command
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(mut child) = command.spawn() {
+            let wrote = match child.stdin.take() {
+                Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
+                None => false,
+            };
+            let exited = child.wait().map(|st| st.success()).unwrap_or(false);
+            if wrote && exited {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Native file/folder picker without a new dependency:
+/// PowerShell's WinForms dialog on Windows, zenity/kdialog
+/// on Linux, osascript on macOS. Ok(None) = user cancelled,
+/// Err = no picker available on this system.
+fn pick_path(folder: bool) -> std::result::Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let powershell = windir
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let script = if folder {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose the folder Tele Stash should auto-sync'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+        } else {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose a file to upload to Tele Stash'; $d.Multiselect = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }"
+        };
+        let output = std::process::Command::new(&powershell)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("The file picker could not open: {e}"))?;
+        if !output.status.success() {
+            return Err("The file picker could not open.".into());
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = if folder {
+            "POSIX path of (choose folder with prompt \"Choose the folder Tele Stash should auto-sync\")"
+        } else {
+            "POSIX path of (choose file with prompt \"Choose a file to upload to Tele Stash\")"
+        };
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("The file picker could not open: {e}"))?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        });
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (program, args) in [
+            (
+                "/usr/bin/zenity",
+                if folder {
+                    vec!["--file-selection", "--directory", "--title=Choose a folder"]
+                } else {
+                    vec!["--file-selection", "--title=Choose a file to upload"]
+                },
+            ),
+            (
+                "/usr/bin/kdialog",
+                if folder {
+                    vec!["--getexistingdirectory"]
+                } else {
+                    vec!["--getopenfilename"]
+                },
+            ),
+        ] {
+            if !std::path::Path::new(program).is_file() {
+                continue;
+            }
+            let output = std::process::Command::new(program)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("The file picker could not open: {e}"))?;
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok(if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            });
+        }
+        return Err("No file picker is available on this system".into());
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = folder;
+        return Err("No file picker is available on this system".into());
+    }
+    #[allow(unreachable_code)]
+    Err("No file picker is available on this system".into())
+}
+
 fn blank_sensitive(window: &MainWindow) {
     window.set_passphrase_text("Not set".into());
     window.set_codes_text("".into());
@@ -692,9 +976,11 @@ fn blank_sensitive(window: &MainWindow) {
     window.set_activity_text("No files yet".into());
     window.set_done_text("Nothing done yet".into());
     window.set_queue_text("Nothing uploading".into());
+    window.set_queue_has_jobs(false);
+    window.set_queue_paused(false);
     window.set_channel_text("No channel selected".into());
     window.set_account_name("Not signed in".into());
-    window.set_account_initials("?".into());
+    window.set_account_initials("TS".into());
     window.set_devices(slint::ModelRc::new(
         slint::VecModel::<slint::SharedString>::from(Vec::new()),
     ));
@@ -789,6 +1075,8 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_last_sync_text(last_sync_text(stats.last_sync_unix, now).into());
     let active = engine.active_job();
     window.set_uploading(active.is_some());
+    window.set_queue_has_jobs(!engine.queue.jobs.is_empty());
+    window.set_queue_paused(engine.queue.paused_all || engine.queue.metered_pause);
     if let Some((name, percent)) = &active {
         window.set_activity_text(format!("{name} — {percent}%").into());
         window.set_progress(*percent as f32 / 100.0);
@@ -904,7 +1192,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
             .collect::<Vec<_>>(),
     )));
     window.set_devices_count(engine.devices.devices.len().to_string().into());
-    window.set_device_detail(engine.selected_device_text().into());
+    window.set_device_detail(humanize_epochs(&engine.selected_device_text()).into());
     window.set_journal_gap(engine.journal_gap_pending());
     window.set_anchor_repair(engine.known_head_repair_pending());
     let selected = engine
@@ -921,7 +1209,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_device_total_up(total_up.into());
     window.set_device_total_down(total_down.into());
     window.set_device_month(month.into());
-    window.set_device_last_active(last_active.into());
+    window.set_device_last_active(last_active_text(&last_active, now).into());
     window.set_device_upload_limit(up_limit.into());
     window.set_device_download_limit(down_limit.into());
     window.set_device_monthly_limit(monthly_limit.into());
@@ -955,6 +1243,17 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_heat_busiest(busiest.into());
     window.set_heat_selected(selected_day.into());
     window.set_heat_selected_day(selected_num);
+    window.set_heat_today_day(if engine.activity_month_offset == 0 {
+        use chrono::Datelike;
+        chrono::Local::now().day() as i32
+    } else {
+        0
+    });
+    // Activity is limited to the last 12 months; the
+    // arrows dim at both ends instead of wandering back
+    // through empty years.
+    window.set_heat_can_prev(engine.activity_month_offset > -11);
+    window.set_heat_can_next(engine.activity_month_offset < 0);
     window.set_heat_filter(match engine.activity_filter {
         ActivityFilter::All => 0,
         ActivityFilter::Uploads => 1,
@@ -1032,10 +1331,10 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
         SetupState::NeedsLogin => (
             "Welcome",
             "Sign in with your Telegram account.",
-            "PHONE NUMBER",
-            "Phone number",
+            "PHONE NUMBER (WITH COUNTRY CODE)",
+            "1XXX-XXXXXX",
             "Continue",
-            "We will send a code to Telegram.",
+            "Pick your country code above (Bangladesh is +880), then type the rest of the number. We will send a code to Telegram.",
             false,
         ),
         SetupState::NeedsCode => (
@@ -1084,6 +1383,7 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     window.set_setup_hint(hint.into());
     window.set_setup_secret(secret);
     window.set_setup_login_actions(engine.state == SetupState::NeedsCode);
+    window.set_setup_phone(engine.state == SetupState::NeedsLogin);
     // Overlays belong to the unlocked app: the remove
     // confirmation never survives locking, and the setup
     // logo prompt never survives into Ready or Locked.
@@ -1093,8 +1393,41 @@ fn refresh(window: &MainWindow, engine: &AppEngine, status: &str) {
     if matches!(engine.state, SetupState::Locked | SetupState::Ready) {
         window.set_show_logo_prompt(false);
     }
-    if !engine.is_unlocked() && engine.state != SetupState::ShowingRecoveryCodes {
+    // Blank account data while locked, EXCEPT the two setup
+    // screens whose whole content is that data: recovery
+    // codes, and the channel list. Blanking NeedsChannel
+    // erased the list list_channels had just filled, so
+    // "Use existing channel" looked like it did nothing.
+    if !engine.is_unlocked()
+        && !matches!(
+            engine.state,
+            SetupState::ShowingRecoveryCodes | SetupState::NeedsChannel
+        )
+    {
         blank_sensitive(window);
+    }
+    // Signed-out/locked guard: an unlocked page must never
+    // stay on screen (stale Home/Account with "Not signed
+    // in") once the engine is no longer unlocked.
+    if !engine.is_unlocked()
+        && matches!(
+            window.get_page().as_str(),
+            "main"
+                | "storage"
+                | "activity"
+                | "queue"
+                | "account"
+                | "devices"
+                | "device"
+                | "channel"
+                | "codes"
+                | "settings"
+                | "health"
+                | "trash"
+                | "versions"
+        )
+    {
+        window.set_page(page_for_state(&engine.state).into());
     }
 }
 
@@ -1143,6 +1476,8 @@ fn action_requires_unlock(action: &str) -> bool {
             | "autostart-off"
             | "cycle-lock-timeout"
             | "cycle-upload-speed"
+            | "upload-file"
+            | "browse-sync-folder"
             | "clear-cache"
             | "add-code"
             | "log-out"
@@ -1153,6 +1488,8 @@ fn action_requires_unlock(action: &str) -> bool {
             | "device-reset-identity"
             | "refresh-admins"
     ) || action.starts_with("drive-letter-")
+        || action.starts_with("lock-timeout-")
+        || action.starts_with("upload-speed-")
         || action.starts_with("device-")
         || action.starts_with("trash-")
         || action.starts_with("version-")
@@ -1713,6 +2050,7 @@ fn flush_force_gate(
 /// leaving, and pressing it again hours later deleted
 /// the expired files on what looked like a first press.
 /// Same 120-second window as the tray force gate.
+#[cfg(test)]
 fn purge_confirm(armed: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
     let armed_recently = armed
         .map(|at| now.duration_since(at) <= std::time::Duration::from_secs(120))
@@ -1992,6 +2330,60 @@ fn run_action(
             return outcome;
         }
     }
+    if action == "upload-file" || action == "browse-sync-folder" {
+        // Picker first, engine lock after: the dialog can sit
+        // open as long as the user needs without holding the
+        // engine (and every other worker) hostage.
+        match pick_path(action == "browse-sync-folder") {
+            Ok(Some(path)) => {
+                let mut engine = lock_engine(engine.as_ref());
+                if !engine.is_unlocked() {
+                    outcome.status = "Unlock first".into();
+                    return outcome;
+                }
+                if action == "browse-sync-folder" {
+                    if !path.is_dir() {
+                        outcome.status = "That folder was not found".into();
+                        return outcome;
+                    }
+                    engine.settings.sync_folder = Some(path.to_string_lossy().into_owned());
+                    engine.settings.sync_enabled = true;
+                    outcome.status = format!("Auto sync folder set: {}", path.display());
+                    outcome.spawn_worker = true;
+                } else {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".into());
+                    match engine.enqueue_upload_file([0u8; 16], &path, now_unix()) {
+                        Ok(_) => {
+                            outcome.status = format!("Uploading {name} — see the upload queue");
+                            outcome.spawn_worker = true;
+                        }
+                        Err(e) => outcome.status = e.to_string(),
+                    }
+                }
+                let _ = engine.save_local_state(dir);
+                return outcome;
+            }
+            Ok(None) => {
+                outcome.status = if action == "browse-sync-folder" {
+                    "No folder chosen".into()
+                } else {
+                    "Upload cancelled".into()
+                };
+                return outcome;
+            }
+            Err(e) => {
+                outcome.status = if action == "browse-sync-folder" {
+                    format!("{e}. Paste the folder path instead.")
+                } else {
+                    format!("{e}. Copy the file into the Tele Stash drive instead.")
+                };
+                return outcome;
+            }
+        }
+    }
     let engine_shared = engine.clone();
     let mut engine = lock_engine(engine.as_ref());
     let was_unlocked = engine.is_unlocked();
@@ -2011,10 +2403,13 @@ fn run_action(
                 let channels = engine.list_channels()?;
                 if channels.is_empty() {
                     return Err(EngineError::State(
-                        "No channel found. Create a new one first".into(),
+                        "No channels found on this account. Create a new channel instead.".into(),
                     ));
                 }
-                status = format!("{} channel(s) found. Choose one", channels.len());
+                status = format!(
+                    "{} channel(s) found. Tap one below to use it.",
+                    channels.len()
+                );
             }
             a if a.starts_with("choose-channel-") => {
                 let index: usize = a
@@ -2061,7 +2456,7 @@ fn run_action(
                 status = "Device control set".into();
             }
             "heat-prev" => {
-                engine.activity_month_offset = (engine.activity_month_offset - 1).max(-1200)
+                engine.activity_month_offset = (engine.activity_month_offset - 1).max(-11)
             }
             "heat-next" => engine.activity_month_offset = (engine.activity_month_offset + 1).min(0),
             "heat-filter-0" => engine.activity_filter = ActivityFilter::All,
@@ -2126,14 +2521,11 @@ fn run_action(
                 status = "File restored".into();
             }
             "trash-purge" => {
-                if purge_confirm(purge_armed, std::time::Instant::now()) {
-                    let count = engine.purge_trash(now_unix(), true)?;
-                    status = format!("{count} file(s) deleted forever");
-                } else {
-                    status =
-                        "Press again to confirm. Files older than 30 days will be deleted forever, and only the channel owner can do this."
-                            .into();
-                }
+                // The UI confirmation popup is the confirm
+                // step; no second press needed.
+                let _ = purge_armed;
+                let count = engine.purge_trash(now_unix(), true)?;
+                status = format!("{count} file(s) deleted forever");
             }
             a if a.starts_with("version-restore-") => {
                 let index: usize = a
@@ -2146,6 +2538,30 @@ fn run_action(
                     .ok_or_else(|| EngineError::State("That version does not exist".into()))?;
                 engine.restore_version(*file_id, *revision, now_unix())?;
                 status = "Previous version restored".into();
+            }
+            a if a.starts_with("lock-timeout-") => {
+                let minutes: u64 = a
+                    .trim_start_matches("lock-timeout-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not set the lock time".into()))?;
+                engine.settings.lock_timeout_min = minutes;
+                status = if minutes == 0 {
+                    "The drive will not lock by itself".into()
+                } else {
+                    format!("The drive will lock after {minutes} min")
+                };
+            }
+            a if a.starts_with("upload-speed-") => {
+                let kib: u64 = a
+                    .trim_start_matches("upload-speed-")
+                    .parse()
+                    .map_err(|_| EngineError::State("Could not set the upload speed".into()))?;
+                engine.settings.upload_limit_kib_per_sec = if kib == 0 { None } else { Some(kib) };
+                status = if kib == 0 {
+                    "Upload speed limit removed".into()
+                } else {
+                    format!("Upload speed limited to {kib} KB/s")
+                };
             }
             "cycle-lock-timeout" => {
                 engine.settings.lock_timeout_min = match engine.settings.lock_timeout_min {
@@ -2184,7 +2600,22 @@ fn run_action(
                 // carry the new code to Main, Settings,
                 // Account and Health until the next refresh.
                 let _ = engine.add_recovery_code()?;
-                status = "New recovery code added. Write it on paper.".into();
+                status = "New recovery code generated above. Copy or download it now; it will not be shown again.".into();
+            }
+            "copy-codes" => {
+                let codes = engine.pending_codes().to_vec();
+                if codes.is_empty() {
+                    return Err(EngineError::State(
+                        "There is no code to copy right now. Codes are shown in full only once, when they are made; generate a new one to copy it.".into(),
+                    ));
+                }
+                if copy_text_to_clipboard(&codes.join("\n")) {
+                    status = "Recovery codes copied. Paste them somewhere safe, then clear your clipboard.".into();
+                } else {
+                    return Err(EngineError::State(
+                        "Copying failed on this system. Use Download codes instead.".into(),
+                    ));
+                }
             }
             "download-codes" => {
                 let codes = engine.pending_codes().to_vec();
@@ -2195,7 +2626,10 @@ fn run_action(
                 }
                 let path = save_recovery_codes(&codes)?;
                 status = format!(
-                    "Saved: {} — print or copy it to paper, then delete the file. Downloads may sync to cloud storage. Anyone with this file can open the drive.",
+                    "Saved to your Downloads folder: {}\nFull path: {}\nPrint or copy it to paper, then delete the file. Downloads may sync to cloud storage. Anyone with this file can open the drive.",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "recovery-codes.txt".into()),
                     path.display()
                 );
             }
@@ -2236,7 +2670,12 @@ fn run_action(
     match &result {
         Ok(()) => td_app::diag::log_event(dir, now_unix(), "action-ok", action),
         Err(e) => {
-            td_app::diag::log_event(dir, now_unix(), "action-error", &format!("{action}: {e}"));
+            td_app::diag::log_event(
+                dir,
+                now_unix(),
+                "action-error",
+                &format!("{action}: {}", e.diag_code()),
+            );
             status = e.to_string();
         }
     }
@@ -2260,7 +2699,7 @@ fn run_action(
         }
     }
     outcome.status = status;
-    outcome.spawn_worker = matches!(action, "resume-queue" | "sync-on");
+    outcome.spawn_worker = outcome.spawn_worker || matches!(action, "resume-queue" | "sync-on");
     outcome
 }
 
@@ -2287,10 +2726,8 @@ fn run_submit(
         match kind {
             "setup" => match engine.state.clone() {
                 SetupState::NeedsLogin => {
-                    if value.trim().is_empty() {
-                        return Err(EngineError::State("A phone number is required".into()));
-                    }
-                    engine.login_phone(value)?;
+                    let phone = normalize_phone(value).map_err(EngineError::State)?;
+                    engine.login_phone(&phone)?;
                 }
                 SetupState::NeedsCode => {
                     engine.login_code(value)?;
@@ -2380,7 +2817,12 @@ fn run_submit(
     })();
     let ok = result.is_ok();
     if let Err(e) = result {
-        td_app::diag::log_event(dir, now_unix(), "submit-error", &format!("{kind}: {e}"));
+        td_app::diag::log_event(
+            dir,
+            now_unix(),
+            "submit-error",
+            &format!("{kind}: {}", e.diag_code()),
+        );
         status = e.to_string();
     }
     let _ = engine.save_local_state(dir);
@@ -2412,6 +2854,15 @@ fn write_user_sid_path(arg: &str) -> Option<PathBuf> {
 }
 
 fn main() -> std::result::Result<(), slint::PlatformError> {
+    // In-app update helper: detached copy waits for this
+    // app to exit, installs silently, relaunches. Must run
+    // before singleton/UI.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(result) = td_app::update::run_update_helper_from_args(&args) {
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+    }
     if let Some(path) = std::env::args().find_map(|a| write_user_sid_path(&a)) {
         #[cfg(windows)]
         {
@@ -2560,6 +3011,11 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
     engine.spool_dir = Some(dir.join("pending-spool"));
     engine.load_local_state(&dir);
     let mut startup_errors: Vec<String> = engine.last_error.take().into_iter().collect();
+    if std::env::args().any(|a| a == "--update-failed") {
+        startup_errors.push(
+            "The update did not install. You are still on the previous version; try Check for updates again.".into(),
+        );
+    }
     if let Err(e) = engine.clear_cache() {
         startup_errors.push(format!("The old cache could not be deleted: {e}"));
     }
@@ -2999,18 +3455,93 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             return;
         }
         if action_requires_unlock(action.as_str())
-            || (action.as_str() == "download-codes"
+            || (matches!(action.as_str(), "download-codes" | "copy-codes")
                 && lock_engine(eng.as_ref()).state == SetupState::Locked)
         {
             let engine = lock_engine(eng.as_ref());
             if !engine.is_unlocked()
-                && !(action.as_str() == "download-codes"
+                && !(matches!(action.as_str(), "download-codes" | "copy-codes")
                     && engine.state == SetupState::ShowingRecoveryCodes)
             {
                 window.set_page(page_for_state(&engine.state).into());
                 refresh(&window, &engine, "");
                 return;
             }
+        }
+        if action.as_str() == "check-update" {
+            static UPDATE_RUNNING: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            static PENDING_UPDATE: std::sync::Mutex<
+                Option<(std::time::Instant, td_app::update::ReleaseInfo)>,
+            > = std::sync::Mutex::new(None);
+            if UPDATE_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                window.set_status_text("Update is already running...".into());
+                return;
+            }
+            // A pending release older than an hour is
+            // rechecked, never installed blind (it may
+            // have been superseded or withdrawn).
+            let pending = PENDING_UPDATE
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3600))
+                .map(|(_, release)| release);
+            window.set_status_text(
+                if pending.is_some() {
+                    "Downloading update..."
+                } else {
+                    "Checking for updates..."
+                }
+                .into(),
+            );
+            let weak2 = window.as_weak();
+            std::thread::spawn(move || {
+                let status = match pending {
+                    Some(release) => {
+                        let version = release.version.clone();
+                        match td_app::update::default_download_dir().and_then(|dir| {
+                            td_app::update::download_installer(&release, &dir, &mut |_, _| {})
+                        }) {
+                            Ok(downloaded) if !downloaded.verified => format!(
+                                "Update {version} has no checksum to verify, so it was not installed"
+                            ),
+                            Ok(downloaded) => {
+                                match td_app::update::spawn_update_helper(&downloaded) {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(e) => format!(
+                                        "Update {version} downloaded but could not start: {e}"
+                                    ),
+                                }
+                            }
+                            Err(e) => {
+                                format!("Update {version} download failed: {e}")
+                            }
+                        }
+                    }
+                    None => match td_app::update::check_for_update() {
+                        Ok(td_app::update::UpdateCheck::UpToDate { current, .. }) => {
+                            format!("Tele Stash {current} is up to date")
+                        }
+                        Ok(td_app::update::UpdateCheck::Available { release, .. }) => {
+                            let version = release.version.clone();
+                            *PENDING_UPDATE.lock().unwrap() =
+                                Some((std::time::Instant::now(), *release));
+                            format!(
+                                "Update {version} is available. Tap Check for updates again to download and install it. The app will restart."
+                            )
+                        }
+                        Err(e) => format!("Update check failed: {e}"),
+                    },
+                };
+                UPDATE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak2.upgrade() {
+                        window.set_status_text(status.into());
+                    }
+                });
+            });
+            return;
         }
         if action.as_str() == "sync-now" {
             let started =
@@ -3093,7 +3624,7 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                         let engine = lock_engine(eng2.as_ref());
                         if engine.is_unlocked() {
                             if let Some(text) = health_text {
-                                window.set_health_text(text.into());
+                                window.set_health_text(humanize_epochs(&text).into());
                                 window.set_health_ok(status == "All good");
                                 window.set_health_status(status.clone().into());
                             }
@@ -3227,6 +3758,12 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             return;
         }
         let busy_label = match action.as_str() {
+            "existing-channel" => "Loading your channels...",
+            "create-channel" => "Creating your channel...",
+            "upload-file" => "Choose a file to upload...",
+            "browse-sync-folder" => "Choose a folder...",
+            "copy-codes" => "Copying recovery codes...",
+            "download-codes" => "Saving recovery codes...",
             "lock" => "Locking...",
             "log-out" | "switch-account" => "Signing out...",
             "add-code" => "Adding a recovery code...",
@@ -3344,12 +3881,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
                             } else {
                                 match submitted_state.clone() {
                                     SetupState::NeedsLogin => {
-                                        if value.trim().is_empty() {
-                                            Err(EngineError::State(
-                                                "A phone number is required".into(),
-                                            ))
-                                        } else {
-                                            engine.login_phone(value.as_str()).map(|_| ())
+                                        match normalize_phone(value.as_str()) {
+                                            Ok(phone) => engine.login_phone(&phone).map(|_| ()),
+                                            Err(message) => Err(EngineError::State(message)),
                                         }
                                     }
                                     SetupState::NeedsCode => {
@@ -3890,6 +4424,9 @@ fn main() -> std::result::Result<(), slint::PlatformError> {
             }
         });
     }
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(440.0, 640.0));
     window.show()?;
     tray.show()?;
     slint::run_event_loop()
@@ -3925,13 +4462,46 @@ fn open_external(path: &PathBuf) -> bool {
 mod tests {
     use super::{
         action_requires_unlock, autostart_entry_matches, cleanup_failure, clear_channel_sync_error,
-        clear_plaintext, compose_status, flush_force_gate, last_sync_text, lock_recover,
-        note_channel_sync_error, purge_confirm, resolve_api_config, save_recovery_codes_to,
-        setup_submit_stale, startup_final_status, submit_requires_unlock, sync_input_should_update,
-        tray_settings_page, write_user_sid_path, AppTransport, ChannelTransport, Engine,
-        SetupState, SyncRunningPanicGuard, UploadWorkerGate,
+        clear_plaintext, compose_status, flush_force_gate, humanize_epochs, last_active_text,
+        last_sync_text, lock_recover, normalize_phone, note_channel_sync_error, purge_confirm,
+        resolve_api_config, save_recovery_codes_to, setup_submit_stale, startup_final_status,
+        submit_requires_unlock, sync_input_should_update, tray_settings_page, write_user_sid_path,
+        AppTransport, ChannelTransport, Engine, SetupState, SyncRunningPanicGuard,
+        UploadWorkerGate,
     };
     use td_app::engine::UnavailableTransport;
+
+    #[test]
+    fn phone_country_code_prefixing() {
+        // Picked code + local number with trunk zero.
+        assert_eq!(
+            normalize_phone("+880|01712-345678").unwrap(),
+            "+8801712345678"
+        );
+        // Typed international wins over the picked code.
+        assert_eq!(
+            normalize_phone("+880 Bangladesh|+91 98123 45678").unwrap(),
+            "+919812345678"
+        );
+        assert_eq!(
+            normalize_phone("008801712345678").unwrap(),
+            "+8801712345678"
+        );
+        // No code anywhere: clear error, not a bare invalid.
+        assert!(normalize_phone("01712345678").is_err());
+        assert!(normalize_phone("+880|123").is_err());
+    }
+
+    #[test]
+    fn epoch_numbers_become_human_dates() {
+        let out = humanize_epochs("Last active: 1797846705 ok");
+        assert!(!out.contains("1797846705"), "{out}");
+        assert!(out.contains("2026") || out.contains("2027"), "{out}");
+        // Short ids are untouched.
+        assert_eq!(humanize_epochs("id 12345"), "id 12345");
+        assert_eq!(last_active_text("Never", 1_800_000_000), "Never");
+        assert!(last_active_text("1797846705", 1797846705 + 7200).contains("2 h ago"));
+    }
 
     #[test]
     fn channel_sync_error_surfaces_and_clears() {
